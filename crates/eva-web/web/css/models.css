@@ -62,6 +62,7 @@
 .library-roles { display: grid; gap: var(--space-4); }
 .library-roles:empty { display: none; }
 .library-role { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--space-2); }
+.library-role > .hint { grid-column: 1 / -1; }
 .library-role .btn { min-height: 38px; }
 .library-dialog :is(p, .field) { margin: 0; }
 .library-dialog .library-model-id { font-size: var(--text-base); color: var(--text-muted); }

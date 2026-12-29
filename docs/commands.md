@@ -1665,8 +1665,13 @@ For an OMP preset, the first model is the default. Repeat `--role` once per
 additional role. Use model IDs available to OMP on the computer running the
 session. The names above are examples. In **Models → New preset**, choose
 **Add a role** for each assignment and review the list before saving.
-OMP resolves roles you leave out. Saving a preset leaves running sessions,
-sign-ins, tools and approval settings alone.
+OMP resolves roles you leave out. A role is a choice for OMP to use when
+needed. Saving a preset does not start workers or change sign-ins, tools or
+approval settings.
+
+OMP can use the `plan` role in its own terminal. Work talks to OMP through
+RPC. In OMP 19.8.14, turning on plan mode over RPC keeps the main model.
+Check the model shown for the session before relying on a separate planner.
 
 In **Models**, search by preset, provider or model ID. Pick **Use in Chat** for a
 draft or set a default for new OMP projects. **Transfer setup** uses the same

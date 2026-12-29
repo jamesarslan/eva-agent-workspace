@@ -24,6 +24,7 @@ pub(crate) enum PresetAction {
         /// A provider/model selector, such as openrouter/vendor/model.
         model: String,
         /// Assign another OMP role. Repeat for each role, e.g. --role plan=vendor/large:high --role task=vendor/fast.
+        /// OMP plan mode can keep the main model in Eva Work even with a plan role.
         #[arg(long = "role", value_name = "ROLE=PROVIDER/MODEL")]
         roles: Vec<String>,
         #[arg(long, value_parser = ["off","minimal","low","medium","high","xhigh","max","auto"])]

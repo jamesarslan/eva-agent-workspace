@@ -102,13 +102,14 @@
   expect(roles.default === inputs[1].value && roles.task === "vendor/fast" && !roles.vision, "wrong role map");
   expect(q(".library-dialog[open]").textContent.includes("Connect account"), "missing reconnect step");
   const detail = q(".library-preset-change details");
-  expect(detail && !detail.open && detail.innerText.includes("2 roles"), "missing role summary");
-  detail.querySelector("summary").click();
+  expect(detail && detail.open && detail.innerText.includes("2 roles"), "the review hides the assigned models");
   expect(detail.innerText.includes("task = vendor/fast"), "role details missing");
   action("Edit preset").click();
   expect(inputs[0].isConnected && inputs[0].value === "Evening", "edit lost input");
   expect(task.isConnected && task.value === "vendor/fast", "edit lost task role");
+  expect(!q("#preset-plan-hint"), "plan note shown for unrelated roles");
   add("plan").value = "vendor/large:high";
+  expect(q("#preset-plan-hint")?.innerText.includes("main model"), "missing Work planning limitation");
   action("Review preset").click();
   await wait(() => action("Save preset"), "missing second preview");
   action("Save preset").click();

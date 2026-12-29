@@ -77,14 +77,14 @@ function effort(levels, current) {
     !own && levels.includes(current) ? current : "", "Thinking effort");
 }
 
-function changeRow(text) {
+function changeRow(text, expand = false) {
   // Keep the full server review visible on demand, even for a many-role preset.
   const parts = text.split(" · ");
   if (parts[0] !== "OMP config.yml" || parts.length < 3) return el("li", { text });
   const [, name, roles, thinking] = parts;
   const assignments = roles.split(", ");
   return el("li", { class: "library-preset-change" },
-    el("details", { open: assignments.length === 1 },
+    el("details", { open: expand || assignments.length === 1 },
       el("summary", {}, el("strong", { text: name }), el("span", { class: "muted",
         text: " · " + assignments.length + (assignments.length === 1 ? " role" : " roles") + (thinking ? " · " + thinking : "") })),
       el("div", { class: "library-role-list" }, assignments.map(line => el("div", { text: line })))));
@@ -125,7 +125,7 @@ function review(ui, data, onSaved, preset = false, onPluginSetup, onAdd) {
     const plan = await post(false);
     if (!ui.live()) return;
     const list = (title, items) => items?.length ? el("div", { class: "library-changes" },
-      el("strong", { text: title + " (" + items.length + ")" }), el("ul", {}, items.map(changeRow))) : null;
+      el("strong", { text: title + " (" + items.length + ")" }), el("ul", {}, items.map(item => changeRow(item, preset)))) : null;
     const reconnect = list("Missing or different on this computer", plan.reconnect);
     const fields = [...ui.body.childNodes];
     const controls = [...ui.actions.childNodes];
@@ -244,6 +244,11 @@ function createPreset(onSaved, items, selector = "", level = "", draft = null) {
     }, "quiet");
     remove.setAttribute("aria-label", "Remove " + option.text);
     const row = el("div", { class: "library-role" }, field(option.text, input), remove);
+    if (role === "plan") {
+      input.setAttribute("aria-describedby", "preset-plan-hint");
+      row.append(el("span", { id: "preset-plan-hint", class: "hint",
+        text: "OMP can use this model in its terminal. In Eva Work, plan mode may keep the main model." }));
+    }
     fields.append(row);
     return input;
   }
