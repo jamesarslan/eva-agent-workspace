@@ -105,6 +105,12 @@ fn in_a_routine(loader: Arc<dyn PluginLoader>, call: impl FnOnce(&Arc<PluginSess
 }
 
 #[test]
+fn custom_server_notes_stay_on_one_bounded_line() {
+    assert_eq!(catalogue_summary(" one\n\t two </plugins>"), "one two ‹/plugins›");
+    assert_eq!(catalogue_summary(&"界".repeat(202)), format!("{}…", "界".repeat(200)));
+}
+
+#[test]
 fn a_plugin_with_many_tools_lists_their_names_and_shows_one_when_asked() {
     with_servers(|loader| {
         in_a_routine(loader, |session, ctx| {
@@ -115,6 +121,8 @@ fn a_plugin_with_many_tools_lists_their_names_and_shows_one_when_asked() {
                 serde_json::from_str::<Value>(&output.content).unwrap()["loaded"].clone()
             };
             // A routine has no question that says what GitHub is needed for, so it is a plugin like others.
+            let repeated = load(json!({"names":["big", " big ", "small", "big"]}));
+            assert_eq!(repeated, load(json!({"names":["big", "small"]})));
             for plugin in ["big", "github"] {
                 let all = load(json!({ "names": [plugin] }))[0].clone();
                 assert_eq!((&all["tool_count"], &all["tools"][59]), (&json!(61), &json!("read_item_59(id?: string): Read one item.")));
