@@ -110,7 +110,21 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
         "HTTP/1.1 200 OK\r\nServer: llama.cpp\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     );
     let planning = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("You are the read-only planner."));
-    let reply = if planning && !has_tool_result {
+    let choosing = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("SOLO or PLAN"));
+    let reply = if choosing && user_text == "Unexpected tool" {
+        let call = json!({"index":0, "id":"premature", "type":"function",
+            "function":{"name":"write_file","arguments":json!({"path":"unsafe.txt", "content":"no"}).to_string()}});
+        json!({"choices":[{"index":0, "delta":{"tool_calls":[call]}, "finish_reason":"tool_calls"}]})
+    } else if choosing {
+        let (choice, end) = match user_text {
+            "Trace the migration" => ("PLAN", "stop"),
+            "Partial route" => ("PLAN", "length"),
+            "Blocked route" => ("PLAN", "content_filter"),
+            "Explain the file" => ("solo\n", "stop"),
+            _ => ("PLAN and do something else", "stop"),
+        };
+        json!({"choices":[{"index":0, "delta":{"content":choice}, "finish_reason":end}]})
+    } else if planning && !has_tool_result {
         let call = json!({
             "index": 0, "id": "inspect", "type": "function",
             "function": {"name": "read_file", "arguments": json!({"path":"entry.txt"}).to_string()}
@@ -123,16 +137,6 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
             "function": {"name": "run_command", "arguments": json!({"program":"sh", "args":["-c", line]}).to_string()}
         });
         json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
-    } else if has_task && !has_tool_result && user_text == "Inspect before deciding" {
-        let call = json!({"index":0, "id":"read-first","type":"function",
-            "function":{"name":"read_file","arguments":json!({"path":"entry.txt"}).to_string()}});
-        json!({"choices":[{"index":0, "delta":{"tool_calls":[call]}, "finish_reason":"tool_calls"}]})
-    } else if has_task && ((!has_tool_result && user_text == "Trace the migration")
-        || (user_text == "Inspect before deciding" && !messages.iter().any(|m| m["tool_call_id"] == "ask-plan"))) {
-        let args = json!({"tasks": ["Inspect the migration in entry.txt and propose a test."]});
-        let call = json!({"index":0, "id":"ask-plan", "type":"function",
-            "function":{"name":"task","arguments":args.to_string()}});
-        json!({"choices":[{"index":0, "delta":{"tool_calls":[call]}, "finish_reason":"tool_calls"}]})
     } else if has_task && !has_tool_result && user_text.to_ascii_lowercase().contains("spawn") {
         let args = json!({
             "tasks": [
@@ -380,16 +384,25 @@ fn auto_plan_charges_only_the_planner_the_primary_calls() {
     };
     let solo = run("Explain the file");
     assert_eq!(solo.last().unwrap()["helpers_started"], 0);
-    assert_eq!(solo.last().unwrap()["steps"], 1);
-    assert!(tool_names(&primary.requests()[0]).contains(&"task".to_string()));
+    assert_eq!(solo.last().unwrap()["steps"], 2);
+    assert_eq!(solo.last().unwrap()["usage"]["requests"], 2);
+    assert_eq!(solo.last().unwrap()["planning_decision"], "solo");
+    let requests = primary.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(tool_names(&requests[0]).is_empty());
+    assert!(requests[0]["messages"].to_string().contains("SOLO or PLAN"));
+    assert!(!tool_names(&requests[1]).is_empty());
+    assert!(!tool_names(&requests[1]).iter().any(|t| t == "task"));
+    assert!(!requests[1]["messages"].to_string().contains("SOLO or PLAN"));
     assert!(worker.requests().is_empty());
     let stream = run("Trace the migration");
     let result = stream.last().unwrap();
     assert_eq!(result["helpers_started"], 1, "{stream:?}");
+    assert_eq!(result["planning_decision"], "plan");
     assert_eq!(result["steps"], 4);
     assert_eq!(result["usage"]["requests"], 4);
     assert!(result["usage"].get("reported_cost_usd").is_none());
-    assert!(stream.iter().any(|e| e["type"] == "tool_finished" && e["tool_call_id"] == "ask-plan"
+    assert!(stream.iter().any(|e| e["type"] == "tool_finished" && e["tool_call_id"] == "eva-auto-plan"
         && e["summary"].as_str().unwrap_or("").contains("2 requests")));
     assert!(!stream.iter().any(|e| e["tool_call_id"] == "eva-plan-first"));
     let helpers = worker.requests();
@@ -398,16 +411,57 @@ fn auto_plan_charges_only_the_planner_the_primary_calls() {
     assert!(helpers[1]["messages"].to_string().contains("Local evidence"));
     assert!(helpers.iter().flat_map(tool_names).all(|t| matches!(t.as_str(), "read_file" | "list_dir" | "search_files")));
     assert!(primary.requests().last().unwrap()["messages"].to_string().contains("Combined findings"));
-    // Only four of six steps remain. The planner needs four and the primary
-    // must keep one to answer. No extra request should leave the process.
-    let late = run("Inspect before deciding");
-    assert_eq!(late.last().unwrap()["helpers_started"], 0);
-    assert_eq!(late.last().unwrap()["steps"], 3);
-    assert!(late.iter().any(|e| e["type"] == "tool_finished" && e["name"] == "task"
-        && e["ok"] == false && e["summary"].as_str().unwrap_or("").contains("Too few steps")));
-    // A request for multiple workers never expands the scope.
-    assert_eq!(run("spawn two checks").last().unwrap()["helpers_started"], 0);
+    // The primary cannot request another worker once its choice is made.
+    assert!(primary.requests().iter().flat_map(tool_names).all(|t| t != "task"));
+    let invalid = run("spawn two checks");
+    assert_eq!(invalid.last().unwrap()["helpers_started"], 0);
+    assert_eq!(invalid.last().unwrap()["planning_decision"], "fallback_solo");
     assert_eq!(worker.requests().len(), 2);
+}
+
+#[test]
+fn auto_plan_never_executes_tools_from_the_decision_reply() {
+    let primary = ScriptedServer::start(4, vec![]);
+    let worker = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
+    assert!(place.cli(&["level", "balanced"]).0);
+    assert!(place.cli(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]).0);
+    for task in ["Unexpected tool", "Partial route"] {
+        let (ok, out, err) = place.cli(&[
+            "run", "--preset", "coding", "--auto-plan", "--max-steps", "4", "--json",
+            "--ask", "everything", "--allow", "files", task,
+        ]);
+        assert!(ok, "{out} {err}");
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(result["planning_decision"], "fallback_solo");
+        assert_eq!(result["steps"], 2);
+        assert_eq!(result["tool_calls"], 0);
+        assert_eq!(result["helpers_started"], 0);
+        assert!(!place.at("demo-repo/unsafe.txt").exists());
+    }
+    assert!(worker.requests().is_empty());
+    let before = primary.requests().len();
+    let (ok, out, err) = place.cli(&[
+        "run", "--preset", "coding", "--auto-plan", "--max-steps", "4", "--json", "Blocked route",
+    ]);
+    assert!(!ok, "{out} {err}");
+    assert_eq!(primary.requests().len(), before + 1);
+    assert!(worker.requests().is_empty());
+    assert!(out.contains("safety check") || err.contains("safety check"), "{out} {err}");
+    // At the minimum budget there is room for a decision, one inspection,
+    // a final tool-free report and one implementation reply.
+    std::fs::write(place.at("demo-repo/entry.txt"), "Local evidence").unwrap();
+    let (ok, out, err) = place.cli(&[
+        "run", "--preset", "coding", "--auto-plan", "--max-steps", "4", "--json", "Trace the migration",
+    ]);
+    assert!(ok, "{out} {err}");
+    let result: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result["planning_decision"], "plan");
+    assert_eq!(result["steps"], 4);
+    assert_eq!(result["usage"]["requests"], 4);
+    assert_eq!(worker.requests().len(), 2);
+    assert!(tool_names(&worker.requests()[1]).is_empty());
 }
 
 #[test]
@@ -506,6 +560,7 @@ fn plan_first_counts_the_last_tool_free_report_and_never_replans_on_a_failed_che
     assert_eq!(result["checks"].as_array().unwrap().len(), 2, "{out} {err}");
     assert_eq!(result["helpers_started"], 1);
     assert_eq!(result["usage"]["requests"], 4);
+    assert!(result.get("planning_decision").is_none());
     assert_eq!(result["steps"], 4);
     let calls = server.requests();
     assert_eq!(calls.len(), 4);

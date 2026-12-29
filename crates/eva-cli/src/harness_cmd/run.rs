@@ -68,7 +68,7 @@ pub(crate) struct RunArgs {
     #[arg(long, requires = "preset", conflicts_with_all = ["no_workers", "background"])]
     plan_first: bool,
 
-    /// Let the primary choose whether to request one read-only plan from the preset's worker.
+    /// Ask the primary to choose solo work or one read-only plan before it can edit. Uses one step for the decision.
     #[arg(long, requires = "preset", conflicts_with_all = ["plan_first", "no_workers", "background", "session", "continue_session"])]
     auto_plan: bool,
 
@@ -93,6 +93,8 @@ struct Report {
     steps: usize,
     tool_calls: usize,
     helpers_started: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planning_decision: Option<super::planning::Choice>,
     usage: Used,
     /// Steps that were not allowed.
     refused: Vec<String>,
@@ -728,6 +730,7 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
         report.session = Some(short);
     }
     report.helpers_started = run.helpers.started_count();
+    report.planning_decision = run.planning_decision;
     report.usage = used.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let recorded = std::mem::take(&mut *refusals.lock().unwrap_or_else(|e| e.into_inner()));
     (report.refused, report.refusal_reasons) = (recorded.steps, recorded.reasons);
@@ -1120,6 +1123,7 @@ fn piped(pipe: &mut dyn Read, pasted: &mut Pasted) -> Result<Piped, String> {
 #[cfg(test)]
 pub(super) fn filled_report() -> serde_json::Value {
     let report = Report {
+        planning_decision: Some(super::planning::Choice::Plan),
         session: Some("a3be".into()),
         resume: Some("eva resume a3be".into()),
         checks: Some(vec![Round::ended(true)]),

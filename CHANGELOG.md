@@ -8,13 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Use `eva run --preset coding --auto-plan` to let the primary decide whether to request one read-only plan. At the investigation limit, a planner can finish with a proposed edit and a check tied to code it saw. JSON usage includes the OpenRouter cost when every reply reports it.
+- Use `eva run --preset coding --auto-plan` to have the primary choose solo work or a read-only plan before it can edit. The decision uses one step and appears as `planning_decision` in JSON. At the investigation limit, a planner can finish with a proposed edit and a check tied to code it saw. JSON usage includes the OpenRouter cost when every reply reports it.
 
 - In a foreground Native run, use `--plan-first` with a preset for one read-only investigation before edits. Use `--sandbox-commands --allow files` in a disposable project to run commands and checks offline on supported macOS and Linux systems. [Examples and limits](docs/commands.md#eva-run)
 
 - Choose a [Native preset](docs/models-and-lanes.md#native-presets) in Models or with `eva native`. Chat, Work, the terminal, bots and routines can share a main model and a read-only worker. Pinned models keep their own settings. Run `eva run --no-workers` to work alone.
 
 ### Fixed
+
+- If a model runs out of space while writing a file, Eva discards the cut-off call. In writable folders it can retry with smaller edits up to twice within the remaining step limit.
 
 - When Chat loads slowly, the access selector appears as soon as permissions arrive without disturbing your draft. The folder menu waits for the conversation to load so your selection carries over to Work.
 

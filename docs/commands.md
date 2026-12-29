@@ -1032,13 +1032,21 @@ read-only helpers. Helpers can make additional model calls. Pass `--no-workers`
 to use only the main model.
 
 With `eva run --preset coding --auto-plan "Repair the date parser"`, the primary
-decides whether to ask the preset's worker for one read-only plan. It can start
-working immediately or ask after inspecting the project. Look for a `task` call
-and `helpers_started` in the JSON output. The worker sees the assignment the
-primary sends it. The tool result becomes part of the conversation. Planning
-shares the primary's step budget and leaves room for the primary to respond.
-Use at least four steps. If there are too few left for a plan, Eva declines the
-call. The choice is available only in the first turn of a new foreground run.
+gets one short request with no tools before it can edit files or run commands.
+It chooses whether to work alone or ask the preset's worker for one read-only
+investigation. The decision uses the text of the request. Attachments stay
+with the primary. A worker receives the request with secrets filtered out.
+Eva gives its report to the primary as advice for this turn only.
+
+Look for `planning_decision` in the JSON result. An unclear or cut-off reply
+means `fallback_solo`. A service error or safety refusal stops the run. For `plan`, look for
+`eva-auto-plan` in the stream of tool events and check `helpers_started`
+to see whether a worker started. If the filtered request exceeds 6,000 bytes,
+the planner declines the task and the primary continues alone.
+The decision costs one step. The worker's
+requests count toward the same limit and leave the primary a step to answer.
+Use at least four steps. Eva decides once, on the first turn of a new
+foreground run. A failed check does not trigger a new decision.
 
 To get a plan before any edits, use `eva run --preset coding --plan-first "Repair the date parser"`.
 The preset's helper gets the text of the request and can inspect the project. It cannot
@@ -1140,7 +1148,7 @@ What it prints:
 - `--output-format json`, or `--json`: one JSON object at the end. The steps go to standard error.
 - `--output-format stream-json`: every event as one JSON object per line, and the same final object as the last line. After each reply of the model, a `usage` line gives the sums so far (with the same fields as `usage` below; a reply that was cut off by a stop is not in them). While Eva waits long for the model, a `model_working` line comes after half a minute and then every minute: `seconds` waited, `begun` when the model has already sent something, and a `message` for a person, such as `Still thinking, 3 minutes`.
 
-The final object always has these fields, also when the run failed:
+The final object includes these fields even when a run fails, except where marked optional.
 
 | Field | Meaning |
 |---|---|
@@ -1149,6 +1157,7 @@ The final object always has these fields, also when the run failed:
 | `stop_reason` | How the last turn ended: `completed`, `max_steps`, `no_progress`, `length_limit`, `cancelled`, or `error` when the run failed |
 | `steps`, `tool_calls` | Replies of the model, and the tools it started |
 | `helpers_started` | Helpers that started during this run, across all check rounds. A queued assignment that never started counts as zero. |
+| `planning_decision` | Optional. With `--auto-plan`, the primary chose `solo` or `plan`, or Eva used `fallback_solo` after an unclear reply |
 | `usage` | `requests`, `tokens_in`, `tokens_cached` (the part of `tokens_in` that the service had kept) and `tokens_out`, added up over the run. A service that does not count tokens leaves `0`. If OpenRouter reports the cost of every reply so far, `reported_cost_usd` gives their sum, including helper replies |
 | `refused` | Steps that were not allowed, each one once |
 | `session_id` | Pass it to `--session` to go on. `null` when there is no chat, or when it could not be saved, for example because the program that started Eva lets her write nothing in her folder |

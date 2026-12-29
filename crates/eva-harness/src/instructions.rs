@@ -100,9 +100,9 @@ enum About {
 const CORE_RULES: &[(About, &str)] = &[
     (About::Everything, "Work until everything that was asked is done. A question gets an answer, not a change."),
     (About::Everything, "Take dates, names, paths and numbers from the request and the files. Do not assume them."),
-    (About::Everything, "Send calls that do not depend on each other together."),
-    (About::Commands, "For many files, use one command instead of a call for each."),
-    (About::Changes, "Before a change, read the file and what uses it. Leave everything else as it is."),
+    (About::Everything, "Batch independent reads."),
+    (About::Commands, "For many files, use one command to search."),
+    (About::Changes, "Before a change, read the file and what uses it. Edit one small section per call. Leave the rest intact."),
     (About::Checks, "After your last change, run what would show a mistake: the project's own tests, or the command the request is about. You need not read a changed file again."),
     (About::NoChecks, "You cannot run commands here. Look closely at the lines each change shows you, and read only what it left out."),
     (About::Everything, "When a step fails, change something before you try again. When the person says no to a step, go on without it."),
@@ -210,6 +210,8 @@ mod tests {
         assert!(!no_commands.contains("one command") && !no_commands.contains("own tests"), "{no_commands}");
         let reading = core_rules(false, false);
         assert!(reading.contains(READ_ONLY_INSTRUCTIONS) && !reading.contains("Before a change"), "{reading}");
+        let advice = "Edit one small section per call";
+        assert!(full.contains(advice) && no_commands.contains(advice) && !reading.contains(advice));
         assert!([full, no_commands, reading].iter().all(|rules| rules.contains(DATA_RULE) && !rules.contains('_')));
     }
 }
