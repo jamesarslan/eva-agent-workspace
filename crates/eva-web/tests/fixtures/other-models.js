@@ -43,7 +43,7 @@
         account(desk ? "This computer" : "Personal", second, "Quick", desk ? "eva" : "claude"),
       ] });
     }
-    if (body.do === "work_options") return Response.json({ programs: [{ id: "eva", name: "Eva Native" }],
+    if (body.do === "work_options") return Response.json({ programs: [{ id: "eva", name: "Eva Native" }, { id: "claude", name: "Claude Code" }],
       projects: [{ id: "p1", name: "demo-repo" }], folders: [], presets: [{ name: "Earlier", program: "eva" }] });
     if (body.do === "chat_places") {
       projectModel = body.model;
@@ -122,6 +122,23 @@
     await wait(() => sent.length === 3, "new Work session");
     const started = sent[2].body;
     check(!sent[2].desk && started.do === "session_start" && started.preset === null && started.model.effort === "high" && started.model.key === key, "Work uses its own list");
+    await wait(() => location.hash.endsWith("/session/ws_1") && $(".there-log"), "the launched session opens");
+    location.hash = studio;
+    await wait(() => $(".there-kinds"), "another task");
+    $(".there-kinds button:last-child").click();
+    const agent = '.there-choices select[aria-label="Agent"]';
+    await wait(() => $(agent), "programs for the remote project");
+    check($(agent).closest("label")?.innerText.includes("Agent"), "unlabelled agent selector");
+    $(agent).value = "claude";
+    $(agent).dispatchEvent(new Event("change"));
+    await wait(picker, "models of Claude Code");
+    write("Check the draft.");
+    await choose(second, "Quick", ["Personal"]);
+    send().click();
+    await wait(() => sent.length === 4 && location.hash.endsWith("/session/ws_1") && $(".there-log"), "the next session opens");
+    const next = sent[3].body;
+    check(next.harness === "claude" && next.project === "p1" && !next.preset && next.model.key === second &&
+      next.model.effort === "high" && !sent[3].desk, "program, model and effort launch together");
   } catch (e) { problems.push(e.stack || String(e)); }
   return problems;
 })()

@@ -464,6 +464,15 @@ pub(crate) fn sign_in_options(cfg: &EvaConfig) -> Value {
     }
     if cfg!(unix) {
         options["pi"]["providers"] = json!(pi::PROVIDERS);
+        // Only report models the installed program has already named. Looking
+        // at the Work launcher or a connected computer never starts it.
+        for program in eva_acp::Program::ALL {
+            let known = host::view(program.id());
+            options[program.id()] = json!({
+                "installed": known["installed"], "sign_in": known["sign_in"],
+                "checked_at": known["checked_at"], "models": known["models"],
+            });
+        }
     }
     options
 }

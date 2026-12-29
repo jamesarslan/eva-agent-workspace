@@ -97,7 +97,8 @@
 .box-pick.is-loading { visibility: hidden; }
 .message-box .model-trigger { max-width: 21rem; color: var(--text); font-weight: var(--weight-medium); }
 .message-box .model-trigger .custom-select-chevron { display: none; }
-.message-box .model-trigger-effort { padding: 0; border: 0; color: var(--text-faint); font-size: inherit; line-height: inherit; }
+.message-box .model-trigger-effort { padding: 0; border: 0; color: var(--text-faint); font-size: inherit; line-height: inherit; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+.message-box .model-trigger-effort > span { display: none; }
 .box-send {
   display: inline-flex;
   flex: none;

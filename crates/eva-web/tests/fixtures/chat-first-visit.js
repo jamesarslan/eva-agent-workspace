@@ -34,5 +34,13 @@
   daemon.held.threads.go();
   await wait(() => thread().includes("Answer to Hello Scout"), "the answer of Scout");
   check(daemon.posts.length === 2 && daemon.posts[1].right && !thread().includes("Hello there"), "it went to a chat that nobody saw");
+  write("Private draft for Scout");
+  q(".chat-space-edit").click();
+  const choices = [...document.querySelectorAll('[role="menu"][aria-label="Switch agent"] [role="menuitem"]')];
+  check(choices.find(b=>b.textContent.trim()==="Scout")?.getAttribute("aria-disabled")==="true", "current agent missing");
+  choices.find(b=>b.textContent.trim()==="Eva").click();
+  await wait(() => q(".chat-space-edit")?.textContent.includes("Eva") && box(), "Eva in Chat");
+  check(!location.hash.includes("agents") && !box().value && !thread().includes("Hello Scout") && daemon.posts.length===2,
+    "switch carried over another agent's draft or history");
   return "ok";
 })()

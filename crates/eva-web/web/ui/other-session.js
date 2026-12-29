@@ -220,7 +220,7 @@ function peerModels(page, slot, context, position, paint) {
       id: "there-model", label: "Model and effort on " + page.name, levels: true,
       place: program ? "work" : "chat", value: one.stale ? null : value,
       peer: { accounts, name: page.name, reload }, disabled: sending,
-      fallback: { name: one.stale ? "Choose again" : name || "Choose a model" },
+      fallback: { name: one.stale ? "Choose again" : name || (program ? "Agent default" : "Choose a model") },
       extra: choice ? [{ name: usual, onPick: reset }] : [],
       onPick: next => choose(one, next),
     };
@@ -484,7 +484,7 @@ function follow(page, way) {
   const syncHead = () => {
     const row = listed();
     if (row?.title) head.heading.textContent = row.title;
-    head.place(row?.project || "");
+    head.place([way.ends && row?.agent, row?.project].filter(Boolean).join(" · "));
   };
   // What was open here while the computer was away goes on when it is back.
   head = top(page, listed()?.title || (way.ends ? "Session" : "Chat"), [end], state => {
@@ -740,10 +740,16 @@ function fresh(page) {
   const intro = el("div", { class: "chat-empty there-new" }, title, cannot, only);
   const keep = () => markMessage(formOf(computer), form);
   const placesByAgent = new Map();
-  let box = null, there = null, drawn = "", fallbackNote = "";
+  let box = null, there = null, drawn = "", fallbackNote = "", optionsError = "", checking = false;
   const placesKey = () => JSON.stringify([form.agent, box?.selected()]);
-  const ready = () => form.inProject ? Boolean(there && form.program) : !can(eva(), "chat_place") || placesByAgent.get(placesKey())?.state === "ok";
-  top(page, "New chat", [], () => {
+  const ready = () => {
+    if (!form.inProject) return !can(eva(), "chat_place") || placesByAgent.get(placesKey())?.state === "ok";
+    if (!there?.programs.some(p => p.id === form.program)) return false;
+    if (form.project === FOLDER) return Boolean(form.folder.trim());
+    const project = there.projects.find(p => p.id === form.project);
+    return Boolean(project && !barred(project, form.program));
+  };
+  const head = top(page, "New chat", [], () => {
     title.textContent = "What should happen on " + page.name + "?";
     cannot.textContent = "The Eva on " + page.name + " cannot do this yet. Update it there, or choose Open its Eva in the menu of " + page.name + ".";
     only.textContent = eva()?.no_work ? "Chat runs on " + page.name + ". " + eva().no_work
@@ -768,6 +774,7 @@ function fresh(page) {
     const chats = can(eva(), "chat"), sessions = can(eva(), "work"), hasPlaces = can(eva(), "chat_place"), agents = eva()?.overview?.agents || [];
     if (!agents.some(a => a.id === form.agent)) form.agent = agents[0]?.id || "eva";
     if (eva()?.overview && !(chats && sessions)) form.inProject = !chats && sessions;
+    head.heading.textContent = form.inProject ? "New Work session" : "New chat";
     box.paint();
     const placeState = placesByAgent.get(placesKey())?.state || "";
     const key = JSON.stringify([chats, sessions, hasPlaces, can(eva(), "model_choice"), eva()?.no_work || "", agents.map(a => [a.id, a.name]), Boolean(there), form.inProject, placesKey(), placeState]);
@@ -778,7 +785,7 @@ function fresh(page) {
     box.form.hidden = Boolean(eva()?.overview) && !chats && !sessions;
     cannot.hidden = !box.form.hidden;
     if (box.form.hidden) return;
-    if (form.inProject && !there) void options();
+    if (form.inProject && !there && !optionsError && !checking) void options();
     const which = chats && sessions && el("div", { class: "there-kinds", attrs: { role: "group", "aria-label": "Where it works" } },
       ...[[false, "Chat"], [true, "Work session"]].map(([value, label]) =>
         el("button", { type: "button", text: label, attrs: { "aria-pressed": String(form.inProject === value) },
@@ -856,27 +863,38 @@ function fresh(page) {
   }
 
   async function options() {
+    checking = true;
     try { there = await work(computer, { do: "work_options", below: null }, signal); }
-    catch (e) { if (!signal.aborted) box.said.replaceChildren(note(failure(e), "error")); return; }
+    catch (e) { optionsError = failure(e); }
+    checking = false;
+    if (signal.aborted) return;
+    drawn = "";
     choose();
   }
 
   function projectFields() {
+    const retry = () => { optionsError = ""; there = null; drawn = ""; choose(); };
+    if (optionsError) return [note(optionsError, "error"), action("Try again", retry)];
     if (!there) return [loading("Looking at the projects there…")];
+    if (!there.programs.length) return [note("No Work agents are available on " + page.name + ". Set up an agent there, then check again.", "warn"), action("Check again", retry)];
     form.program ||= there.programs[0]?.id || "";
-    form.project ??= there.projects.find(project => !there.programs.length || there.programs.some(p => !barred(project, p.id)))?.id || FOLDER;
+    form.project ??= there.projects.find(project => !barred(project, form.program))?.id ||
+      there.projects.find(project => there.programs.some(p => !barred(project, p.id)))?.id || FOLDER;
     const redo = change => { Object.assign(form, change); keep(); drawn = ""; choose(); };
     // Two projects can have one name, and then only the folder tells them apart.
     const projects = there.projects.map(p => [p.id, there.projects.some(q => q !== p && q.name === p.name) ? p.name + " (" + (p.folder || p.id) + ")" : p.name]);
+    const programs = there.programs.map(p => [p.id, p.name]);
+    if (!programs.some(([id]) => id === form.program)) programs.unshift([form.program, "Agent unavailable", true]);
+    if (form.project && !projects.some(([id]) => id === form.project)) projects.unshift([form.project, "Project unavailable", true]);
     const presets = there.presets.filter(p => p.program === form.program).map(p => p.name);
     if (!presets.includes(form.preset)) form.preset = "";
     const folder = el("input", { class: "studio-input", type: "text", value: form.folder, placeholder: "demo-repo",
-      attrs: { list: "other-folders", autocomplete: "off", maxlength: "1024" }, on: { input: () => { form.folder = folder.value; keep(); } } });
+      attrs: { list: "other-folders", autocomplete: "off", maxlength: "1024" }, on: { input: () => { form.folder = folder.value; keep(); box.paint(); } } });
     const why = barred(there.projects.find(p => p.id === form.project), form.program);
     return [
-      select("Project", [...projects, [FOLDER, "Another folder"]], form.project, project => redo({ project })),
-      select("Agent", there.programs.map(p => [p.id, p.name]), form.program, program => redo({ program })),
-      !can(eva(), "model_choice") && presets.length && select("Model", [["", "The usual model there"], ...presets.map(p => [p, p])], form.preset, preset => { form.preset = preset; keep(); }),
+      field("Project", select("Project", [...projects, [FOLDER, "Another folder"]], form.project, project => redo({ project }))),
+      field("Agent", select("Agent", programs, form.program, program => redo({ program, preset: "" }))),
+      !can(eva(), "model_choice") && presets.length && field("Model", select("Model", [["", "The usual model there"], ...presets.map(p => [p, p])], form.preset, preset => { form.preset = preset; keep(); })),
       form.project === FOLDER && field("Folder", folder, "Under the home folder there."),
       form.project === FOLDER && el("datalist", { id: "other-folders" }, ...there.folders.map(name => el("option", { value: name }))),
       why && note(why, "warn"),

@@ -40,9 +40,9 @@ import { lastChange, refresh as refreshLastChange, workChangePlace, workChangeTr
 import { sourceList } from "./sources.js";
 import { attachPastedSecretGuard, keepDraftSecrets, protectedDraftText, withHiddenKeys } from "./secrets.js";
 import { hasCard, messageCard } from "./message-cards.js";
-import { cliEfforts, effortLabel as formatEffortLabel, hostSignIn, joinCliModel, modelAndLevel, signInText, splitCliModel } from "./chat-model-picker.js";
+import { ACP_ENGINE_LABELS, cliEfforts, effortLabel as formatEffortLabel, hostSignIn, joinCliModel, modelAndLevel, signInText, splitCliModel } from "./chat-model-picker.js";
 import { modelMenu } from "./model-menu.js";
-import { menuView, routeIn, rowName } from "./model-store.js";
+import { loadMenu, menuView, routeIn, rowName } from "./model-store.js";
 import { workModelView } from "./work-model-button.js";
 import { goalReport, nextSteps, persistence } from "./persistent.js";
 import { foldSteps, groupTime, groupWords, helperDetails, helperProgress, MODEL_WAIT } from "./step-groups.js";
@@ -111,7 +111,10 @@ const HARNESS_CHOICES = [
   { id: "codex", label: "Codex" },
   { id: "freehand", label: "FreeHand" },
   { id: "eva", label: "Eva Native" },
+  ...Object.entries(ACP_ENGINE_LABELS).map(([id, label]) => ({ id, label })),
 ];
+const isAcp = id => Object.hasOwn(ACP_ENGINE_LABELS, id);
+const hasOwnModels = id => id === "codex" || id === "claude" || isAcp(id);
 
 // Used only when the server does not list its trust modes.
 const TRUST_FALLBACK = chatModes("").map((mode) => ({ ...mode, id: mode.id === "smart" ? "experienced_engineer" : mode.id }));
@@ -256,20 +259,7 @@ function plural(n, one, many) {
 
 function harnessLabel(raw) {
   const key = String(raw || "").trim().toLowerCase();
-  switch (key) {
-    case "omp":
-      return "OMP";
-    case "freehand":
-      return "FreeHand";
-    case "claude":
-      return "Claude Code";
-    case "codex":
-      return "Codex";
-    case "eva":
-      return "Eva Native";
-    default:
-      return raw ? String(raw) : "Agent";
-  }
+  return HARNESS_CHOICES.find(h => h.id === key)?.label || (raw ? String(raw) : "Agent");
 }
 
 // The server names the trust modes (GET /api/local/presets `trust_modes`); these words are only
@@ -519,6 +509,7 @@ function needsNativeModel(harness, preset, report = state.presets) {
 // connection may need login even when the program is already installed.
 function missingAgent(harness, connection) {
   if (connection) return false;
+  if (isAcp(harness)) return state.presets?.agent_sign_in?.[harness]?.installed === false;
   if (harness === "omp" || harness === "freehand") return state.presets?.[harness]?.installed === false;
   return (harness === "codex" || harness === "claude") &&
     presetsForHarness(harness).some(p => p.name === "default" && p.source === "builtin" && p.ready === false);
@@ -757,7 +748,7 @@ let preparedLaunch = null;
 // own sign-in. Never use a matching display name or another agent's default.
 export function routeFromChat(agent, profile, accountReport, mode = "") {
   const harness = agent === "harness" ? "eva" : agent;
-  if ((harness !== "eva" && !usesSignIns(harness)) || typeof profile !== "string") return null;
+  if ((harness !== "eva" && !usesSignIns(harness) && !isAcp(harness)) || typeof profile !== "string") return null;
   let preset = harness === "eva" ? NATIVE_CHAT_DEFAULT : "default";
   let model_connection = profile;
   if (profile && isSignIn(profile)) {
@@ -1245,7 +1236,7 @@ function buildProjectRow(project, sessions, filterId) {
       type: "button",
       disabled: isStarting,
       text: choose || "Options…",
-      title: "Choose model, access and task",
+      title: "Choose agent, model, access and task",
       attrs: {
         "data-work-launcher": project.id,
         "data-work-start": choose && state.presets ? project.id : null,
@@ -2090,13 +2081,14 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let selectedPreset = "";
   let selectedThinking = "";
   let selectedPrimary = "";
-  // Codex and Claude Code take a model and effort for this session through their own options.
+  // An explicitly selected program stays selected when a model supports multiple routes.
+  let fixedProgram = Boolean(options?.fixedProgram || setupAgent);
   let cliModel = options?.cliModel || { model: "", effort: "" };
   let accountModels = {};
-  let checkingAgent = false;
+  const checkingAgents = new Set();
   // The model of a saved choice beside its preset: for Eva Native a level, for the others a model.
   function loadAgentModel(raw) {
-    const { model, effort } = splitCliModel(raw);
+    const { model, effort } = isAcp(selectedHarness) ? { model: raw || "", effort: "" } : splitCliModel(raw);
     const native = selectedHarness === "eva" && !connection;
     cliModel = native ? { model: "", effort: "" } : { model, effort };
     if (native) selectedThinking = effort;
@@ -2120,7 +2112,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
   let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ??
     (!initProf?.harness && !choice ? defaults(selectedHarness).model_connection : "");
-  if (options?.agent_model || (!options && !choice)) {
+  if (options?.agent_model || (!options && (!choice || initProf?.agent_model))) {
     loadAgentModel((initProf?.harness ? initProf : defaults(selectedHarness)).agent_model);
   }
   function ompDefaultPresetMeta() {
@@ -2258,6 +2250,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     const p = findProject();
     const profile = p?.last_profile || {};
     modelTouched = Boolean(choice);
+    fixedProgram = Boolean(setupAgent);
     selectedHarness = String(choice?.harness || profile.harness || setupAgent || defaultHarness()).toLowerCase();
     loadPresetValue(profile.harness === selectedHarness ? String(profile.preset || "")
       : choice ? "" : defaults(selectedHarness).preset);
@@ -2366,8 +2359,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       attrs: { "data-harness": h.id, "aria-label": h.label, "aria-pressed": selectedHarness === h.id ? "true" : "false" },
       on: {
         click: () => {
-          if (selectedHarness === h.id) return;
           modelTouched = true;
+          fixedProgram = true;
+          program.open = true;
+          if (selectedHarness === h.id) {
+            syncModelButton();
+            checkCliAgent();
+            return;
+          }
+          everything.reset();
           const profile = findProject()?.last_profile;
           // A project's shared default belongs to its agent. Keep explicit
           // choices, account handoffs and unavailable pins visible for review.
@@ -2433,6 +2433,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     // alongside the access choices they apply to.
     (selectedHarness === "eva" ? agentGuide : accessGuide).append(harnessHint);
     for (const btn of harnessBtns) {
+      const id = btn.dataset.harness;
+      btn.hidden = isAcp(id) && selectedHarness !== id && !state.presets?.agent_sign_in?.[id]?.installed;
       btn.setAttribute("aria-pressed", btn.dataset.harness === selectedHarness ? "true" : "false");
     }
   }
@@ -2501,22 +2503,25 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   // The levels a model on your own server takes. The preset names the model.
   const nativeLevels = () => selectedHarness === "eva" && !connection && selectedPreset.startsWith("lane:") &&
     presetsForHarness("eva").find(p => p.name === selectedPreset)?.thinking_levels || [];
-  const choosesCliModel = () => ["codex", "claude"].includes(selectedHarness) &&
+  const choosesCliModel = () => hasOwnModels(selectedHarness) &&
     state.presets?.agent_model === true && !missingAgent(selectedHarness, connection);
   const cliModels = () => connection ? accountModels[connection] || []
     : hostSignIn(connectionReport, selectedHarness)?.models || [];
   // Runs only after the owner picks the agent or opens its model list, never when the page loads.
   async function checkCliAgent() {
-    if (!choosesCliModel() || checkingAgent) return;
+    if (!choosesCliModel() || (connection && workConnectionInfo(connectionReport, selectedHarness, connection).blocked)) return;
     const agent = selectedHarness, account = connection;
+    const key = account || agent;
+    if (checkingAgents.has(key)) return;
     const known = hostSignIn(connectionReport, agent);
     if (account ? accountModels[account] : !known || (known.state === "signed_in" && known.models.length)) return;
     // The owner may have signed in since the last look.
     const recheck = known?.state === "signed_out";
-    checkingAgent = true;
+    checkingAgents.add(key);
     const found = await checkAgentSignIn(account ? { action: "models", id: account } : { action: "host", agent, recheck }).catch(() => null);
-    checkingAgent = false;
+    checkingAgents.delete(key);
     if (!found || state.openDialog !== dialog) return;
+    if (isAcp(agent)) loadMenu({ force: true });
     if (account) accountModels = { ...accountModels, [account]: found.choices || [] };
     else if (connectionReport?.agent_sign_in) {
       connectionReport = { ...connectionReport, agent_sign_in: { ...connectionReport.agent_sign_in,
@@ -2734,7 +2739,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       fullAccess: everything.chosen(),
       // Until the models arrive, the agent shown is only a guess.
       options: refreshing && !modelTouched ? null : {
-        harness: selectedHarness, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), cliModel, model_connection: connection,
+        harness: selectedHarness, fixedProgram, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), cliModel, model_connection: connection,
         agent_model: selectedHarness === "eva" && !connection ? joinCliModel("", selectedThinking) : "",
         trust_mode: once?.previous ?? selectedTrust,
         advisor, worktree, rememberLaunch, reviewedNative, native_tools: nativeTools,
@@ -2753,6 +2758,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       report: connectionReport, harness: selectedHarness, value: connection, trust: selectedTrust, conflict: conflict(),
       onChange: (value) => {
         connection = value;
+        cliModel = { model: "", effort: "" };
         selectedPrimary = "";
         selectedThinking = "";
         inheritedConnection = null;
@@ -2889,7 +2895,12 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         syncPresets();
       },
     });
-    modelButton.update({ ...view, disabled: submitting || !state.presets });
+    const id = selectedHarness === "eva" ? "harness" : selectedHarness;
+    modelButton.update({ ...view, disabled: submitting || !state.presets,
+      program: fixedProgram ? { id, label: harnessLabel(selectedHarness) } : null,
+      allow: fixedProgram ? (account, row) => row?.route
+        ? routeIn(row, id).work.harness === selectedHarness : account.engine === id : null,
+    });
     programValue.textContent = harnessLabel(selectedHarness);
     // What needs an answer is never folded away.
     if (state.presets && (launchBlocked || presetUnavailable() || primaryUnavailable() || conflict())) program.open = true;
@@ -2902,6 +2913,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       if (state.openDialog !== dialog || !dialog.open) return;
       if (report) connectionReport = state.presets = report;
     }
+    if (fixedProgram && work.harness !== selectedHarness) return;
+    if (work.harness !== selectedHarness) everything.reset();
     selectedHarness = work.harness;
     connection = work.model_connection;
     inheritedConnection = null;
@@ -3523,6 +3536,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         el("div", { class: "work-launch-settings" }, optionsPanel, pluginPicker.box, skillPicker.box, rememberRow),
       ),
       el("div", { class: "work-launch-config" },
+        el("div", { class: "field work-launch-agent" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup),
         el("div", { class: "field work-pick-field" }, el("span", { class: "field-label", text: "Model" }), modelButton, presetHint, connectionHint, agentGuide, nativeRow, goalField),
         el("div", { class: "work-launch-settings" },
           program,
@@ -3545,10 +3559,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     ),
   );
 
-  // Eva takes the program that fits the model. A person can fix another one here.
   program.append(
-    el("summary", {}, el("span", { text: "Agent program" }), programValue, icon("chevron")),
-    el("div", { class: "field work-launch-agent" }, harnessGroup),
+    el("summary", {}, el("span", { text: "Agent settings" }), programValue, icon("chevron")),
     el("div", { class: "work-model-fields" },
       el("div", { class: "work-model-pair" }, presetField, mainModelField), connectionField, thinkingField, quickSwitchBar));
 
@@ -3652,8 +3664,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         inheritedConnection = connection;
         loadPresetValue(resolved.preset);
         loadAgentModel(resolved.agent_model);
-        syncHarnessButtons();
       }
+      syncHarnessButtons();
       syncPresets();
       if (!trustTouched && (!connection || choice?.fromChat)) selectedTrust = initialTrust();
       buildTrustOptions();
@@ -5786,7 +5798,7 @@ function syncSessionModel(slots, s) {
   const omp = s?.harness === "omp";
   const live = isLiveSession(s);
   const eligible = omp ? live && !s.model_connection
-    : ["eva", "codex", "claude"].includes(s?.harness) && (live || isResumable(s)) && state.presets?.session_choice === true;
+    : (s?.harness === "eva" || hasOwnModels(s?.harness)) && (live || isResumable(s)) && state.presets?.session_choice === true;
   // A message on hold does not keep the agent busy.
   const free = !omp || (s?.status === "idle" && state.queue.every((item) => item.held) &&
     !state.pendingQuestions.length && !state.pendingApprovals.length);

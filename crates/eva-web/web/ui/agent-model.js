@@ -3,20 +3,11 @@
 import { el } from "./dom.js";
 import { action, field, head, link, note, row, select, stack, sub } from "./studio.js";
 import { directChatAccounts } from "./model-connections.js";
-import { effortLabel } from "./chat-model-picker.js";
+import { ACP_ENGINE_LABELS, effortLabel } from "./chat-model-picker.js";
 import { modelMenu } from "./model-menu.js";
 import { findRow, menuView, watchMenu, withLevel } from "./model-store.js";
 
-export const ACP_ENGINE_LABELS = {
-  copilot: "GitHub Copilot",
-  grok: "Grok Build",
-  cursor: "Cursor",
-  kimi: "Kimi Code",
-  qwen: "Qwen Code",
-  opencode: "OpenCode",
-  goose: "Goose",
-  gemini: "Gemini CLI",
-};
+export { ACP_ENGINE_LABELS };
 
 export const engineLabel = (key) => ({
   harness: "Eva Native", omp: "OMP", pi: "Pi", claude: "Claude Code",

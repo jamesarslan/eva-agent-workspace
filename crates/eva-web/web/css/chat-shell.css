@@ -14,7 +14,9 @@
 .chat-space-title > [data-tool=screen] { margin-inline-start:auto; }
 .chat-space-title > [data-tool=screen] + [data-tool=overview] { margin-inline-start:0; }
 .chat-space-edit { display:flex; flex:none; align-items:center; gap:8px; max-width:40%; color:var(--text); text-decoration:none; }
-.chat-space-edit:hover { color:var(--accent); text-decoration:none; }
+.chat-space-edit { background:transparent; font:inherit; border:0; border-radius:var(--radius-md); padding:5px 8px; cursor:pointer; }
+.chat-space-edit > .icon { width:14px; height:14px; flex:none; color:var(--text-muted); }
+.chat-space-edit:is(:hover,[aria-expanded=true]) { background:var(--surface-hover); }
 .chat-space-edit strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
 .chat-space-edit .agent-portrait.sm { width:26px; height:26px; flex:none; }
 .chat-space-title .chat-proj-bar { flex:0 1 auto; min-width:0; margin:0; padding:0; border:0; background:none; }
@@ -28,7 +30,7 @@
   .chat-layout, .chat-layout .chat-view { min-height:100cqh; }
   /* The conversation keeps a calm width in the middle. The bar above it uses the whole pane. */
   .chat-layout .chat-view { max-width:none; padding-top:0; padding-bottom:var(--space-6); }
-  .chat-view > :not(.chat-space-title,.sr-only) { width:100%; max-width:860px; margin-inline:auto; }
+  .chat-view > :not(.chat-space-title,.sr-only) { width:100%; max-width:var(--conversation-width); margin-inline:auto; }
   .chat-view .chat-space-title { margin-inline:calc(-1 * var(--page-pad)); padding-inline:12px; }
   .chat-view .chat-composer-wrap { bottom:0; padding-bottom:var(--space-5); }
 

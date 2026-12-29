@@ -618,13 +618,14 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
 }
 .work-launch-agent .segmented {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   width: 100%;
   gap: var(--space-1);
   padding: var(--space-1);
   border-radius: var(--radius-md);
   background: var(--surface-control);
 }
+.work-launch-agent .segmented .seg-btn[hidden] { display: none; }
 .work-launch-agent .segmented .seg-btn {
   justify-content: center;
   flex: 1 1 auto;
@@ -1211,7 +1212,7 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
 
 .work-stream-col {
   width: 100%;
-  max-width: 100%;
+  max-width: var(--conversation-width);
   min-width: 0;
   display: grid;
   gap: var(--space-6);

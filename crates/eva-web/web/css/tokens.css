@@ -1,4 +1,5 @@
 /* Design tokens carried over from the Agent Workbench desktop interface (MIT). */
+:root { --conversation-width: 48rem; }
 :root,
 :root[data-theme="light"] {
   color-scheme: light;

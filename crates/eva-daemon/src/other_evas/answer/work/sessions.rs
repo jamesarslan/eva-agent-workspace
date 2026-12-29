@@ -168,6 +168,11 @@ fn prepare(here: &Here, actor: &str, new: New) -> Result<CreateWorkSessionReques
         _ => {
             at(place, &mut request);
             if let Some(pick) = selected {
+                // A project may remember Advisor from another program.
+                // It cannot be combined with the account just selected.
+                if !pick.route.work.model_connection.is_empty() {
+                    request.advisor = Some(false);
+                }
                 let (preset, model) = pick.work_fields();
                 request.preset = Some(preset);
                 request.agent_model = Some(model).filter(|m| !m.is_empty());
