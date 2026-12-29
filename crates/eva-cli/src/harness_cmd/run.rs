@@ -68,6 +68,10 @@ pub(crate) struct RunArgs {
     #[arg(long, requires = "preset", conflicts_with_all = ["no_workers", "background"])]
     plan_first: bool,
 
+    /// Let the primary choose whether to request one read-only plan from the preset's worker.
+    #[arg(long, requires = "preset", conflicts_with_all = ["plan_first", "no_workers", "background", "session", "continue_session"])]
+    auto_plan: bool,
+
     /// Allow offline commands without prompting in a disposable project (requires --allow files). Confines --check too. Needs macOS sandbox-exec or Linux Bubblewrap.
     #[arg(long, requires = "allow", conflicts_with_all = ["background", "yolo", "add_dirs", "session", "continue_session", "plugins", "all_plugins", "allow_tools", "kits"])]
     sandbox_commands: bool,
@@ -122,6 +126,9 @@ struct Used {
     /// The part of `tokens_in` that the service had kept from an earlier request.
     tokens_cached: u64,
     tokens_out: u64,
+    /// Sum only when every reply, including the planner, reported a price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reported_cost_usd: Option<f64>,
 }
 
 /// A line of `--output-format stream-json`: the sums so far, for a run that is stopped hard later.
@@ -133,7 +140,9 @@ struct UsageLine<'a> {
 }
 
 impl Used {
-    fn add(&mut self, usage: Option<&Usage>) {
+    fn add(&mut self, usage: Option<&Usage>, price: Option<f64>) {
+        let previous = if self.requests == 0 { Some(0.0) } else { self.reported_cost_usd };
+        self.reported_cost_usd = previous.zip(price).map(|(a, b)| a + b).filter(|v| v.is_finite());
         self.requests += 1;
         if let Some(usage) = usage {
             self.tokens_in += usage.prompt_tokens;
@@ -283,8 +292,8 @@ pub(super) fn check_background_args(args: &RunArgs) -> Result<(), String> {
     if args.sandbox_commands {
         return Err("The command sandbox is only available in foreground runs.".into());
     }
-    if args.plan_first {
-        return Err("`--plan-first` needs a foreground run.".into());
+    if args.plan_first || args.auto_plan {
+        return Err("Planning needs a foreground run.".into());
     }
     if args.check.is_configured() {
         return Err("`--check` cannot be used with `--background`.".into());
@@ -599,6 +608,9 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
     if args.plan_first && common.max_steps < 3 {
         return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, "`--plan-first` needs at least 3 steps.")));
     }
+    if args.auto_plan && common.max_steps < 4 {
+        return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, "`--auto-plan` needs at least 4 steps.")));
+    }
     // Holds a piped file until the run is over.
     let mut pasted = Pasted::new();
     let (task, files) = match asked(args, &mut pasted) {
@@ -606,7 +618,7 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
         Err(message) => return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, message))),
     };
     if let Some(chosen) = crate::front::programs::resolve_run_target(&crate::eva_data_dir(), common) {
-        if args.sandbox_commands || args.plan_first {
+        if args.sandbox_commands || args.plan_first || args.auto_plan {
             return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, "Choose an Eva Native model for sandboxed commands or planning.")));
         }
         let folder = crate::harness_cmd::resolve_workspace(common.workspace.as_deref())
@@ -654,7 +666,7 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
     let counter = Arc::clone(&used);
     let count = Arc::new(move |usage: Option<&Usage>, _| {
         let mut sums = counter.lock().unwrap_or_else(|e| e.into_inner());
-        sums.add(usage);
+        sums.add(usage, eva_harness::reported_cost());
         if view == View::Events {
             // Printed before the lock is given back, so the sums only grow from line to line.
             if let Ok(line) = serde_json::to_string(&UsageLine { r#type: "usage", usage: &sums }) {
@@ -666,7 +678,13 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
         Ok(run) => run,
         Err(failure) => return Ok(Err(failure)),
     };
-    run.plan_first = args.plan_first;
+    run.planning = if args.auto_plan {
+        super::planning::Mode::Optional
+    } else if args.plan_first {
+        super::planning::Mode::First
+    } else {
+        super::planning::Mode::Off
+    };
     let refusals = Arc::new(Mutex::new(Refusals::default()));
     run.approval = noting_refusals(run.approval, Arc::clone(&refusals), never(&run.folder));
     report.model = Some(run.connection.model.clone());
@@ -1116,6 +1134,18 @@ pub(super) fn filled_report() -> serde_json::Value {
 mod tests {
     use super::*;
     use eva_harness::{ApprovalPolicy, ApprovalRequest, ToolKind};
+
+    #[test]
+    fn a_missing_price_keeps_a_partial_cost_out_of_the_total() {
+        let mut used = Used::default();
+        for cost in [0.25, 0.125] {
+            used.add(None, Some(cost));
+        }
+        assert_eq!(used.reported_cost_usd, Some(0.375));
+        used.add(None, None);
+        used.add(None, Some(0.25));
+        assert!(serde_json::to_value(used).unwrap().get("reported_cost_usd").is_none());
+    }
 
     #[test]
     fn a_pipe_brings_a_text_or_a_file() {

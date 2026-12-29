@@ -1,4 +1,4 @@
-//! One explicit, read-only planning pass before the first primary request.
+//! One read-only plan, scheduled up front or requested by the primary.
 
 use eva_agent::secrets::Hidden;
 use eva_harness::{HarnessEvent, Tool, ToolContext, ToolSecretHook, UsageObserver, Workspace};
@@ -40,6 +40,11 @@ impl Planner {
         })
     }
 
+    fn summary(&self, requests: usize, summary: &str) -> String {
+        let unit = if requests == 1 { "request" } else { "requests" };
+        format!("Planner {} ({requests} {unit}) · {summary}", self.model)
+    }
+
     pub(super) fn run(
         self,
         tool: TaskTool,
@@ -63,7 +68,6 @@ impl Planner {
         };
         let output = tool.run(args, &ctx);
         let requests = self.requests.load(Ordering::Relaxed);
-        let unit = if requests == 1 { "request" } else { "requests" };
         let summary = if output.is_error {
             output.content.trim()
         } else {
@@ -73,7 +77,7 @@ impl Planner {
             tool_call_id: CALL.into(),
             name: "task".into(),
             ok: !output.is_error,
-            summary: format!("Planner {} ({requests} {unit}) · {summary}", self.model),
+            summary: self.summary(requests, summary),
             change: None,
             code: None,
         });
@@ -86,5 +90,74 @@ impl Planner {
             )
         };
         (note, requests)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Off,
+    First,
+    Optional,
+}
+
+pub(super) const CHOICE: &str = "
+Decide early whether a separate investigation would help. For a change spanning several
+components or tricky interacting rules, you can call task once with one focused question
+for a read-only planner. For straightforward edits, proceed directly. The planner uses
+your step budget. Check its findings, make the edits and verify the result yourself.";
+
+/// The primary chooses by making a real tool call. No classifier, speculative
+/// model request or second planner on a failed check.
+pub(super) struct OptionalPlan {
+    planner: Planner,
+    tool: TaskTool,
+}
+
+impl OptionalPlan {
+    pub(super) fn new(planner: Planner, tool: TaskTool) -> Self {
+        Self { planner, tool }
+    }
+}
+
+impl Tool for OptionalPlan {
+    fn name(&self) -> &str {
+        self.tool.name()
+    }
+    fn description(&self) -> &str {
+        "Ask a read-only planner to inspect the project and suggest changes and tests. Optional, once per run. Give one self-contained assignment in tasks."
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        self.tool.parameters_schema()
+    }
+    fn kind(&self) -> eva_harness::ToolKind {
+        self.tool.kind()
+    }
+    fn summarize(&self, _: &serde_json::Value) -> String {
+        format!("Planning with {} (read-only)", self.planner.model)
+    }
+    fn run(&self, _: serde_json::Value, _: &ToolContext<'_>) -> eva_harness::ToolOutput {
+        eva_harness::ToolOutput::err("Planning needs a turn with a step budget.")
+    }
+    fn run_with_budget(
+        &self,
+        args: serde_json::Value,
+        ctx: &ToolContext<'_>,
+        remaining: usize,
+    ) -> (eva_harness::ToolOutput, usize) {
+        use eva_harness::ToolOutput;
+        // The helper may need a final tool-free reply. Keep one step for the
+        // primary too, and charge only the requests the helper actually made.
+        if remaining <= self.tool.planner_request_limit() {
+            return (
+                ToolOutput::err("Too few steps remain for planning. Continue independently."),
+                0,
+            );
+        }
+        let mut output = self.tool.run(args, ctx);
+        let used = self.planner.requests.swap(0, Ordering::Relaxed);
+        if used > 0 {
+            output.summary = self.planner.summary(used, &output.summary);
+        }
+        (output, used)
     }
 }

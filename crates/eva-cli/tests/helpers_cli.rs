@@ -109,7 +109,7 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
         stream,
         "HTTP/1.1 200 OK\r\nServer: llama.cpp\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     );
-    let planning = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("read-only planner"));
+    let planning = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("You are the read-only planner."));
     let reply = if planning && !has_tool_result {
         let call = json!({
             "index": 0, "id": "inspect", "type": "function",
@@ -123,6 +123,16 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
             "function": {"name": "run_command", "arguments": json!({"program":"sh", "args":["-c", line]}).to_string()}
         });
         json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
+    } else if has_task && !has_tool_result && user_text == "Inspect before deciding" {
+        let call = json!({"index":0, "id":"read-first","type":"function",
+            "function":{"name":"read_file","arguments":json!({"path":"entry.txt"}).to_string()}});
+        json!({"choices":[{"index":0, "delta":{"tool_calls":[call]}, "finish_reason":"tool_calls"}]})
+    } else if has_task && ((!has_tool_result && user_text == "Trace the migration")
+        || (user_text == "Inspect before deciding" && !messages.iter().any(|m| m["tool_call_id"] == "ask-plan"))) {
+        let args = json!({"tasks": ["Inspect the migration in entry.txt and propose a test."]});
+        let call = json!({"index":0, "id":"ask-plan", "type":"function",
+            "function":{"name":"task","arguments":args.to_string()}});
+        json!({"choices":[{"index":0, "delta":{"tool_calls":[call]}, "finish_reason":"tool_calls"}]})
     } else if has_task && !has_tool_result && user_text.to_ascii_lowercase().contains("spawn") {
         let args = json!({
             "tasks": [
@@ -339,6 +349,65 @@ enabled = true
 base_url = "{}"
 model = "demo-model"
 "#, primary.url, worker.url)
+}
+
+#[test]
+fn auto_plan_charges_only_the_planner_the_primary_calls() {
+    let primary = ScriptedServer::start(4, vec![]);
+    let worker = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
+    std::fs::write(place.at("demo-repo/entry.txt"), "Local evidence").unwrap();
+    assert!(place.cli(&["level", "balanced"]).0);
+    assert!(place.cli(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]).0);
+    for args in [
+        vec!["run", "--auto-plan", "test"],
+        vec!["run", "--auto-plan", "--preset", "coding", "--plan-first", "test"],
+        vec!["run", "--auto-plan", "--preset", "coding", "--no-workers", "test"],
+        vec!["run", "--auto-plan", "--preset", "coding", "--background", "test"],
+        vec!["run", "--auto-plan", "--preset", "coding", "--max-steps", "3", "test"],
+    ] {
+        assert!(!place.cli(&args).0, "{args:?}");
+    }
+    assert!(primary.requests().is_empty());
+    let run = |prompt: &str| {
+        let (ok, out, err) = place.cli(&[
+            "run", "--preset", "coding", "--auto-plan", "--output-format", "stream-json",
+            "--max-steps", "6", "--ask", "everything", "--allow", "files", prompt,
+        ]);
+        assert!(ok, "{out} {err}");
+        out.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>()
+    };
+    let solo = run("Explain the file");
+    assert_eq!(solo.last().unwrap()["helpers_started"], 0);
+    assert_eq!(solo.last().unwrap()["steps"], 1);
+    assert!(tool_names(&primary.requests()[0]).contains(&"task".to_string()));
+    assert!(worker.requests().is_empty());
+    let stream = run("Trace the migration");
+    let result = stream.last().unwrap();
+    assert_eq!(result["helpers_started"], 1, "{stream:?}");
+    assert_eq!(result["steps"], 4);
+    assert_eq!(result["usage"]["requests"], 4);
+    assert!(result["usage"].get("reported_cost_usd").is_none());
+    assert!(stream.iter().any(|e| e["type"] == "tool_finished" && e["tool_call_id"] == "ask-plan"
+        && e["summary"].as_str().unwrap_or("").contains("2 requests")));
+    assert!(!stream.iter().any(|e| e["tool_call_id"] == "eva-plan-first"));
+    let helpers = worker.requests();
+    assert_eq!(helpers.len(), 2);
+    assert!(helpers[0]["messages"].to_string().contains("read-only planner"));
+    assert!(helpers[1]["messages"].to_string().contains("Local evidence"));
+    assert!(helpers.iter().flat_map(tool_names).all(|t| matches!(t.as_str(), "read_file" | "list_dir" | "search_files")));
+    assert!(primary.requests().last().unwrap()["messages"].to_string().contains("Combined findings"));
+    // Only four of six steps remain. The planner needs four and the primary
+    // must keep one to answer. No extra request should leave the process.
+    let late = run("Inspect before deciding");
+    assert_eq!(late.last().unwrap()["helpers_started"], 0);
+    assert_eq!(late.last().unwrap()["steps"], 3);
+    assert!(late.iter().any(|e| e["type"] == "tool_finished" && e["name"] == "task"
+        && e["ok"] == false && e["summary"].as_str().unwrap_or("").contains("Too few steps")));
+    // A request for multiple workers never expands the scope.
+    assert_eq!(run("spawn two checks").last().unwrap()["helpers_started"], 0);
+    assert_eq!(worker.requests().len(), 2);
 }
 
 #[test]

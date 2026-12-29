@@ -152,6 +152,12 @@ pub trait Tool: Send + Sync {
     /// Run the tool with validated JSON arguments.
     fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput;
 
+    /// A tool that delegates within the caller's turn must reserve room before it
+    /// starts, and return the actual number of additional model steps it used.
+    fn run_with_budget(&self, args: Value, ctx: &ToolContext<'_>, _remaining: usize) -> (ToolOutput, usize) {
+        (self.run(args, ctx), 0)
+    }
+
     /// Build the wire specification advertised to models.
     fn spec(&self) -> ToolSpec {
         ToolSpec {

@@ -321,6 +321,7 @@ pub struct Harness {
     config: HarnessConfig,
     max_declines: Option<usize>,
     max_tool_calls: Option<usize>,
+    final_report: Option<wrap_up::FinalReport>,
     question_gate: Option<Arc<dyn QuestionGate>>,
     todo_enabled: bool,
     standing_notes: Vec<String>,
@@ -359,6 +360,7 @@ impl Harness {
             config,
             max_declines: Some(DEFAULT_MAX_DECLINES),
             max_tool_calls: None,
+            final_report: None,
             question_gate: None,
             todo_enabled: false,
             standing_notes: Vec::new(),
@@ -2239,9 +2241,11 @@ impl Harness {
                     run_args
                 };
                 let files_before = files_seen::Before::look(&mut sums, session, &self.workspace, &call.name, &parsed_args);
-                let mut output = self
-                    .read_kept_output(session, &call.name, &exec_args, &ctx)
-                    .unwrap_or_else(|| tool.run(exec_args, &ctx));
+                let (mut output, extra_steps) = match self.read_kept_output(session, &call.name, &exec_args, &ctx) {
+                    Some(output) => (output, 0),
+                    None => tool.run_with_budget(exec_args, &ctx, self.config.max_steps.saturating_sub(steps)),
+                };
+                steps = steps.saturating_add(extra_steps);
                 let code = output.summary.strip_prefix("exit ").and_then(|code| code.parse().ok()).filter(|_| output.is_error);
                 if let Some(hook) = &self.config.secret_hook {
                     output.content = hook.scrub_output(&output.content);

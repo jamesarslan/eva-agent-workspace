@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Use `eva run --preset coding --auto-plan` to let the primary decide whether to request one read-only plan. At the investigation limit, a planner can finish with a proposed edit and a check tied to code it saw. JSON usage includes the OpenRouter cost when every reply reports it.
+
 - In a foreground Native run, use `--plan-first` with a preset for one read-only investigation before edits. Use `--sandbox-commands --allow files` in a disposable project to run commands and checks offline on supported macOS and Linux systems. [Examples and limits](docs/commands.md#eva-run)
 
 - Choose a [Native preset](docs/models-and-lanes.md#native-presets) in Models or with `eva native`. Chat, Work, the terminal, bots and routines can share a main model and a read-only worker. Pinned models keep their own settings. Run `eva run --no-workers` to work alone.

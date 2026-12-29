@@ -48,7 +48,20 @@ pub(super) enum LimitKind {
     ToolCalls(usize),
 }
 
+pub(super) struct FinalReport {
+    prompt: &'static str,
+    complete: fn(&[Message], &str) -> bool,
+}
+
 impl Harness {
+    /// For bounded investigations the final tool-free request can deliver the
+    /// assignment itself. Only a normal stop with evidence accepted by the
+    /// caller counts. This replaces the summary request without adding a call.
+    pub fn with_final_report(mut self, prompt: &'static str, complete: fn(&[Message], &str) -> bool) -> Self {
+        self.final_report = Some(FinalReport { prompt, complete });
+        self
+    }
+
     /// Whether the reply to a request without tools says something to the person. A call written as
     /// text does not.
     pub(super) fn answers(&self, session: &Session, reply: &str) -> bool {
@@ -118,6 +131,7 @@ impl Harness {
             },
         )?;
 
+        let wrap_prompt = self.final_report.as_ref().map_or(wrap_prompt, |report| report.prompt);
         let said = session.notes().len();
         session.add_note(if not_asked_after_declines > 0 {
             format!("{wrap_prompt} {NOT_ASKED_WRAP_UP_SENTENCE}")
@@ -196,8 +210,12 @@ impl Harness {
                 last_reasoning = reply.reasoning.clone();
                 last_usage = reply.usage.clone();
                 if self.answers(session, &reply.content) {
-                    concluded = matches!(limit_kind, LimitKind::RepeatedSources)
-                        && reply.finish_reason == FinishReason::Stop && reply.tool_calls.is_empty();
+                    concluded = reply.finish_reason == FinishReason::Stop
+                        && reply.tool_calls.is_empty()
+                        && match &self.final_report {
+                            Some(report) => (report.complete)(session.messages(), strip_inline_thinking(&reply.content).trim()),
+                            None => matches!(limit_kind, LimitKind::RepeatedSources),
+                        };
                     last_answer = reply.content.clone();
                     session.append_message(Message::assistant_with_provider_data(
                         reply.content,

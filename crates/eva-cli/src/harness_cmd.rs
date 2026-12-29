@@ -652,7 +652,7 @@ const NOBODY_ANSWERS: &str = "Nobody answers questions during this run, so decid
 /// Everything for a run or a chat that prints and reads plain lines.
 struct PlainRun {
     mode: ApprovalMode,
-    plan_first: bool,
+    planning: planning::Mode,
     args: HarnessCommonArgs,
     nobody: bool,
     extra_usage: Option<UsageObserver>,
@@ -827,7 +827,7 @@ impl PlainRun {
         let helpers = crate::front::helpers::FolderHelpers::new(None);
         Ok(Self {
             mode,
-            plan_first: false,
+            planning: planning::Mode::Off,
             args: args.clone(),
             nobody,
             extra_usage,
@@ -916,7 +916,8 @@ impl PlainRun {
         self.asking.hears(crate::judge_cmd::talk(session, &message, self.connection.working()));
         self.harness.attach(eva_turns::sent_files(session));
         let mut directives = eva_helpers::Directives::parse(prompt);
-        if self.plan_first {
+        let planning = self.planning != planning::Mode::Off;
+        if planning {
             // Even a swarm directive or a later failed check cannot start another worker.
             directives.workers = false;
         }
@@ -950,7 +951,7 @@ impl PlainRun {
             None => self.connection.with_files(),
         };
         let mut planner = None;
-        let use_helpers = if self.plan_first {
+        let use_helpers = if planning {
             was_new
         } else {
             self.mode == ApprovalMode::Chat || directives.workers || self.connection.preset_active
@@ -965,20 +966,25 @@ impl PlainRun {
                     as Arc<dyn Fn() -> Option<AskPerson> + Send + Sync>
             });
             let lane = self.connection.helper_lane();
-            let plan = self.plan_first.then(|| planning::Planner::new(&lane));
+            let plan = planning.then(|| planning::Planner::new(&lane));
             let mut usage = self.extra_usage.clone();
             if let Some(plan) = &plan {
                 usage = Some(plan.counting(usage));
             }
+            let mut helper_args = self.args.clone();
+            if self.planning == planning::Mode::Optional {
+                // The primary spends at least one step requesting the plan.
+                helper_args.max_steps = helper_args.max_steps.saturating_sub(1);
+            }
             let task_tool = crate::front::helpers::build_turn_task_tool(crate::front::helpers::TurnTaskParams {
-                planner: self.plan_first,
+                planner: planning,
                 folder_tools: !self.args.sandbox_commands && (directives.workers || !self.connection.preset_active),
                 plugins: self.plugins.0.clone(),
                 connection_lane: lane,
                 helper_options: self.connection.helper_options(),
                 conversation_model: self.connection.model.clone(),
                 window_tokens: window.window().tokens,
-                args: self.args.clone(),
+                args: helper_args,
                 settings: self.connection.settings.clone(),
                 mode: self.mode,
                 asking: Arc::clone(&self.asking),
@@ -990,8 +996,12 @@ impl PlainRun {
                 ask_plain,
             });
             if let Some(plan) = plan {
-                planner = Some((plan, task_tool));
-                self.harness.remove_tool("task");
+                if self.planning == planning::Mode::Optional {
+                    self.harness.register_tool(Box::new(planning::OptionalPlan::new(plan, task_tool)));
+                } else {
+                    planner = Some((plan, task_tool));
+                    self.harness.remove_tool("task");
+                }
             } else {
                 self.harness.register_tool(Box::new(task_tool));
             }
@@ -999,7 +1009,10 @@ impl PlainRun {
             self.harness.remove_tool("task");
         }
         let prev_note = self.harness.standing_note().map(str::to_string);
-        let extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active && !self.plan_first);
+        let mut extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active && !planning);
+        if self.planning == planning::Mode::Optional && use_helpers && !self.args.no_workers {
+            extra.push_str(planning::CHOICE);
+        }
         if !extra.is_empty() {
             let combined = match &prev_note {
                 Some(base) if !base.is_empty() => format!("{base}\n\n{extra}"),
