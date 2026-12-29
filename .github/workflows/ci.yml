@@ -172,8 +172,49 @@ jobs:
           grep -Fq '<body>ready</body>' "$scratch/page"
           echo "EVA_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
 
+      # On macOS these two targets spend about nine minutes waiting on
+      # terminal and MCP traffic. Link once before the two Cargo invocations.
+      - name: Build macOS CLI tests
+        if: runner.os == 'macOS' && matrix.suite == 'eva-cli'
+        shell: bash
+        run: |
+          cargo test --locked -p eva-cli --no-run
+          cargo metadata --locked --format-version 1 --no-deps |
+            jq -er '.packages[] | select(.name == "eva-cli") | .targets[]
+              | select(.test or .doctest)
+              | if .kind == ["bin"] then empty
+                elif .kind == ["test"] then .name
+                else error("Unassigned CLI test target: " + .name) end' > "$RUNNER_TEMP/cli-tests"
+
+      - parallel:
+          - name: Test macOS terminal rig and MCP
+            if: runner.os == 'macOS' && matrix.suite == 'eva-cli'
+            shell: bash
+            run: |
+              scratch=$(mktemp -d "$RUNNER_TEMP/cli-rig.XXXXXX")
+              trap 'rm -rf "$scratch"' EXIT
+              export USERPROFILE="$scratch/home" EVA_HOME="$scratch/eva-home"
+              mkdir -p "$USERPROFILE" "$EVA_HOME"
+              cargo test --locked -p eva-cli --no-fail-fast --test rig --test mcp_serve_every_tool
+          - name: Test macOS CLI binaries and remaining integrations
+            if: runner.os == 'macOS' && matrix.suite == 'eva-cli'
+            shell: bash
+            run: |
+              scratch=$(mktemp -d "$RUNNER_TEMP/cli-other.XXXXXX")
+              trap 'rm -rf "$scratch"' EXIT
+              export USERPROFILE="$scratch/home" EVA_HOME="$scratch/eva-home"
+              mkdir -p "$USERPROFILE" "$EVA_HOME"
+              targets=(--bins)
+              while IFS= read -r test; do
+                case "$test" in
+                  rig|mcp_serve_every_tool) continue ;;
+                esac
+                targets+=(--test "$test")
+              done < "$RUNNER_TEMP/cli-tests"
+              cargo test --locked -p eva-cli --no-fail-fast "${targets[@]}"
+
       - name: Test ${{ matrix.suite }} (Unix)
-        if: runner.os != 'Windows' && matrix.suite != 'standalone'
+        if: runner.os != 'Windows' && matrix.suite != 'standalone' && !(runner.os == 'macOS' && matrix.suite == 'eva-cli')
         shell: bash
         run: |
           SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
