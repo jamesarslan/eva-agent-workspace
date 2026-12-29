@@ -46,6 +46,7 @@ pub(crate) mod omp_work;
 mod openrouter_catalog;
 pub(crate) mod menu;
 mod setup_package;
+mod native_presets;
 mod sign_ins;
 mod plugin_sharing;
 mod plugin_sources;
@@ -2316,7 +2317,7 @@ const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
 const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
 mod shared;
 pub(crate) use shared::{checked_provider_default, chosen_provider_default, clear_shared_default, is_free_model, missing_key_ids};
-pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lane_default, native_lanes, native_lanes_for_chat, at_level, named_native_lane, bridge_lane, provider_default, shareable_providers};
+pub(crate) use shared::{preset_lanes, unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lane_default, native_lanes, native_lanes_for_chat, at_level, named_native_lane, bridge_lane, provider_default, shareable_providers};
 use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
 
 #[cfg(test)]
@@ -3115,6 +3116,7 @@ async fn api_model_router(
         });
 
         let mut report = json!({
+            "active_native_preset": db.as_ref().and_then(|db| eva_helpers::presets::selected(&db.data_dir(), None).ok().flatten()),
             "active_default": active_default,
             "active_summary": bundle.active_summary,
             "catalog": bundle.catalog,
@@ -3754,6 +3756,11 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         .route("/api/local/engine/start", post(api_engine_start))
         .route("/api/local/engine/stop", post(api_engine_stop))
         .route("/api/local/model-router", get(api_model_router))
+        .route(
+            "/api/local/native-presets",
+            get(native_presets::list).post(native_presets::change)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/local/setup-package",
             get(setup_package::export).post(setup_package::import)

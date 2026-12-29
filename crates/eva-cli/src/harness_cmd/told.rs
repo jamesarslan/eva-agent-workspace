@@ -15,12 +15,13 @@ const EXITS: [(u8, &str); 8] = [
     (EXIT_STOPPED, "Stopped with Ctrl+C or TERM"),
 ];
 
-const FIELDS: [(&str, &str); 14] = [
+const FIELDS: [(&str, &str); 15] = [
     ("type", "`result`"),
     ("answer", "The last answer of the model"),
     ("stop_reason", "completed, max_steps, no_progress, length_limit, cancelled or error"),
     ("steps", "Replies of the model"),
     ("tool_calls", "Tools it started"),
+    ("helpers_started", "Helpers that started across all check rounds"),
     ("usage", "requests, tokens_in, tokens_cached, tokens_out"),
     ("refused", "Steps that were not allowed, [] when there were none"),
     ("session_id", "For --session. null when the chat could not be saved"),

@@ -84,6 +84,10 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
         return;
     }
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    // A configured lane probes the protocol with an empty object before any turn.
+    if body == json!({}) {
+        return respond_json(400, json!({"error": "missing messages"}));
+    }
     requests.lock().unwrap().push(body.clone());
 
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -142,14 +146,20 @@ impl Place {
     }
 
     fn run(&self, url: &str, args: &[&str]) -> (bool, String, String) {
+        let mut words = vec!["run", "--server", url, "--model", "demo-model", "--no-web", "--no-plugins"];
+        words.extend_from_slice(args);
+        self.cli(&words)
+    }
+
+    fn cli(&self, args: &[&str]) -> (bool, String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-        cmd.args(["run", "--server", url, "--model", "demo-model", "--no-web", "--no-plugins"])
-            .args(args)
+        cmd.args(args)
             .current_dir(self.at("demo-repo"))
             .env("HOME", self.at("home"))
             .env("USERPROFILE", self.at("home"))
             .env("EVA_HOME", self.at("data"))
             .env("EVA_NO_FIXED_PATHS", "1")
+            .env_remove("DEMO_UNSET_KEY")
             .env_remove("EVA_STARTED_BY_EVA");
         let out = run_eva_cmd(&mut cmd);
         (
@@ -170,16 +180,17 @@ fn tool_names(req: &Value) -> Vec<String> {
 }
 
 #[test]
-fn plain_eva_run_omits_task_tool_while_swarm_and_several_agents_enable_it() {
+fn no_workers_omits_task_tool_while_swarm_and_several_agents_enable_it() {
     let server = ScriptedServer::start(4, vec![]);
     let place = Place::new();
 
-    // Plain run: no `task` tool offered.
-    let (ok, stdout, _) = place.run(&server.url, &["Check this folder"]);
+    // An explicit opt-out overrides even a request for a swarm.
+    let (ok, stdout, _) = place.run(&server.url, &["--no-workers", "--output-format", "json", "swarm: spawn two checks"]);
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["helpers_started"], 0);
     assert!(ok, "{stdout}");
     let reqs = server.requests();
     assert_eq!(reqs.len(), 1);
-    assert!(!tool_names(&reqs[0]).contains(&"task".to_string()), "plain eva run stays light");
+    assert!(!tool_names(&reqs[0]).contains(&"task".to_string()), "--no-workers must remove the tool");
 
     // `swarm` run: offers `task`, prints swarm notice, runs helpers, combines answer.
     let (ok, stdout, stderr) = place.run(&server.url, &["swarm: spawn two checks"]);
@@ -201,6 +212,149 @@ fn plain_eva_run_omits_task_tool_while_swarm_and_several_agents_enable_it() {
     assert!(ok);
     let reqs = server.requests();
     assert!(tool_names(reqs.last().unwrap()).contains(&"task".to_string()));
+}
+
+#[test]
+fn plain_runs_require_a_preset_or_a_request_before_offering_workers() {
+    let server = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    let (ok, stdout, err) = place.run(&server.url, &["--output-format", "json", "spawn two checks"]);
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["helpers_started"], 0);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(!tool_names(&reqs[0]).iter().any(|name| name == "task"));
+    assert!(!reqs[0]["messages"][0]["content"].as_str().unwrap_or("").contains("independent investigations"));
+}
+
+#[test]
+fn preset_runs_offer_read_only_workers_and_count_only_real_starts() {
+    let server = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    let (ok, _, err) = place.cli(&["level", "balanced"]);
+    assert!(ok, "{err}");
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&server, &server)).unwrap();
+    let (ok, _, err) = place.cli(&["native", "add", "daily", "--primary", "main"]);
+    assert!(ok, "{err}");
+    let (ok, stdout, err) = place.cli(&["run", "--preset", "daily", "--output-format", "json", "Check this folder"]);
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["helpers_started"], 0);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(tool_names(&reqs[0]).iter().any(|name| name == "task"));
+    assert!(reqs[0]["messages"][0]["content"].as_str().unwrap_or("").contains("independent investigations"));
+
+    let (ok, stdout, err) = place.cli(&["run", "--preset", "daily", "--output-format", "stream-json", "--ask", "edits", "spawn two checks"]);
+    assert!(ok, "{stdout} {err}");
+    let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(result["helpers_started"], 2);
+    assert_eq!(result["answer"], "Combined findings from helpers.");
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 5);
+    for req in &reqs[2..4] {
+        let names = tool_names(req);
+        assert!(names.iter().any(|s| s == "read_file"), "{names:?}");
+        assert!(!names.iter().any(|s| matches!(s.as_str(),
+            "run_command" | "task" | "edit_file" | "write_file" | "read_page" | "search_web"
+        )), "{names:?}");
+    }
+}
+
+fn preset_lanes(primary: &ScriptedServer, worker: &ScriptedServer) -> String {
+    format!(r#"
+[[lanes]]
+id = "main"
+kind = "openai"
+enabled = true
+label = "fast"
+base_url = "{}"
+model = "demo-model"
+
+[[lanes]]
+id = "fast"
+kind = "openai"
+enabled = true
+base_url = "{}"
+model = "demo-model"
+"#, primary.url, worker.url)
+}
+
+#[test]
+fn preset_worker_stays_off_explicit_and_resumed_pins_even_for_the_same_primary() {
+    let primary = ScriptedServer::start(4, vec![]);
+    let worker = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
+    let run = |args: &[&str]| {
+        let (ok, out, err) = place.cli(args);
+        assert!(ok, "{args:?} {out} {err}");
+        out
+    };
+    run(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]);
+    run(&["native", "use", "coding"]);
+    let saved = run(&["run", "--preset", "coding", "--output-format", "json", "Check this folder"]);
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    let id = saved["session_id"].as_str().unwrap();
+    assert_eq!((primary.requests().len(), worker.requests().len()), (1, 0));
+    for pin in [["--lane", "main"], ["--session", id]] {
+        let result = run(&["run", pin[0], pin[1], "--output-format", "json", "spawn two checks"]);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["helpers_started"], 0);
+        assert!(!tool_names(primary.requests().last().unwrap()).iter().any(|name| name == "task"));
+        let requested = run(&["run", pin[0], pin[1], "--output-format", "json", "swarm: spawn two checks"]);
+        assert_eq!(serde_json::from_str::<Value>(&requested).unwrap()["helpers_started"], 2);
+        assert!(worker.requests().is_empty(), "{pin:?} used another provider");
+    }
+    assert_eq!(primary.requests().len(), 11);
+    run(&["run", "--preset", "coding", "spawn two checks"]);
+    assert_eq!((primary.requests().len(), worker.requests().len()), (13, 2));
+}
+
+#[test]
+fn preset_binds_worker_to_the_selected_primary_and_never_uses_a_label_in_its_place() {
+    let primary = ScriptedServer::start(4, vec![]);
+    let worker = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    let config = preset_lanes(&primary, &worker);
+    std::fs::write(place.at("data/eva.toml"), &config).unwrap();
+    let run = |args: &[&str]| {
+        let (ok, out, err) = place.cli(args);
+        assert!(ok, "{args:?} {out} {err}");
+    };
+    run(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]);
+    run(&["--preset", "coding", "-p", "spawn two checks"]);
+    assert_eq!((primary.requests().len(), worker.requests().len()), (2, 2));
+    run(&["native", "use", "coding"]);
+    run(&["run", "spawn two checks"]);
+    assert_eq!((primary.requests().len(), worker.requests().len()), (4, 4));
+    run(&["run", "--lane", "fast", "swarm: spawn two checks"]);
+    assert_eq!((primary.requests().len(), worker.requests().len()), (4, 8));
+
+    let inactive = config.replace("enabled = true\nbase_url", "enabled = false\nbase_url");
+    std::fs::write(place.at("data/eva.toml"), inactive).unwrap();
+    let (ok, _, err) = place.cli(&["run", "spawn two checks"]);
+    assert!(!ok && err.contains("worker") && err.contains("fast"), "{err}");
+    assert_eq!((primary.requests().len(), worker.requests().len()), (4, 8));
+    run(&["run", "--no-workers", "spawn two checks"]);
+    assert_eq!((primary.requests().len(), worker.requests().len()), (5, 8));
+
+    for restricted in [
+        config.replace("id = \"fast\"", "id = \"fast\"\npurposes = [\"compaction\"]"),
+        config.replace("id = \"fast\"", "id = \"fast\"\napi_key_env = \"DEMO_UNSET_KEY\""),
+        config.replace("id = \"fast\"", "id = \"fast\"\ncredentials_file = \"demo-project.json\""),
+        config.replace("id = \"main\"", "id = \"main\"\nread_only = true"),
+    ] {
+        std::fs::write(place.at("data/eva.toml"), restricted).unwrap();
+        let (ok, out, err) = place.cli(&["run", "spawn two checks"]);
+        assert!(!ok && (err.contains("worker") || err.contains("read-only")), "{out} {err}");
+        assert_eq!((primary.requests().len(), worker.requests().len()), (5, 8));
+    }
+    let restricted = config.replace("id = \"fast\"", "id = \"fast\"\nread_only = true\npurposes = [\"reasoning\"]");
+    std::fs::write(place.at("data/eva.toml"), restricted).unwrap();
+    run(&["run", "swarm: spawn two checks"]);
+    assert_eq!((primary.requests().len(), worker.requests().len()), (7, 10));
+    for request in &worker.requests()[8..] {
+        assert!(!tool_names(request).iter().any(|name| name == "run_command"));
+    }
 }
 
 #[test]

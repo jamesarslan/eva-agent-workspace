@@ -18,7 +18,7 @@ pub(crate) struct RunModel {
 
 /// An own option or a saved conversation names its model itself.
 fn named(args: &HarnessCommonArgs) -> bool {
-    args.continue_session || args.session.is_some() || Chosen::of_args(args).is_some()
+    args.preset.is_some() || args.continue_session || args.session.is_some() || Chosen::of_args(args).is_some()
 }
 
 pub(crate) fn run_model(data: &Path, args: &HarnessCommonArgs) -> RunModel {

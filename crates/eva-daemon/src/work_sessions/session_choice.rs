@@ -75,12 +75,8 @@ impl WorkSessionManager {
                 if !change.preset.starts_with("lane:") && change.preset != row.preset {
                     return Err(unavailable("Choose one model for this session."));
                 }
-                let lanes = if row.native_tools {
-                    native_tool_lanes(&self.cfg, &self.db, &change.preset)
-                } else {
-                    work_lanes_for_preset_with_db(&self.cfg, &self.db, &change.preset)
-                }
-                .map_err(|reason| unavailable(&reason))?;
+                let (lanes, _) = session_lineup(&self.cfg, &self.db, id, &change.preset, row.native_tools)
+                    .map_err(|reason| unavailable(&reason))?;
                 let lane = lanes.first().ok_or_else(|| unavailable("This model is not available."))?;
                 if !level.is_empty() && !crate::model_catalog::lane_thinking_levels(lane).iter().any(|l| l == level) {
                     return Err(unavailable("Choose a level that this model takes."));

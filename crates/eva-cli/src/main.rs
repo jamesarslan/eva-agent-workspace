@@ -38,6 +38,7 @@ mod history_cmd;
 mod home;
 mod import_cmd;
 mod judge_cmd;
+mod native_cmd;
 mod kits_cmd;
 mod lanes_cmd;
 mod login;
@@ -252,6 +253,10 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             HelpCommandEntry {
                 name: "level",
                 summary: "Show or change how much Eva may do on this computer without asking",
+            },
+            HelpCommandEntry {
+                name: "native",
+                summary: "Save and choose primary and worker models for Eva Native",
             },
             HelpCommandEntry {
                 name: "judge",
@@ -472,6 +477,8 @@ Start:
   eva -r             Choose an earlier chat
   eva -p \"TASK\"      Do it without a screen
   eva -m MODEL       Use this model
+  eva --preset NAME  Use a Native model preset
+  eva --no-workers   Work alone
   eva --yolo         Full access: Eva asks nothing
   eva --add-dir DIR  Open another folder too
 
@@ -493,6 +500,7 @@ Chat (start here):
   voice       Set up speaking into the message box, and measure it
   doctor      Run health checks on this computer
   level       Show or change how much Eva may do on this computer without asking
+  native      Save and choose primary and worker models for Eva Native
   judge       Show or choose the judge, a small second model for commands in Smart
   trust       Show or say whether you trust a folder and the programs it brings
   templates   Browse starter templates for chat, work, and code factories
@@ -550,6 +558,8 @@ Start:
   eva -r             Choose an earlier chat
   eva -p \"TASK\"      Do it without a screen
   eva -m MODEL       Use this model
+  eva --preset NAME  Use a Native model preset
+  eva --no-workers   Work alone
   eva --yolo         Full access: Eva asks nothing
   eva --add-dir DIR  Open another folder too
 
@@ -560,6 +570,7 @@ Chat (start here):
   stop        End a conversation working in the background
   doctor      Run health checks on this computer
   level       Show or change how much Eva may do on this computer without asking
+  native      Save and choose primary and worker models for Eva Native
   judge       Show or choose the judge, a small second model for commands in Smart
   trust       Show or say whether you trust a folder and the programs it brings
 
@@ -657,6 +668,12 @@ enum Command {
 
     /// Show or change how much Eva may do on this computer without asking (safe, balanced, turbo).
     Level(level_cmd::LevelArgs),
+
+    /// Choose main and worker models for Eva Native on this computer.
+    Native {
+        #[command(subcommand)]
+        action: Option<native_cmd::Action>,
+    },
 
     /// Show or choose the judge, a small second model that looks at commands in Smart.
     Judge(judge_cmd::JudgeArgs),
@@ -1567,6 +1584,7 @@ fn run_main() -> io::Result<ExitCode> {
             run_doctor(&ids, active, repair, cli.json, &style)
         }
         Command::Trust(args) => trust_cmd::run_trust(args, cli.json),
+        Command::Native { action } => native_cmd::run(action, cli.json),
         Command::Judge(args) => judge_cmd::run_judge(args, cli.json),
         Command::Level(args) => level_cmd::run_level(args, cli.json, &style),
         #[cfg(feature = "full")]
@@ -2255,6 +2273,8 @@ pub(crate) struct ConfiguredLane {
 /// Where a configured lane answers. Empty fields are not set.
 #[derive(Clone, Default)]
 pub(crate) struct LaneReach {
+    /// Restrictions from the original [[lanes]] entry, if any.
+    pub(crate) policy: Option<lanes_cmd::LanePolicy>,
     /// An older daemon endpoint can be named in the terminal, never tried by default.
     pub(crate) legacy_local: bool,
     pub(crate) base_url: String,
@@ -2525,6 +2545,7 @@ fn read_configured_lanes(
                         kind,
                         key_spec,
                         reach: LaneReach {
+                            policy: Some(entry.lane_policy()),
                             legacy_local: false,
                             base_url: entry.base_url.trim().to_string(),
                             model: entry.model.trim().to_string(),

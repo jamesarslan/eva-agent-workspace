@@ -45,8 +45,8 @@ impl WorkSessionManager {
         let harness = HarnessKind::parse(&session.harness).unwrap_or(HarnessKind::Eva);
         Ok(takes(harness, session.native_tools, live.is_some_and(|live| live.takes_images()), || {
             // Only a clear no counts. A model that nobody knows is asked with the picture.
-            native_tool_lanes(&self.cfg, &self.db, &preset)
-                .map_or(true, |lanes| lanes.iter().any(|lane| eva_turns::takes_pictures(lane) != Some(false)))
+            session_lineup(&self.cfg, &self.db, id, &preset, true)
+                .map_or(true, |(lanes, _)| lanes.iter().any(|lane| eva_turns::takes_pictures(lane) != Some(false)))
         }))
     }
 

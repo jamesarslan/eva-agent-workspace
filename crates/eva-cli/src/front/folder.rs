@@ -363,8 +363,22 @@ impl FolderSide {
         self.reach();
     }
 
+    /// Drop the launcher's derived flags when switching to a pinned model.
+    fn leave_preset(&mut self) {
+        if self.args.folder_preset.take().is_some() {
+            self.args.preset = None;
+            self.args.lane = None;
+            self.args.model = None;
+            // Do not reuse a connection with the previous worker, even for the same lane.
+            self.tries += 1;
+            self.reaching = false;
+            self.connection = None;
+        }
+    }
+
     /// Remember the choice for new chats here, and save it in the open chat's record right away.
     pub(super) fn keep_choice(&mut self, chosen: &Chosen) {
+        self.leave_preset();
         if self.saved_binding_error().is_some() {
             return;
         }
@@ -813,6 +827,7 @@ impl FolderSide {
 
     /// Go on with a chat that is open now, and with the model that answered in it.
     fn go_on<K: Keys, W: Write>(&mut self, screen: &mut Screen<K, W>, chat: (Session, Held)) -> io::Result<()> {
+        self.leave_preset();
         let of_chat = Chosen::of_chat(&chat.0).map(|chosen| models::named(chosen, &self.data));
         let asked_args = Chosen::of_args(&self.args);
         let chosen_first = std::mem::take(&mut self.chosen_first);
@@ -1379,7 +1394,7 @@ impl FolderSide {
         if let Some(notice) = directive_notice(
             &directives,
             connection.deepest_level(),
-            eva_helpers::MAX_WORKERS,
+            if self.args.no_workers { 0 } else { eva_helpers::MAX_WORKERS },
             screen.motion(),
             screen.paint().depth(),
         ) {
@@ -1438,21 +1453,24 @@ impl FolderSide {
                     window.apply(harness, session);
                     connection.counted_by(meter, &window);
                     behind::refresh_search(harness, args, settings, asking, &crate::base::resolve_eva_home());
-                    let turn_helpers = helpers::for_folder_turn(
-                        helper_plugins,
-                        connection,
-                        window.window().tokens,
-                        args,
-                        settings,
-                        asking,
-                        one_question,
-                        helpers,
-                        meter,
-                        &send,
-                    );
-                    harness.register_tool(Box::new(turn_helpers));
+                    if !args.no_workers {
+                        let turn_helpers = helpers::for_folder_turn(
+                            directives.workers || !connection.preset_active,
+                            helper_plugins,
+                            connection,
+                            window.window().tokens,
+                            args,
+                            settings,
+                            asking,
+                            one_question,
+                            helpers,
+                            meter,
+                            &send,
+                        );
+                        harness.register_tool(Box::new(turn_helpers));
+                    }
                     let prev_note = harness.standing_note().map(str::to_string);
-                    let extra = directives.folder_instruction();
+                    let extra = helpers::instruction(&directives, args.no_workers, connection.preset_active);
                     if !extra.is_empty() {
                         let combined = match &prev_note {
                             Some(base) if !base.is_empty() => format!("{base}\n\n{extra}"),
@@ -1512,7 +1530,9 @@ impl FolderSide {
                     }
                     harness.set_standing_note(prev_note);
                     // Drop the per-turn TaskTool (stopping any stragglers) and keep `task` registered.
-                    harness.register_tool(Box::new(helpers::idle_task_tool(args, settings.clone(), Arc::clone(asking))));
+                    if !args.no_workers {
+                        harness.register_tool(Box::new(helpers::idle_task_tool(args, settings.clone(), Arc::clone(asking))));
+                    }
                     res
                 }));
                 let too_long = matches!(&result, Ok(Err(error)) if eva_harness::is_context_too_long(error));

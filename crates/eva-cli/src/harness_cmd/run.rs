@@ -80,6 +80,7 @@ struct Report {
     stop_reason: String,
     steps: usize,
     tool_calls: usize,
+    helpers_started: usize,
     usage: Used,
     /// Steps that were not allowed.
     refused: Vec<String>,
@@ -674,6 +675,7 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
         report.resume = Some(format!("eva resume {short}"));
         report.session = Some(short);
     }
+    report.helpers_started = run.helpers.started_count();
     report.usage = used.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let recorded = std::mem::take(&mut *refusals.lock().unwrap_or_else(|e| e.into_inner()));
     (report.refused, report.refusal_reasons) = (recorded.steps, recorded.reasons);

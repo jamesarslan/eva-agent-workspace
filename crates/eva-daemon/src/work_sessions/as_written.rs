@@ -33,12 +33,8 @@ impl WorkSessionManager {
             return;
         }
         let before = live.choice();
-        let lanes = if live.native_tools {
-            native_tool_lanes(&self.cfg, &self.db, &before.preset)
-        } else {
-            work_lanes_for_preset_with_db(&self.cfg, &self.db, &before.preset)
-        };
-        let Some(lane) = lanes.ok().and_then(|lanes| lanes.into_iter().next()) else { return };
+        let route = session_lineup(&self.cfg, &self.db, &live.id, &before.preset, live.native_tools);
+        let Some(lane) = route.ok().and_then(|(lanes, _)| lanes.into_iter().next()) else { return };
         let now = server_effort::for_session(&before.agent_model).unwrap_or(&lane.limits.thinking_level);
         let wish = asked::wish(&self.cfg, &self.db, &lane, now, &own.text);
         if let Some((level, text)) = wish.level {

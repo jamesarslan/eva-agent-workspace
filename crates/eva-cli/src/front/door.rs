@@ -35,6 +35,8 @@ pub(crate) const HELP_OPTIONS: &[(&str, &str)] = &[
     ("-c, --continue", "Go on with the last chat of this folder"),
     ("-r, --resume [WORDS]", "Choose an earlier chat, or search by words (with -p: session ID)"),
     ("-m, --model <MODEL>", "Use this model"),
+    ("--preset <NAME>", "Use a Native model preset (eva native list)"),
+    ("--no-workers", "Work alone, even for swarm requests"),
     ("-p, --print", "Do one task without a screen (takes --json)"),
     ("--yolo", "Full access: Eva asks nothing [aliases: --dangerously-skip-permissions, --bypass]"),
     ("--thinking, --effort <LEVEL>", "How hard the model thinks"),
@@ -54,7 +56,9 @@ pub(crate) const HELP_OPTIONS: &[(&str, &str)] = &[
 
 /// An option in front of a message, with the names that people know from other programs. The second
 /// name is the one that `eva run` has.
-const OPTIONS: [(&str, &str, Takes); 17] = [
+const OPTIONS: [(&str, &str, Takes); 19] = [
+    ("--preset", "--preset", Takes::Word),
+    ("--no-workers", "--no-workers", Takes::Nothing),
     ("--yolo", "--yolo", Takes::Nothing),
     ("--dangerously-skip-permissions", "--yolo", Takes::Nothing),
     ("--bypass", "--yolo", Takes::Nothing),
@@ -188,6 +192,9 @@ fn front(args: &[String]) -> Door {
         Which::Choose(find) => *find = words.unwrap_or_default(),
         _ => asked.first = words,
     }
+    if asked.options.iter().any(|option| option == "--preset") && (asked.model.is_some() || asked.which != Which::New) {
+        return Door::No("Use --preset for a new conversation without --model.".into());
+    }
     Door::Front(asked)
 }
 
@@ -311,6 +318,9 @@ mod tests {
             Door::Front(asked) => asked,
             other => panic!("{typed:?} is {other:?}"),
         };
+        assert_eq!(front(&["--preset=coding", "--no-workers"]).options, ["--preset", "coding", "--no-workers"]);
+        assert!(matches!(open(&["--preset", "coding", "-m", "other"]), Door::No(_)));
+        assert!(matches!(open(&["--preset", "coding", "-c"]), Door::No(_)));
         for word in ["--yolo", "--dangerously-skip-permissions", "--bypass"] {
             assert_eq!(front(&[word]).options, ["--yolo"]);
             assert_eq!(front(&["repair the sum", word]), front(&[word, "repair", "the", "sum"]));

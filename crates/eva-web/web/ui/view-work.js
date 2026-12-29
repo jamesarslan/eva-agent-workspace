@@ -500,6 +500,14 @@ function missingWorkPreset(harness, preset, connection) {
 function followsNativeOrder(harness, preset) {
   return harness === "eva" && preset !== NATIVE_CHAT_DEFAULT && !String(preset || "").startsWith("lane:");
 }
+function usesNativePreset(preset, report = state.presets) {
+  return Boolean(report?.active_native_preset && (preset === NATIVE_CHAT_DEFAULT ||
+    (preset === "local" && report.native_local_uses_preset)));
+}
+function reviewedNativePreset(harness, preset) {
+  if (harness !== "eva" || String(preset || "").startsWith("lane:")) return undefined;
+  return JSON.stringify(usesNativePreset(preset) ? state.presets.active_native_preset : null);
+}
 function needsNativeModel(harness, preset, report = state.presets) {
   return followsNativeOrder(harness, preset) && (report?.native_work_configured === false ||
     report?.presets?.some(p => p.harness === "eva" && p.name === "local" && p.ready === false));
@@ -1213,7 +1221,7 @@ function buildProjectRow(project, sessions, filterId) {
   } else if (profile?.harness === "eva") {
     access = needsModel ? "Choose a model to start." :
       profile.native_tools ? "Project tools · " + trustLabel(effectiveTrust(profile)) :
-      state.presets?.native_work_tools && String(profile.preset || "").startsWith("lane:") ? "Messages only" :
+      usesNativePreset(profile.preset) || (state.presets?.native_work_tools && String(profile.preset || "").startsWith("lane:")) ? "Messages only" :
       String(profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
     metaBits.push(el("span", { text: "Eva Native · " + access }));
   } else if (profile?.model_connection) {
@@ -1866,7 +1874,7 @@ function connectionConflict(project, { harness, preset, advisor, trust_mode }) {
   return changes.length ? "Please " + changes.join(" and ") + " or use Agent default." : "";
 }
 
-function workDefault(report, selected = "") {
+function workDefault(report, selected = "", project = null) {
   // The model that the owner chose for Work goes before everything that follows from an account.
   const chosen = report?.work_default;
   if (chosen && (!selected || selected === chosen.harness)) return chosen;
@@ -1884,6 +1892,14 @@ function workDefault(report, selected = "") {
     return { harness, model_connection: profile.id, preset: "default" };
   }
   if (harness === "eva" && !shared?.model_connection) {
+    // The first ready file model can be marked active by its position alone.
+    // A fresh project follows the owner's Native preset. A saved project or an
+    // explicit local choice keeps its original access, including messages only.
+    if (report?.active_native_preset && report.native_local_uses_preset && (!shared?.preset || shared.preset === "default")) {
+      const tools = project && !project.last_profile && !project.sandbox_enabled && report.native_work_tools === true &&
+        report.native_default_tools === true && nativeChatPresetAvailable(report, NATIVE_CHAT_DEFAULT);
+      return { harness, model_connection: "", preset: tools ? NATIVE_CHAT_DEFAULT : "local" };
+    }
     const active = report?.presets?.find(p => p.harness === "eva" && p.active && p.ready);
     const preset = shared?.preset === "default" ? "local" : shared?.preset || active?.name || "local";
     return { harness, model_connection: "", preset };
@@ -1895,7 +1911,7 @@ function workDefault(report, selected = "") {
  *  launcher, and the level of this computer says what it asks about. */
 function quickProfile(project) {
   if (project.last_profile || !state.presets) return project.last_profile;
-  const profile = workDefault(state.presets);
+  const profile = workDefault(state.presets, "", project);
   const tools = profile?.harness === "eva" && !profile.model_connection && state.presets.native_work_tools === true &&
     !project.sandbox_enabled && (String(profile.preset || "").startsWith("lane:") ||
       (profile.preset === NATIVE_CHAT_DEFAULT && state.presets.native_default_tools === true));
@@ -1911,6 +1927,7 @@ async function handleQuickStart(project) {
   try {
     const payload = { project_id: project.id };
     const profile = quickProfile(project) || workDefault(state.presets);
+    const nativeReview = reviewedNativePreset(profile.harness, profile.preset);
     if ((profile.native_tools && (!state.presets?.native_work_tools || project.sandbox_enabled ||
         (profile.preset === NATIVE_CHAT_DEFAULT && !state.presets.native_default_tools))) ||
         !defaultTrust(profile.trust_mode, profile.harness) ||
@@ -1954,7 +1971,7 @@ async function handleQuickStart(project) {
     if (profile.agent_model) {
       Object.assign(payload, { harness: profile.harness, preset: profile.preset || "", agent_model: profile.agent_model });
     }
-    const res = await createWorkSession(payload);
+    const res = await createWorkSession(payload, nativeReview);
     if (state.hubSlots !== slots || state.mode !== "hub") return;
     state.startingProjectId = "";
     if (res && res.session && res.session.id) {
@@ -2072,7 +2089,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const reviewedProfile = choice?.fromChat ? choice.sourceProfile : null;
   let reviewedNative = options?.reviewedNative || (reviewedProfile?.harness === "eva" ? reviewedProfile.preset : "");
 
-  const defaults = (agent) => workDefault(state.presets, agent);
+  const defaults = (agent) => workDefault(state.presets, agent, findProject());
   const defaultHarness = () => defaults().harness;
   let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || setupAgent || defaultHarness()).toLowerCase();
   // Setup pins an agent, but its default account may still be loading.
@@ -2421,7 +2438,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         ? "Queue a follow-up or interrupt the current turn to change direction."
         : "";
     if (!state.presets?.native_work_tools && selectedHarness === "eva" && !needsNativeModel(selectedHarness, selectedPreset)) {
-      if (chatReview) harnessHint.textContent = selectedPreset.startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
+      if (usesNativePreset(selectedPreset)) harnessHint.textContent = "Messages only.";
+      else if (chatReview) harnessHint.textContent = selectedPreset.startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
       else harnessHint.append(
         NATIVE_DIRECT_ACCESS + " " + NATIVE_AUTO_ACCESS,
         el("br"),
@@ -2885,6 +2903,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       harness: selectedHarness, label: harnessLabel(selectedHarness), preset: selectedPreset, connection, primary: sessionPrimary(),
       effort: selectedThinking, cliModel, omp: ompDefaultPresetMeta(), base: selectedHarness === "omp" && basePrimary(),
       presets: presetsForHarness(selectedHarness).filter(p => p.ready !== false),
+      native: state.presets?.active_native_preset, localUsesPreset: state.presets?.native_local_uses_preset,
       account: connection ? workConnectionInfo(connectionReport, selectedHarness, connection)?.row : null,
       onPreset: name => {
         modelTouched = true;
@@ -2970,7 +2989,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     const hostState = choosesCliModel() && !connection ? hostSignIn(connectionReport, selectedHarness)?.state : "";
     if (hostState) line = signInText(hostState);
     if ((!state.presets?.native_work_tools || (!usingNativeTools() && !nativeMessagesOnly())) && !connection && selectedHarness === "eva" && cur?.ready !== false) {
-      const access = selectedPreset.startsWith("lane:")
+      const access = selectedPreset.startsWith("lane:") || usesNativePreset(selectedPreset)
         ? "Text replies only, one message at a time."
         : "Work trust modes don’t limit a command-line tool’s own access.";
       line = [line, access].filter(Boolean).join(" ");
@@ -3435,6 +3454,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               worktree,
             };
             // Nobody chose it, so Eva takes the one that goes with the model.
+            const nativeReview = reviewedNativePreset(selectedHarness, payload.preset);
             if (usesUsualTrust()) delete payload.trust_mode;
             if (usingNativeTools()) payload.native_tools = true;
             const persistent = usingNativeTools() && goal.armed() ? goal.limits() : null;
@@ -3487,7 +3507,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               const info = workConnectionInfo(connectionReport, selectedHarness, connection);
               if (info.blocked) throw new Error(info.reason);
             }
-            const res = await unfinished.submit(() => createWorkSession(payload));
+            const res = await unfinished.submit(() => createWorkSession(payload, nativeReview));
             if (sending.length && res?.session?.id) await firstMessage(res.session.id, message, promptText, sending, persistent);
             if (state.openDialog !== dialog) return;
             dialog.close();

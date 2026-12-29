@@ -7,6 +7,8 @@
 import { repairAccount } from "./account-row.js";
 import { loadMenu } from "./model-store.js";
 import { modelsOverview } from "./models-overview.js";
+import { nativePresetDetail } from "./chat-model-picker.js";
+import { openNativePresets } from "./native-presets.js";
 import { modelLibrary, stopModelLibrary, transferSetup } from "./model-library.js";
 import { agentSetup, freeHandTools } from "./agent-setup.js";
 import { openRouterPicker } from "./openrouter-models.js";
@@ -1276,6 +1278,19 @@ export function renderModels(
   const local = currentTab === "local";
   const agents = currentTab === "agents";
   const library = currentTab === "library";
+  const nativeName = el("span", { class: "truncate", hidden: true });
+  let nativeRevision = 0;
+  const nativeButton = el("button", { type: "button", class: "btn", id: "models-native-presets",
+    attrs: { "aria-haspopup": "dialog" }, on: { click: () => openNativePresets(preset => {
+      nativeRevision++;
+      displayNative(preset);
+    }) } }, "Native presets", nativeName);
+  function displayNative(preset) {
+    nativeName.hidden = !preset;
+    nativeName.textContent = preset ? "· " + preset.name : "";
+    nativeButton.title = preset ? preset.name + " · " + nativePresetDetail(preset) : "";
+  }
+  displayNative(modelsHubState.router?.active_native_preset);
   const ensureRouter = () => modelsHubState.router
     ? Promise.resolve(modelsHubState.router)
     : (routerLoad || fetchModelRouter().catch(() => null));
@@ -1290,6 +1305,7 @@ export function renderModels(
       if (currentTab === "routing") loadMenu({ force: true });
       ways?.refresh();
       const requestId = ++loadToken;
+      const readingNative = nativeRevision;
       const current = () => visitToken === modelsVisitToken && root.isConnected && requestId === loadToken;
       let preview;
       try {
@@ -1315,6 +1331,7 @@ export function renderModels(
         if (routerLoad === routerRequest) routerLoad = null;
         if (!current()) return;
         modelsHubState.router = router;
+        if (router && nativeRevision === readingNative) displayNative(router.active_native_preset);
         modelsHubState.presetsData = presets;
         modelsHubState.routerError = !router && !presets ? "Could not load the model library." : "";
         if (defaults) modelsHubState.defaultsData = defaults;
@@ -1530,6 +1547,7 @@ export function renderModels(
         el("div", { class: "page-head-actions" },
           fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" })
             : back ? el("a", { class: "btn sm", id: "models-back", href: back.href, text: back.text }) : null,
+          routing || library ? nativeButton : null,
           local ? el("button", { type: "button", class: "btn primary", id: "local-add",
             on: { click: () => localView?.add() } }, icon("plus"), "Add local model") : routing ? addProvider : null),
       ),

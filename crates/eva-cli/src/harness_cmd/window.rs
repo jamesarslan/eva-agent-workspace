@@ -50,6 +50,28 @@ impl Target {
         self
     }
 
+    pub(super) fn policy(mut self, policy: Option<&crate::lanes_cmd::LanePolicy>) -> Self {
+        if let Some(policy) = policy {
+            self.lane.read_only = policy.read_only;
+            self.lane.purposes = policy.purposes.clone();
+            self.lane.limits.max_output_tokens = policy.max_output_tokens;
+            if let Some(tokens) = policy.thinking_headroom_tokens {
+                self.lane.limits.thinking_headroom_tokens = tokens;
+            }
+        }
+        self
+    }
+
+    pub(super) fn check_primary(&self) -> Result<(), String> {
+        if self.lane.read_only {
+            return Err("This model is read-only. Choose a different primary for a folder session or use it as a worker.".into());
+        }
+        if !self.lane.matches_purpose(ModelPurpose::Reasoning) {
+            return Err("Choose a primary model that allows reasoning.".into());
+        }
+        Ok(())
+    }
+
     /// The name that the status line has for this model.
     pub(super) fn called(mut self, name: String) -> Self {
         self.lane.label = name;
@@ -120,9 +142,13 @@ impl Connection {
         self.target.lane.clone()
     }
 
+    pub(crate) fn helper_lane(&self) -> Lane {
+        self.worker.as_ref().unwrap_or(&self.target).lane.clone()
+    }
+
     /// Model options for helpers of this conversation.
     pub(crate) fn helper_options(&self) -> LaneModelOptions {
-        LaneModelOptions { default_answer_budget: 8192, ..self.target.options.clone() }
+        LaneModelOptions { default_answer_budget: 8192, ..self.worker.as_ref().unwrap_or(&self.target).options.clone() }
     }
 
     /// The highest thinking level this model is known to take, for `ultrathink`.

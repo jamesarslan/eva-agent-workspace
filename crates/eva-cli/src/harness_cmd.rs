@@ -20,7 +20,7 @@ pub(crate) mod told;
 pub(crate) mod run;
 use connect::{connect_run, resolve_start_in, ResolvedStart};
 pub(crate) use connect::{
-    connect, lane_key, load_resume_lanes, missing_saved_folder_message, opening_in_line, reach,
+    connect, lane_key, preset_lane, load_resume_lanes, missing_saved_folder_message, opening_in_line, reach,
     resolve_named_session_target, saved_lane_binding_error, session_matches_folder, usable,
     Connection, Listens, SavedChat, SavedLaneBinding, BY_KEY, BY_SERVICE_ACCOUNT,
     NO_SAVED_FOLDER_MESSAGE, WHO,
@@ -97,6 +97,19 @@ pub struct HarnessCommonArgs {
     /// Folder to work in (defaults to the current folder).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+
+    /// Use the named Native model preset for this session (see eva native list).
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["lane", "model", "provider", "account", "server", "project", "location", "session", "continue_session"])]
+    pub preset: Option<String>,
+
+    /// The folder UI resolves its preset before connecting. A chosen lane alone
+    /// is never permission to use another model for helpers.
+    #[arg(skip)]
+    pub(crate) folder_preset: Option<eva_helpers::presets::Preset>,
+
+    /// Work alone, even if the message asks for a swarm.
+    #[arg(long)]
+    pub no_workers: bool,
 
     /// Model provider to use (overrides settings.toml).
     #[arg(long, value_enum)]
@@ -523,6 +536,9 @@ fn check_allow_ceiling(allow: Option<AllowArg>) -> Result<(), String> {
 /// Runtime flags on `HarnessCommonArgs` that `eva-d` Work cannot preserve (budgets, limits,
 /// workspace additions, custom prompts, tool/kit/plugin overrides, experimental tuning).
 pub(crate) fn check_background_runtime_args(args: &HarnessCommonArgs) -> Result<(), String> {
+    if args.preset.is_some() || args.no_workers {
+        return Err("`--preset` and `--no-workers` cannot be used in the background.".into());
+    }
     if args.window.is_some() {
         return Err("`--window` cannot be used in the background.".into());
     }
@@ -743,7 +759,7 @@ impl PlainRun {
         }
         if mode == ApprovalMode::Run {
             harness = harness.with_standing_note(NOBODY_ANSWERS);
-        } else {
+        } else if !args.no_workers {
             harness.register_tool(Box::new(crate::front::helpers::idle_task_tool(
                 args,
                 connection.settings.clone(),
@@ -870,7 +886,8 @@ impl PlainRun {
         self.asking.hears(crate::judge_cmd::talk(session, &message, self.connection.working()));
         self.harness.attach(eva_turns::sent_files(session));
         let directives = eva_helpers::Directives::parse(prompt);
-        if let Some(notice) = directives.notice(self.connection.deepest_level(), eva_helpers::MAX_WORKERS) {
+        let limit = if self.args.no_workers { 0 } else { eva_helpers::MAX_WORKERS };
+        if let Some(notice) = directives.notice(self.connection.deepest_level(), limit) {
             if !self.taken.note(&notice) {
                 let _ = self.view.note(&notice);
             }
@@ -898,8 +915,8 @@ impl PlainRun {
             Some(deep) => self.connection.with_files_for(deep.as_ref()),
             None => self.connection.with_files(),
         };
-        let use_helpers = self.mode == ApprovalMode::Chat || directives.workers;
-        if use_helpers {
+        let use_helpers = self.mode == ApprovalMode::Chat || directives.workers || self.connection.preset_active;
+        if use_helpers && !self.args.no_workers {
             self.helpers.set_sender(self.taken.sender());
             let cancel = self.ctrlc.cancel.clone();
             let nobody = self.nobody;
@@ -909,8 +926,9 @@ impl PlainRun {
                     as Arc<dyn Fn() -> Option<AskPerson> + Send + Sync>
             });
             let task_tool = crate::front::helpers::build_turn_task_tool(crate::front::helpers::TurnTaskParams {
+                folder_tools: directives.workers || !self.connection.preset_active,
                 plugins: self.plugins.0.clone(),
-                connection_lane: self.connection.lane(),
+                connection_lane: self.connection.helper_lane(),
                 helper_options: self.connection.helper_options(),
                 conversation_model: self.connection.model.clone(),
                 window_tokens: window.window().tokens,
@@ -930,7 +948,7 @@ impl PlainRun {
             self.harness.remove_tool("task");
         }
         let prev_note = self.harness.standing_note().map(str::to_string);
-        let extra = directives.folder_instruction();
+        let extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active);
         if !extra.is_empty() {
             let combined = match &prev_note {
                 Some(base) if !base.is_empty() => format!("{base}\n\n{extra}"),
@@ -1010,7 +1028,7 @@ impl PlainRun {
         }
         self.ctrlc.end_turn();
         self.harness.set_standing_note(prev_note);
-        if self.mode == ApprovalMode::Chat {
+        if self.mode == ApprovalMode::Chat && !self.args.no_workers {
             self.harness.register_tool(Box::new(crate::front::helpers::idle_task_tool(
                 &self.args,
                 self.connection.settings.clone(),

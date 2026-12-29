@@ -668,6 +668,7 @@ const GROUPS: &[(&str, bool, &[&str])] = &[
     ("mcp", true, &[]),
     ("messaging", false, &[]),
     ("models", true, &["list", "menu"]),
+    ("native", true, &["list"]),
     ("packs", true, &["list", "show", "plan"]),
     ("phone", false, &["status"]),
     ("plugins", true, &["list", "catalogue", "tools", "test"]),
@@ -716,7 +717,7 @@ pub(crate) fn eva_only_reads(words: &[Option<&str>]) -> bool {
             | ["settings", "show"]
             | ["doctor", "computers"]
             | ["service" | "serve", "status"]
-            | ["routines" | "sessions" | "models" | "agents" | "project" | "lanes" | "plugins" | "accounts" | "machines" | "packs" | "preset", "list"]
+            | ["routines" | "sessions" | "models" | "agents" | "project" | "lanes" | "plugins" | "accounts" | "machines" | "packs" | "preset" | "native", "list"]
     )
 }
 

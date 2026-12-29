@@ -3683,8 +3683,9 @@ export function renderChat(
     : [];
   const ompDefaultPreset = ompPresets.find((p) => p.name.toLowerCase() === "default") || null;
   const chatSummary = chatAccounts?.active_summary?.chat || null;
-  const readyNativeLane = noDefault ? null : nativeLanes.find(l=>l.isDefault) || nativeLanes.find(l=>l.id === chatAccounts?.native_first) || nativeLanes[0] || null;
-  const activeLane = parsedNat.laneId ? chosenNative : readyNativeLane;
+  const automatic = chatAccounts?.active_native_preset;
+  const readyNativeLane = automatic ? nativeLanes.find(l => l.id === automatic.primary) : noDefault ? null
+    : nativeLanes.find(l => l.isDefault) || nativeLanes.find(l => l.id === chatAccounts?.native_first) || nativeLanes[0] || null;
   const ompDefaultModelId = String(
     ompDefaultPreset?.model || chatAccounts?.omp_default_model || (chatSummary?.engine === "omp" ? chatSummary.model : "") || "",
   ).trim();
@@ -3857,7 +3858,7 @@ export function renderChat(
     "-",
     eva && onChangeChatMode && { id: "plan", icon: "list", text: "Plan first", line: "Reads and makes a plan. Changes nothing.", on: planFirst, stay: true,
       disabled: Boolean(streaming || creatingThread), pick: () => onChangeChatMode(planFirst ? "chat" : "plan") },
-    showHelpers && { id: "helpers", icon: "people", text: "Use helpers", line: "Several look into it at once. More model calls.", on: asksHelpers(), stay: true, pick: askHelpers },
+    showHelpers && { id: "helpers", icon: "people", text: "Use helpers", line: "Eva can choose helpers automatically. Request them for this message. Helpers use extra model calls.", on: asksHelpers(), stay: true, pick: askHelpers },
     routeNames && { id: "backups", icon: "models", text: "Other models when needed", line: routeNames, on: !chatRoutes.paused, stay: true, disabled: locked, pick: toggleAgentRoutes },
     !chatConnection && !movingProject && !ownCommand() && { id: "work", dom: "chat-open-work", icon: "work", text: "Run as a Work session",
       href: activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work",

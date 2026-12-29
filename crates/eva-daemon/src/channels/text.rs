@@ -132,13 +132,19 @@ pub(crate) fn text_turn(
             if let Some(bridge) = db.chat_bridge() {
                 shared_text(bridge, &system, &history, user_text, cancel)?
             } else {
-                let mut lanes = crate::agent_spaces::routes::without_chat(cfg, db, db.agent.as_ref())?;
+                // Use the exact destination checked when the message claimed its
+                // history. A paired phone never gets a worker or any other tool.
+                let mut lanes = if let Some(preset) = &db.native_preset {
+                    vec![crate::agent_spaces::routes::preset_lane(cfg, db, &preset.primary)?]
+                } else {
+                    crate::agent_spaces::routes::without_chat(cfg, db, db.agent.as_ref())?
+                };
                 lanes.retain(|lane| !matches!(lane.kind, eva_router::LaneKind::Cli { .. }));
                 crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
                 let reply = router::chat_with_lanes_detailed(
                     &lanes,
                     &dot.name,
-                    router::purpose_for_dot(&dot.id),
+                    if db.native_preset.is_some() { eva_router::ModelPurpose::Reasoning } else { router::purpose_for_dot(&dot.id) },
                     &system,
                     &history,
                     user_text,

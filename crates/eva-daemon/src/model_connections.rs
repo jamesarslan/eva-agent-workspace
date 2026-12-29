@@ -1014,6 +1014,7 @@ impl Accounts {
             "freehand":{"supported":fh,"detail":freehand_reason}
         },
         "active_summary": bundle.active_summary,
+        "active_native_preset": eva_helpers::presets::selected(&self.db.data_dir(), None).ok().flatten(),
         "native_first": bundle.native_first,
         "untested_models": [],
         "catalog": bundle.catalog});

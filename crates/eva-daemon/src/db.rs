@@ -184,6 +184,9 @@ pub struct ChatMessage {
     /// Exact model selector chosen in the composer. Accounts are stored separately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_model: Option<String>,
+    /// Resolved destination used to check history, even on an automatic turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_target: Option<String>,
     /// None uses the existing grants, an empty list mutes all Eva plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_plugins: Option<Vec<String>>,
@@ -321,6 +324,9 @@ pub struct EvaDb {
     pub(crate) replace_from: Option<i64>,
     /// Uploaded files to send with the next question.
     pub(crate) files: Vec<String>,
+    /// The owner's selection at the time we checked where this question's history can go.
+    pub(crate) native_preset: Option<eva_helpers::presets::Preset>,
+    pub(crate) reviewed_native_preset: Option<Option<eva_helpers::presets::Preset>>,
     pub(crate) model_routes: Option<std::sync::Arc<crate::agent_spaces::routes::Plan>>,
     /// Models of accounts that take over when the default model cannot answer this message.
     pub(crate) stand_ins: Option<std::sync::Arc<crate::stand_ins::StandIns>>,
@@ -393,6 +399,8 @@ impl EvaDb {
             reviewed_agent_revision: None,
             replace_from: None,
             files: Vec::new(),
+            native_preset: None,
+            reviewed_native_preset: None,
             model_routes: None,
             stand_ins: None,
             chosen_access: Default::default(),
@@ -841,7 +849,7 @@ impl EvaDb {
             .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins,
                 CASE WHEN sender='user' AND route_engine IN ('codex','claude') AND route_plugins <> '[]'
                     AND id <= (SELECT plugin_reset_through FROM threads WHERE id=?2 AND dot_id=?1)
-                    THEN 1 ELSE 0 END, route_model
+                    THEN 1 ELSE 0 END, route_model, route_target
                 FROM messages
                 WHERE dot_id = ?1 AND thread_id = ?2 AND id < ?4
                 AND (?5 = 0 OR sender IN ('user','assistant')) ORDER BY id DESC LIMIT ?3")
@@ -875,6 +883,7 @@ impl EvaDb {
                     route_engine: r.get(12)?,
                     route_profile: r.get(13)?,
                     route_model: r.get(16)?,
+                    route_target: r.get(17)?,
                     route_plugins: raw.map(|s| match &route_native {
                         Some(scope) => scope.accounts.clone(),
                         None => serde_json::from_str(&s).unwrap_or_default(),
@@ -967,6 +976,21 @@ impl EvaDb {
             return Err(CHAT_CHANGED.into());
         }
         if preferences.as_ref().is_some_and(|p|p.archived){return Err("Restore this agent first.".into());}
+        let preset = self.native_preset.as_ref().filter(|_| {
+            !preferences.as_ref().is_some_and(|p| p.has_own_model())
+                && engine == crate::config::ChatEngine::Harness && model.target.is_none()
+                && route.and_then(crate::chat_route::Route::profile).is_none()
+        });
+        if self.reviewed_native_preset.as_ref().is_some_and(|seen| seen.as_ref() != preset) {
+            return Err("The Native preset changed. Refresh Chat and review the models before sending.".into());
+        }
+        let destination = preset.map(|p| format!("lane:{}", p.primary));
+        // Save the destination for history checks without turning an automatic
+        // choice into a single-model pin when the composer reopens.
+        let model = crate::chat_route::ModelChoice {
+            selector: model.selector,
+            target: destination.as_deref().or(model.target),
+        };
         if model.selector.into_iter().chain(model.target).any(|s| self.secrets_vault.unsafe_for_memory(s)) {
             return Err("Choose a model without private text in its name.".into());
         }
@@ -1017,6 +1041,7 @@ impl EvaDb {
         scoped.files = Vec::new();
         // Older clients cannot opt into screen control or unattended approvals.
         scoped.direct_chat &= scoped.reviewed_agent_revision.is_some();
+        scoped.native_preset = preset.cloned();
         scoped.agent = preferences;
         scoped.trace = Default::default();
         scoped.turn = Some(RecordedTurn {
@@ -1340,6 +1365,7 @@ impl EvaDb {
             route_engine: route_engine.map(Into::into),
             route_profile: route_profile.map(Into::into),
             route_model: route_model.map(Into::into),
+            route_target: route_target.map(Into::into),
             route_plugins: None,
             route_native: None,
             route_plugins_reset: false,

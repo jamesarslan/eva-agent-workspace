@@ -49,11 +49,15 @@ pub fn accept_model_request(listener: &TcpListener, timeout: Duration) -> Option
     loop {
         let mut stream = accept_with_timeout(listener, timeout)?;
         let mut start = [0u8; 4];
-        if !stream.peek(&mut start).is_ok_and(|n| start[..n] == *b"GET ") {
+        if !stream
+            .peek(&mut start)
+            .is_ok_and(|n| start[..n] == *b"GET ")
+        {
             return Some(stream);
         }
         read_http_request(&mut stream);
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 }
 
@@ -80,7 +84,9 @@ pub fn read_http_request(stream: &mut TcpStream) -> String {
         .lines()
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
         })
         .unwrap_or(0);
     while request.len() < header_end + body_len {
@@ -97,13 +103,18 @@ pub fn read_http_request(stream: &mut TcpStream) -> String {
 /// If the child does not exit within `timeout`, kills and reaps it and panics with
 /// whatever stdout and stderr it printed so far.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Output {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let begun = Instant::now();
     let child = loop {
         match cmd.spawn() {
             // A test that starts a program at this moment can hold a new copy of one open for a
             // blink, and Linux does not start a file that somebody writes.
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && begun.elapsed() < timeout => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && begun.elapsed() < timeout =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             child => break child.expect("spawn command"),
@@ -319,8 +330,13 @@ pub fn write_rust_fake_exe(dir: &Path, name: &str, key: &str, rust_source: &str)
     static CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
     fs::create_dir_all(dir).expect("create fake exe dir");
     let dest = dir.join(format!("{name}.exe"));
-    let mut map = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-    let bytes = map.entry(rust_source.to_owned()).or_insert_with(|| compile_fake_win_exe(key, rust_source));
+    let mut map = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let bytes = map
+        .entry(rust_source.to_owned())
+        .or_insert_with(|| compile_fake_win_exe(key, rust_source));
     fs::write(&dest, bytes.as_slice()).expect("write fake exe into test bin dir");
     dest
 }
@@ -362,9 +378,14 @@ pub fn keep_a_port() -> KeptPort {
     let start = std::process::id() % COUNT;
     for step in 0..COUNT {
         let number = u16::try_from(FIRST + (start + step) % COUNT).unwrap();
-        let Ok(kept) = UdpSocket::bind(("127.0.0.1", number)) else { continue };
+        let Ok(kept) = UdpSocket::bind(("127.0.0.1", number)) else {
+            continue;
+        };
         if TcpListener::bind(("127.0.0.1", number)).is_ok() {
-            return KeptPort { number, _kept: kept };
+            return KeptPort {
+                number,
+                _kept: kept,
+            };
         }
     }
     panic!("every port from {FIRST} on is taken");

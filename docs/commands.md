@@ -16,6 +16,8 @@ Start:
   eva -r             Choose an earlier chat
   eva -p "TASK"      Do it without a screen
   eva -m MODEL       Use this model
+  eva --preset NAME  Use a Native model preset
+  eva --no-workers   Work alone
   eva --yolo         Full access: Eva asks nothing
   eva --add-dir DIR  Open another folder too
 
@@ -37,6 +39,7 @@ Chat (start here):
   voice       Set up speaking into the message box, and measure it
   doctor      Run health checks on this computer
   level       Show or change how much Eva may do on this computer without asking
+  native      Save and choose primary and worker models for Eva Native
   judge       Show or choose the judge, a small second model for commands in Smart
   trust       Show or say whether you trust a folder and the programs it brings
   templates   Browse starter templates for chat, work, and code factories
@@ -1006,6 +1009,42 @@ Background success confirms the worker took the request. Check `wb status` for i
 
 A plain `wb reply` checks from the first lookup. It cannot tell which earlier version you reviewed. For completed, merged or stopped runs, a plain reply can start follow-up work. The web app only answers a waiting request.
 
+### `eva native`
+
+A Native preset names the model that answers and, optionally, the model for its helpers.
+Use the exact IDs of enabled model lanes in `eva.toml`, as shown by `eva lanes`.
+For example, with lanes named `main` and `fast` you can save a preset and try it once.
+
+```sh
+eva native add coding --primary main --worker fast
+eva native list
+eva --preset coding
+eva run --preset coding "Review the parser and the formatter"
+```
+
+`eva native use coding` makes it the default on this computer. `eva native clear` unsets
+the default and keeps all saved presets. `eva native remove coding` removes an inactive
+preset. A preset leaves your permissions, plugins and workspace alone.
+
+A plain `eva run` works alone unless you request a team or select a Native
+preset. Selecting a preset lets the main model assign independent checks to
+read-only helpers. Helpers can make additional model calls. Pass `--no-workers`
+to use only the main model.
+
+For a new folder conversation or run, `--preset NAME` wins over the folder choice.
+Otherwise an explicit model, a resumed conversation or the model chosen last in this
+folder takes priority over the Native default. In those cases helpers use the same
+model, even when the lane matches the default preset’s primary. A separate worker
+receives its assignment and the project files it reads, so choose one you trust
+with that information.
+
+The terminal keeps both models until you change models or resume another chat.
+Resuming a chat keeps the saved primary. To use a separate worker again, start
+a new chat with the preset. A one-time `--preset` choice
+does not change that default. Both lanes must allow reasoning. A read-only
+worker keeps that limit even in a swarm. For a terminal session that can edit
+files, choose a primary that allows edits.
+
 ### `eva run`
 
 Run a single task using Eva's harness inside a workspace folder. Set `EVA_ENDPOINT_KEY` if the model server requires an API key.
@@ -1020,7 +1059,7 @@ eva run --file plan.pdf --file door.png "Does the door fit the plan?"
 eva run "What is this?" < door.png          # a picture, a PDF or a video from a pipe
 ```
 
-**Which model answers.** `eva run` takes the model that you chose last in this folder with Ctrl+X or `/model`, as a new conversation does, and one line says which one. `--lane`, `--model`, `--server` and `--account` win, and `--continue` keeps the model of its conversation. When the chosen model does not answer, the run stops and says so. It also stops when you took that model away since then and only one at a service is left. Nobody chose one yet: then Eva goes through your [model order](models-and-lanes.md), but not from a model at home that does not answer to one at a service. At home is every server in your own network and every address that starts with `http://`; with `https://` and a public name Eva cannot tell.
+**Which model answers.** `eva run` takes the model that you chose last in this folder with Ctrl+X or `/model`, as a new conversation does, and one line says which one. `--lane`, `--model`, `--server` and `--account` win, and `--continue` keeps the model of its conversation. When the chosen model does not answer, the run stops and says so. It also stops when you took that model away since then and only one at a service is left. With no other choice, Eva uses the active [Native preset](#eva-native), then your [model order](models-and-lanes.md) if no preset is active. If the chosen home model fails, Eva stops before sending work to a hosted service. At home is every server in your own network and every address that starts with `http://`; with `https://` and a public name Eva cannot tell.
 
 When you resume with `--model` alone, Eva keeps the saved connection. If the saved lane is off, gone or points to a different server, choose a connection with `--lane` or `--server`. Changing servers leaves the original server’s key behind.
 
@@ -1060,6 +1099,7 @@ The final object always has these fields, also when the run failed:
 | `answer` | The last answer of the model |
 | `stop_reason` | How the last turn ended: `completed`, `max_steps`, `no_progress`, `length_limit`, `cancelled`, or `error` when the run failed |
 | `steps`, `tool_calls` | Replies of the model, and the tools it started |
+| `helpers_started` | Helpers that started during this run, across all check rounds. A queued assignment that never started counts as zero. |
 | `usage` | `requests`, `tokens_in`, `tokens_cached` (the part of `tokens_in` that the service had kept) and `tokens_out`, added up over the run. A service that does not count tokens leaves `0` |
 | `refused` | Steps that were not allowed, each one once |
 | `session_id` | Pass it to `--session` to go on. `null` when there is no chat, or when it could not be saved, for example because the program that started Eva lets her write nothing in her folder |
@@ -1092,6 +1132,8 @@ Key options (`--file`, `--output-format`, `--check` and `--check-rounds` are onl
 - `--account <NAME>`: use the [ChatGPT plan](agent-sign-ins.md#a-chatgpt-plan-in-eva-native) of a sign-in: `chatgpt` for the one Codex itself uses, or the name or ID of an account from `eva chatgpt` (Eva's own sign-in) or `eva accounts list`. A name needs the running Eva. `--model` chooses one of the plan’s models.
 - `--project <PROJECT>`, `--location <LOCATION>`: Vertex AI options. The saved session does not keep the project, so give it again with `--continue`, or set it once with `eva settings set vertex.project <PROJECT>`.
 - `--thinking <LEVEL>` (also `--effort`): how hard the model thinks: `low`, `medium`, `high`, `xhigh`, `max`, or `default` for the model’s own level. Without it, a model on your own server gets the level of its lane, then `local.thinking_level`, then `high` or the nearest lower level the server takes. Eva says when it used another level than the one you chose. See [Your own model server](models-and-lanes.md#your-own-model-server).
+- `--preset <NAME>` starts a new session with a saved [Native preset](#eva-native). Choose either this option or a model, provider or saved session.
+- `--no-workers` keeps the job with the main model, even when the message requests a swarm. Both options require a foreground run.
 - `--lane <ID>`: use this model of Eva by its ID (from `eva lanes`).
 - `--server <SERVER>`, `--model <MODEL>`: explicit model server address and model name.
 - `--window <TOKENS>`: how much text the model gets to work with, from `2048` to `1048576`. Without it, Eva [works out the size](models-and-lanes.md#how-much-context-a-model-gets).
@@ -1149,7 +1191,7 @@ A conversation in a folder takes the options of `eva run`, such as `--server`, `
 - **How full** (`38% used`) counts up to the point where Eva makes the conversation shorter by herself. A `~` before the number means that Eva counted, because the model did not say.
 - **What it cost** is `free` on your own server, `worth $X.XX, in plan` with a subscription (computed from public list prices with reused tokens priced at the cache rate when known), or an amount paid with an API key. Plan worth and paid money are never added together; an unknown model stays `price not known`, never `0`. At 80 % and 95 % of a plan window, Eva prints one quiet line after the answer.
 - **While Eva works** one line says what she does and for how long, and with a llama.cpp server how much of the text the model has read. The plan and the helpers stand above that line. When the dot is empty (`○`), nothing was heard from the model for ten seconds.
-- **Helpers and per-message words.** In a folder conversation Eva can send out up to four helpers at once (up to twelve in one message) to read files, search, look things up on the web and run commands under the same approval rules and `/undo` keeping; helpers never write files or start more helpers. `eva run` offers helpers when your message asks for them with `swarm`, `orchestrate`, `subagents`, `several agents`, `more agents`, `multiple agents` or `parallel agents`. Writing `ultrathink` asks for the deepest thinking level the model supports for that message alone (not for its helpers).
+- **Helpers and per-message words.** In an interactive folder chat Eva can use helpers under your approval rules. With a Native preset, both folder chat and `eva run` can offer up to four read-only helpers per message to read and search project files. Use `--no-workers` to work alone, even for a swarm request. Writing `swarm`, `orchestrate`, `subagents`, `several agents`, `more agents`, `multiple agents` or `parallel agents` asks for a team explicitly. These helpers can also use available web tools and run commands under the same approval rules as the parent. A swarm can use up to four helpers at once and twelve per message. Helpers cannot delegate. Writing `ultrathink` asks for the deepest thinking level the main model supports for that message alone.
 - **Ctrl+L** draws the rows at the bottom again after another program wrote over them. When you pull the edge of the window, Eva waits until it stands still (in tmux up to ten seconds, elsewhere one); what comes meanwhile is shown then.
 - **Ctrl+Z** gives the terminal back to the shell, and `fg` brings Eva back. When Eva is ended from outside, with `kill` or a closed window, the terminal works as before. Only `kill -9` leaves her no time: type `reset` and Enter then, even if you do not see what you type. The next start of Eva repairs it too.
 

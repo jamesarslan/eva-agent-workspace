@@ -334,6 +334,9 @@ async fn api_presets(
             let prefer_eva = !(report.omp.installed && (omp_chosen || crate::model_catalog::omp_usable(&report.omp)))
                 && (!native.is_empty() || default.is_some())
                 && st.cfg.effective_chat_engine() == ChatEngine::Harness;
+            let lineup = eva_helpers::presets::selected(&st.manager.db.data_dir(), None).ok().flatten();
+            let native_local_uses_preset = lineup.is_some()
+                && matches!(crate::local::checked_provider_default(&st.manager.db, "eva"), Ok(None));
             let mut native_default_tools = false;
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
                 auto.label = "Default model, then the next one".into();
@@ -355,6 +358,15 @@ async fn api_presets(
                     lanes.iter().any(crate::work_sessions::native_tool_lane));
                 agent.ready = choices.is_ok();
                 agent.detail = "Uses Eva Native’s configured models without a shared API account.".into();
+                if let Some(p) = &lineup {
+                    agent.label = format!("Native preset · {}", p.name);
+                    agent.detail = format!("Main {} · Worker {}", p.primary, p.worker.as_ref().unwrap_or(&p.primary));
+                    if native_local_uses_preset {
+                        auto.label = agent.label.clone();
+                        auto.detail = format!("Uses {} for text only.", p.primary);
+                        auto.ready = agent.ready;
+                    }
+                }
                 report.presets.push(agent);
             }
             report.presets.extend(native);
@@ -396,6 +408,7 @@ async fn api_presets(
                 if let Some(Value::Object(connections)) = connections {
                     obj.extend(connections);
                 }
+                obj.insert("native_local_uses_preset".into(), json!(native_local_uses_preset));
                 obj.insert("native_default_tools".into(), json!(native_default_tools));
                 if prefer_eva {
                     obj.insert("preferred_harness".to_string(), json!("eva"));
@@ -584,6 +597,10 @@ async fn api_create_work_session(
     let actor = match check_owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
+    };
+    body.reviewed_native_preset = match crate::agent_spaces::routes::reviewed_preset(&headers) {
+        Ok(preset) => preset,
+        Err(msg) => return map_err(WorkSessionError::bad_request("native_preset", msg)),
     };
     if let Some(assignment) = &body.assignment {
         if !crate::agent_spaces::same_desktop(peer.clone(),&headers) || !crate::memory::memory_owner(&st.cfg,&actor){

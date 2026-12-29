@@ -693,7 +693,8 @@ fn turn(
     let goal = live.running_goal();
     let dir = live.db.data_dir();
     let choice = live.choice();
-    let mut lanes = choice.with_chosen_effort(super::native_tool_lanes(&cfg, &live.db, &choice.preset)?);
+    let (lanes, lineup) = super::session_lineup(&cfg, &live.db, &live.id, &choice.preset, true)?;
+    let mut lanes = choice.with_chosen_effort(lanes);
     crate::agent_profiles::lent::check_accounts(&live.db, &mut lanes)?;
     // The same name as in a chat, and not the one of its entry in the settings file.
     crate::local::menu::called::name_lanes(&live.db, &mut lanes);
@@ -823,6 +824,12 @@ fn turn(
     let folder = Folder::from_now(&live.cwd);
     let wants_sources = crate::own_words::wants_sources(&own.text);
     let own_helper = crate::agent_spaces::routes::work_helper(&cfg, &live.db, agent.as_ref());
+    let helper = crate::agent_spaces::routes::Helper::for_turn(
+        &cfg, &live.db, own_helper, lineup.as_ref().filter(|_| {
+            !agent.as_ref().is_some_and(|p| p.has_own_model())
+                && crate::agent_spaces::may_ask_others(agent.as_ref())
+        }),
+    )?;
     let helper_lane = crate::harness_chat::tasks::CurrentLane::default();
     let told = Arc::clone(&live);
     let now = crate::video::NowLane::default();
@@ -958,7 +965,7 @@ fn turn(
                 writes.starts_again();
                 let picked = || lanes.iter().chain(key_lanes.iter()).find(|lane| lane.id == *lane_id);
                 if let Ok(mut lane) = helper_lane.lock() {
-                    *lane = own_helper.clone().or_else(|| picked().cloned());
+                    *lane = helper.for_lane(picked());
                 }
                 *now.lock().unwrap_or_else(|e| e.into_inner()) = picked().cloned();
                 crate::second_look::answers(&cfg, &live.db, &live.id, now.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
@@ -1122,7 +1129,8 @@ const LOOK: &str = "You check the work of an agent that worked alone on the goal
 /// answer.
 pub(super) fn look(live: &LiveWorkSession, cfg: &EvaConfig, question: &str) -> Option<(bool, String)> {
     let choice = live.choice();
-    let mut lanes = choice.with_chosen_effort(super::native_tool_lanes(cfg, &live.db, &choice.preset).ok()?);
+    let (lanes, _) = super::session_lineup(cfg, &live.db, &live.id, &choice.preset, true).ok()?;
+    let mut lanes = choice.with_chosen_effort(lanes);
     crate::agent_profiles::lent::check_accounts(&live.db, &mut lanes).ok()?;
     let reply = crate::router::chat_with_lanes(
         &lanes, "eva", ModelPurpose::Reasoning, LOOK, &[], question, &crate::router::no_progress, crate::router::DEFAULT_MAX_OUTPUT_TOKENS,

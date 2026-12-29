@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Choose a [Native preset](docs/models-and-lanes.md#native-presets) in Models or with `eva native`. Chat, Work, the terminal, bots and routines can share a main model and a read-only worker. Pinned models keep their own settings. Run `eva run --no-workers` to work alone.
+
 ## [0.29.0] - 2026-12-28
 
 **Public beta** · [Install Eva](docs/getting-started.md) · [Connect an MCP server](docs/plugins.md#native-tool-calls)

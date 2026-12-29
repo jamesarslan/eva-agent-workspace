@@ -1413,6 +1413,7 @@ fn run_json_prints_one_object_with_the_whole_turn() {
             "stop_reason": "completed",
             "steps": 2,
             "tool_calls": 1,
+            "helpers_started": 0,
             "usage": { "requests": 2, "tokens_in": 230, "tokens_cached": 90, "tokens_out": 12 },
             "refused": [],
             "session": short,

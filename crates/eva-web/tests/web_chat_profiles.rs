@@ -49,6 +49,16 @@ fn work_launcher_keeps_a_draft_while_loading_and_sends_a_session_only_override()
 }
 
 #[test]
+fn native_presets_keep_saving_separate_from_switching_models() {
+    check_viewports(include_str!("fixtures/native-presets.js"), "Native presets");
+}
+
+#[test]
+fn native_preset_follows_automatic_chat_and_work_but_keeps_explicit_pins() {
+    check_viewports(include_str!("fixtures/native-preset-routing.js"), "Native routing");
+}
+
+#[test]
 fn local_models_connect_download_start_and_stop_in_place() {
     check_viewports(include_str!("fixtures/local-models.js"), "local models");
 }

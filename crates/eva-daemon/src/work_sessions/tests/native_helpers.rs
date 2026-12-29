@@ -200,3 +200,98 @@ async fn a_helper_that_ran_out_of_steps_still_reports_what_it_found() {
     assert_eq!(helper.payload["helper_calls"], STEPS);
     mgr.end_session("owner", &sid).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_preset_work_uses_primary_and_helper_and_preserves_a_pin() {
+    use eva_helpers::presets::{update, Change, Preset};
+    let home = TestHome::new("work-preset");
+    let (_, db, project_id) = native_manager(&home);
+    let (url, requests) = spawn_scripted_openai(vec![
+        sse_tool_call("a", "task", r#"{"tasks":["Read the notes"]}"#),
+        sse_text("Nothing due."),
+        sse_text("All clear."),
+    ]);
+    let mut cfg = EvaConfig::default();
+    cfg.lanes = ["desk", "lead", "helper"].into_iter().map(|id|
+        crate::tests::make_openai_lane(id, id, &url, id, false)
+    ).collect();
+    let cfg = Arc::new(cfg);
+    crate::fake_model::with_room(&cfg, &db);
+    let preset = Preset { name: "daily".into(), primary: "lead".into(), worker: Some("helper".into()) };
+    let data = db.data_dir();
+    update(&data, Change::Add { preset }, |_| Ok(())).unwrap();
+    update(&data, Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
+    for choice in ["local", NATIVE_CHAT_DEFAULT, "lane:desk"] {
+        let lanes = work_lanes_for_preset_with_db(&cfg, &db, choice).unwrap();
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].id, if choice == "lane:desk" { "desk" } else { "lead" });
+    }
+    let mgr = Arc::new(WorkSessionManager::new(cfg, db.clone()));
+    let request = CreateWorkSessionRequest {
+        preset: Some(NATIVE_CHAT_DEFAULT.into()), ..native_request(&project_id)
+    };
+    let sid = mgr.create_session("owner",request).await.unwrap().id;
+    mgr.send_input("owner", &sid, "send", "Review the notes", None).await.unwrap();
+    idle_after(&mgr, &db, &sid, 1).await;
+    let sent = requests.lock().unwrap();
+    let models: Vec<_> = sent.iter().map(|req| req["model"].as_str().unwrap()).collect();
+    assert_eq!(models, ["lead", "helper", "lead"]);
+    assert!(!sent[1]["tools"].to_string().contains("write_file"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_preset_work_rechecks_the_reviewed_route_on_send_and_resume() {
+    use eva_helpers::presets::{update, Change, Preset};
+    for (choice, tools) in [(NATIVE_CHAT_DEFAULT, true), ("local", false)] {
+        let home = TestHome::new("work-preset-resume");
+        let (_, db, project) = native_manager(&home);
+        let (url, requests) = spawn_scripted_openai(vec![sse_text("A pinned reply.")]);
+        let mut cfg = EvaConfig::default();
+        cfg.lanes = ["desk", "helper"].into_iter().map(|id|
+            crate::tests::make_openai_lane(id, id, &url, id, false)
+        ).collect();
+        crate::fake_model::with_room(&cfg, &db);
+        let mgr = Arc::new(WorkSessionManager::new(Arc::new(cfg), db.clone()));
+        let request = CreateWorkSessionRequest {
+            preset: Some(choice.into()), native_tools: tools, reviewed_native_preset: Some(None),
+            ..native_request(&project)
+        };
+        let before = mgr.create_session("owner", request.clone()).await.unwrap().id;
+        let active = Preset { name: "daily".into(), primary: "desk".into(), worker: Some("helper".into()) };
+        let data = db.data_dir();
+        update(&data, Change::Add { preset: active.clone() }, |_| Ok(())).unwrap();
+        update(&data, Change::Use { name: active.name.clone() }, |_| Ok(())).unwrap();
+        // A newly activated preset cannot take an existing conversation or a stale browser submission.
+        let err = mgr.create_session("owner", request.clone()).await.unwrap_err();
+        assert_eq!(err.message(), NATIVE_CHANGED);
+        let err = mgr.send_input("owner", &before, "send", "Private notes", None).await.unwrap_err();
+        assert_eq!(err.message(), NATIVE_CHANGED);
+        let started = mgr.create_session("owner", CreateWorkSessionRequest {
+            reviewed_native_preset: Some(Some(active.clone())), ..request
+        }).await.unwrap().id;
+        // A worker-only change matters even if the primary still has the same ID and name.
+        update(&data, Change::Clear, |_| Ok(())).unwrap();
+        update(&data, Change::Remove { name: active.name.clone() }, |_| Ok(())).unwrap();
+        update(&data, Change::Add { preset: Preset { worker: None, ..active.clone() } }, |_| Ok(())).unwrap();
+        update(&data, Change::Use { name: active.name }, |_| Ok(())).unwrap();
+        assert!(matches!(session_lineup(&mgr.cfg, &db, &started, choice, tools), Err(e) if e == NATIVE_CHANGED));
+        mgr.simulate_daemon_stop().await;
+        recover_interrupted(&db).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(mgr.cfg.clone(), db.clone()));
+        let err = mgr.resume_session("owner", &started).await.unwrap_err();
+        assert!(err.message().contains(NATIVE_CHANGED));
+        assert!(requests.lock().unwrap().is_empty());
+
+        // An explicit choice recovers the session without adopting a new helper.
+        let change = serde_json::from_value(json!({"harness":"eva","preset":"lane:desk"})).unwrap();
+        mgr.change_model("owner", &before, &change).unwrap();
+        mgr.send_input("owner", &before, "send", "Use the pinned model", None).await.unwrap();
+        idle_after(&mgr, &db, &before, 1).await;
+        if tools {
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        } else {
+            assert!(all_events(&db, &before).iter().any(|e| e.kind == "turn_end" && e.payload["status"] == "completed"));
+        }
+        mgr.end_session("owner", &before).await.unwrap();
+    }
+}

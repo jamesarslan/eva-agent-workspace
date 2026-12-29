@@ -2754,7 +2754,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         : (question) => sendChatMessage(question.content, undefined, true, question),
       onStopToChoose: stopToChooseModel,
       // Said before it happens, also when nobody has to be asked.
-      switchNote: destination.standIn && !destination.issue
+      switchNote: destination.outsideWorker && !destination.issue
+        ? "Eva may send independent tasks and the files they need to " + destination.outsideWorker + "."
+        : destination.standIn && !destination.issue
         ? "If this model does not answer, " + destination.standIn.name + " reads this chat and answers." : destination.review && !destination.ask && !destination.local && !destination.sameModel
         ? "Your next message and this chat’s history go to " + (modelName(destination.target) || destination.label) + "." : "",
       chatQueue: state.chatQueue,
@@ -6036,7 +6038,7 @@ function agentTerms() {
 
 const agentRevisionNow = () => state.agentSettings[state.chatDotId]?.revision || 0;
 
-const REVIEWED = ["agent", "profile", "selector", "project", "mode", "projectTools", "projectPolicy", "agentRouting"];
+const REVIEWED = ["agent", "profile", "selector", "project", "mode", "projectTools", "projectPolicy", "agentRouting", "nativeReview"];
 const sameChoice = (a, b) => REVIEWED.every((name) => a[name] === b[name]);
 
 const unread = () => !state.chatLoaded && !state.chatNewDraft;
@@ -6568,7 +6570,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         chat_mode: modeAtSend,
         chat_engine: activeEngine,
         chat_model: chatModel,
-        agentRevision: revision, projectPolicy: !destination.modeChosen && ["smart", "edits"].includes(destination.projectPolicy) ? "usual" : destination.projectPolicy, agentRouting: destination.agentRouting,
+        agentRevision: revision, projectPolicy: !destination.modeChosen && ["smart", "edits"].includes(destination.projectPolicy) ? "usual" : destination.projectPolicy, agentRouting: destination.agentRouting, nativeReview: destination.nativeReview,
         checkSignIn: checkSignIn && !destination.profile && CLI_MODEL_AGENTS.includes(activeEngine),
       },
       { ...answer.handlers, onDesktopRequest: review?.receive },
@@ -9263,6 +9265,8 @@ function defaultOmpModel() {
 function defaultNativeLane(space) {
   const own = space?.options?.model;
   if (own?.engine === "harness" && !own.profile && own.model?.startsWith("lane:")) return own.model;
+  const primary = state.chatAccounts?.active_native_preset?.primary;
+  if (!own?.engine && primary) return "lane:" + primary;
   const chat = state.chatAccounts?.active_summary?.chat;
   if (chat?.engine === "harness" && !chat.account_id && chat.ready !== false && chat.preset?.startsWith("lane:")) return chat.preset;
   if (state.chatAccounts?.native_first) return "lane:" + state.chatAccounts.native_first;
@@ -9399,9 +9403,16 @@ function chatDestination() {
     (connected && (state.chatTarget || prev?.route_engine)));
   const selector = (CLI_MODEL_AGENTS.includes(agent) && !state.chatConnection ? state.chatCliModels[agent] :
     lent ? state.chatNativeModel.replace(/^lane:.*/, "") : profile ? accountEffort(agent, profile) : state.chatConnection ? "" : agent === "harness" ? state.chatNativeModel : agent === "omp" ? state.chatOmpModel : "") || "";
-  const target = modelTarget(agent, selector);
+  // The service records the exact destination of an automatic preset, so
+  // a change of preset is reviewed just like a change in the model picker.
+  const automatic = agent === "harness" && !profile && !state.chatConnection &&
+    !space?.options?.model?.engine && !selector.startsWith("lane:");
+  const preset = automatic ? state.chatAccounts?.active_native_preset : null;
+  const nativeReview = automatic ? JSON.stringify(preset || null) : undefined;
+  const target = modelTarget(agent, selector) || (preset?.primary ? "lane:" + preset.primary : "");
   const sameAccount = m => m?.route_engine === agent && (m.route_profile || "") === profile;
-  const changedModel = m => sameAccount(m) && !profile && modelTarget(agent, m.route_model) !== target;
+  const previousTarget = m => m.route_target || modelTarget(agent, m.route_model);
+  const changedModel = m => sameAccount(m) && !profile && previousTarget(m) !== target;
   const retry = state.chatRetry?.question;
   const retryChange = Boolean(retry?.route_engine && (!sameAccount(retry) || changedModel(retry)));
   const modelChange = changedModel(prev) || changedModel(retry);
@@ -9413,11 +9424,14 @@ function chatDestination() {
   // No review when nothing leaves this computer or when the same model answers again.
   const near = nearModel(agent, profile, target, row, space);
   const standIn = near ? outsideStandIn(agent, profile, target, selector, space) : null;
-  const local = near && !standIn;
+  const outsideWorker = near && preset?.worker && preset.worker !== preset.primary &&
+    !nearModel(agent, "", "lane:" + preset.worker, null, space) && !screenQuestion &&
+    (!project || projectTools) ? preset.worker : "";
+  const local = near && !standIn && !outsideWorker;
   const effectiveTarget = !profile ? effectiveModelTarget(agent, selector, space) : "";
   const sameWriter = m => Boolean(m && sameAccount(m) && (profile ||
-    modelTarget(agent, m.route_model) === target ||
-    (effectiveTarget && effectiveModelTarget(agent, m.route_model, space) === effectiveTarget)));
+    previousTarget(m) === target ||
+    (!m.route_target && effectiveTarget && effectiveModelTarget(agent, m.route_model, space) === effectiveTarget)));
   const sameModel = (!rows.length || sameWriter(prev)) && (!retry?.route_engine || sameWriter(retry));
   // Eva's own models are all set up by this person, so a switch between them needs no question.
   const evaModel = m => !m || (m.route_engine === "harness" && !m.route_profile);
@@ -9525,8 +9539,8 @@ function chatDestination() {
     ? activeRoutes(space.options,agent,profile,state.chatNativeModel,state.chatAccounts) : null;
   if (routes) routes.paused = state.pausedAgentRoutes.has(state.chatDotId);
   const agentRouting=Boolean(routes && !routes.paused);
-  return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, standIn, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
-    sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target };
+  return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
+    sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview };
 }
 
 // Keep each agent's last choice in this conversation, including an explicit

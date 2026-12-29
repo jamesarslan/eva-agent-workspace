@@ -101,6 +101,7 @@ impl HelperEntry {
 #[derive(Default)]
 struct State {
     next_seq: usize,
+    started: usize,
     helpers: Vec<HelperEntry>,
     by_id: HashMap<String, usize>,
 }
@@ -131,6 +132,11 @@ impl FolderHelpers {
             send: Mutex::new(send),
             announced: AtomicBool::new(false),
         })
+    }
+
+    /// Count real starts across turns, excluding queued or cancelled assignments.
+    pub(crate) fn started_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).started
     }
 
     /// Replace the event sender (used when a TUI attaches for a turn, such as `eva run`).
@@ -399,6 +405,7 @@ impl HelperObserver for TurnObserver {
             .collect();
         let row = {
             let mut state = self.crew.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.started += 1;
             if let Some(&idx) = state.by_id.get(&id) {
                 let entry = &mut state.helpers[idx];
                 entry.name = name;
@@ -761,8 +768,22 @@ pub(crate) fn idle_task_tool(
     })
 }
 
+/// Only a selected preset adds guidance to look for independent investigations.
+pub(crate) fn instruction(directives: &eva_helpers::Directives, no_workers: bool, preset_active: bool) -> String {
+    if no_workers {
+        return directives.instruction(false, false);
+    }
+    let mut extra = directives.folder_instruction();
+    if preset_active && !directives.workers {
+        extra.push_str(eva_helpers::presets::WORKER_GUIDANCE);
+    }
+    extra
+}
+
 /// Parameters for building a live per-turn `TaskTool` in folder chat or `eva run`.
 pub(crate) struct TurnTaskParams {
+    /// Interactive folder tools remain available unless a preset is offering read-only checks.
+    pub(crate) folder_tools: bool,
     pub(crate) plugins: Option<Arc<crate::plugin_bridge::PluginBridge>>,
     pub(crate) connection_lane: eva_router::Lane,
     pub(crate) helper_options: eva_turns::LaneModelOptions,
@@ -784,6 +805,7 @@ pub(crate) struct TurnTaskParams {
 /// shared approvals, shared usage meter, and conversation-scoped `FolderHelpers`.
 pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
     let TurnTaskParams {
+        folder_tools,
         plugins,
         connection_lane,
         helper_options,
@@ -801,11 +823,13 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         ask_plain,
     } = params;
 
+    // A read-only lane cannot receive the command tool even in an explicit swarm.
+    let folder_tools = folder_tools && !connection_lane.read_only;
     let lane: CurrentLane = Arc::new(Mutex::new(Some(connection_lane)));
     let secrets: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(Hidden::new(eva_data_dir()));
     let observer = TurnObserver::new(Arc::clone(&helpers), conversation_model);
 
-    let bridge = plugins.and_then(|parent| parent.for_helpers());
+    let bridge = plugins.filter(|_| folder_tools).and_then(|parent| parent.for_helpers());
     let tool_bridge = bridge.clone();
     let tool_args = args.clone();
     let tool_settings = settings.clone();
@@ -821,13 +845,6 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         secrets,
         |_| {},
     )
-    .with_folder(Duration::from_secs(args.command_timeout), move |_| {
-        let mut tools = folder_helper_tools(&tool_args, &tool_settings, &tool_asking);
-        if let Some(bridge) = &tool_bridge {
-            tools.extend(bridge.harness_tools());
-        }
-        tools
-    })
     .with_windows(ContextWindowStore::for_turns(eva_data_dir()))
     .with_window_tokens(window_tokens)
     .with_observer(Arc::clone(&observer) as Arc<dyn HelperObserver>)
@@ -860,6 +877,18 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         )
     });
 
+    tool = if folder_tools {
+        tool.with_folder(Duration::from_secs(args.command_timeout), move |_| {
+            let mut tools = folder_helper_tools(&tool_args, &tool_settings, &tool_asking);
+            if let Some(bridge) = &tool_bridge {
+                tools.extend(bridge.harness_tools());
+            }
+            tools
+        })
+    } else {
+        tool.with_turn_steps(args.max_steps)
+    };
+
     if meter.is_some() || extra_usage.is_some() {
         tool = tool.with_usage(Arc::new(move |lane, usage| {
             if let Some(meter) = &meter {
@@ -877,6 +906,7 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
 
 /// Build the per-turn `TaskTool` from a `Connection` for folder chat.
 pub(crate) fn for_folder_turn(
+    folder_tools: bool,
     plugins: Option<Arc<crate::plugin_bridge::PluginBridge>>,
     connection: &Connection,
     window_tokens: usize,
@@ -889,8 +919,9 @@ pub(crate) fn for_folder_turn(
     send: &Sender<TurnEvent>,
 ) -> TaskTool {
     build_turn_task_tool(TurnTaskParams {
+        folder_tools,
         plugins,
-        connection_lane: connection.lane(),
+        connection_lane: connection.helper_lane(),
         helper_options: connection.helper_options(),
         conversation_model: connection.model.clone(),
         window_tokens,
@@ -1195,6 +1226,7 @@ mod tests {
             let settings = crate::settings_cmd::load_settings(&Default::default()).unwrap();
             let _ = eva_worklevel::set(data, eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer);
             build_turn_task_tool(TurnTaskParams {
+                folder_tools: true,
                 plugins: None,
                 connection_lane: test_lane(url),
                 helper_options: LaneModelOptions::default(),

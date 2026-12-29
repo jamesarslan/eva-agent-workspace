@@ -36,9 +36,6 @@ mod directives;
 pub(crate) mod quiet;
 pub(crate) mod next_step;
 use next_step::Why;
-pub(crate) fn wants_workers(text:&str)->bool{
-    directives::Directives::parse(text).workers
-}
 mod screen;
 mod self_care;
 mod setup_actions;
@@ -4261,15 +4258,35 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         None => crate::local::native_lanes_for_chat(cfg, db, extras.chat_model.as_deref())
             .inspect_err(|why| db.set_failure_notice(why))?,
     };
+    // A recorded question must keep the selection that passed its history
+    // check, even if a different default is saved while the turn is running.
+    let preset = if has_own || named || db.model_routes.is_some() || db.chat_bridge().is_some()
+        || db.chat_sign_in().is_some() || db.absent_account().is_some()
+        || db.agent.as_ref().is_some_and(|p| p.has_own_model())
+    {
+        None
+    } else if !db.turn_id_for(dot_id, thread_id).is_empty() {
+        if let Some(p) = &db.native_preset {
+            lanes = vec![crate::agent_spaces::routes::preset_lane(cfg, db, &p.primary)?];
+        }
+        db.native_preset.clone()
+    } else if matches!(crate::local::checked_provider_default(db, "eva"), Ok(None)) {
+        crate::agent_spaces::routes::apply_preset(cfg, db, &mut lanes)?
+    } else {
+        None
+    };
+    if preset.is_some() {
+        lanes = crate::local::at_level(lanes, extras.chat_model.as_deref())?;
+    }
     let directives = if desktop || reference { directives::Directives::default() } else { directives::Directives::parse(user_text) };
     directives.apply(&mut lanes, extras.chat_model.as_deref());
-    let purpose = purpose_for_dot(dot_id);
-    let dedicated_worker=if let Some(routes)=&db.model_routes{
+    let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { purpose_for_dot(dot_id) };
+    let agent_worker=if let Some(routes)=&db.model_routes{
         routes.bind(db,&mut lanes,purpose,desktop||project.as_ref().is_some_and(|p|p.sandbox_enabled))?
     }else{None};
-    // Workers ask the model of the message, never a second provider.
+    // A preset names the whole lineup. No other model takes over.
     let mut absent = db.absent_account().cloned();
-    if let Some(stand_ins) = db.stand_ins.as_ref().filter(|_| !reference && !directives.workers) {
+    if let Some(stand_ins) = db.stand_ins.as_ref().filter(|_| preset.is_none() && !reference && !directives.workers) {
         if absent.is_none() && lanes.is_empty() {
             absent = stand_ins.account().map(crate::agent_profiles::absent);
         }
@@ -4283,7 +4300,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     crate::local::menu::called::name_lanes(db, &mut lanes);
     // An explicit choice, editable turn or delegated task must never be
     // replayed via a CLI or a provider the user did not select.
-    let native_only = reference || extras.editing_project.is_some() || directives.workers
+    let native_only = preset.is_some() || reference || extras.editing_project.is_some() || directives.workers
         || db.model_routes.is_some() || db.chat_bridge().is_some() || db.chat_sign_in().is_some()
         || absent.is_some() || named || has_own;
     let native_config = (native_only && cfg.chat.fallback_to_classic).then(|| {
@@ -4589,8 +4606,20 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     } else {
         interactive_mode_prompt_block(active_mode)
     };
-    let team_enabled = directives.workers && !desktop
+    // A project opened just to read and a read-only lane keep their
+    // existing tools unless the person explicitly asks for a team.
+    let automatic = preset.is_some() && (project.is_none() || role == ToolRole::FullAccess)
+        && !lanes.iter().any(|lane| lane.enabled && lane.read_only);
+    let team_enabled = (automatic || directives.workers) && !desktop && !reference && outside.agents
+        && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
         && matches!(cap, CapabilityLevel::Orchestrator | CapabilityLevel::WorktreeWrite);
+    let agent_worker = agent_worker.or_else(|| {
+        (team_enabled && has_own && !db.direct_chat)
+            .then(|| crate::agent_spaces::routes::work_helper(cfg, db, db.agent.as_ref())).flatten()
+    });
+    let helper = crate::agent_spaces::routes::Helper::for_turn(
+        cfg, db, agent_worker, preset.as_ref().filter(|_| team_enabled),
+    )?;
     let mut words = Words::new(WAITING);
     words.say(&format!(
         "You are {} ({}). Capability: {}.\n{}\n{PLAIN_LANGUAGE_INSTRUCTION}\n{UNTRUSTED_CONTENT_INSTRUCTION}",
@@ -4664,7 +4693,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         words.say(next_steps::PROMPT);
     }
     if !desktop && !reference {
-        words.say(&directives.instruction(extras.editing_project.is_some(), team_enabled));
+        words.say(&directives.instruction(extras.editing_project.is_some(), team_enabled && directives.workers));
+        if team_enabled && !directives.workers {
+            words.say(eva_helpers::presets::WORKER_GUIDANCE);
+        }
         if role == ToolRole::ReadOnly {
             words.say("\nYou cannot directly edit project files or run commands in this mode. Do not report changes. If edits are needed, explain the access requirement promptly.");
             if cap == CapabilityLevel::Orchestrator && coordinator {
@@ -4735,7 +4767,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
 
     let secret_hook: Arc<dyn eva_harness::ToolSecretHook> =
         Arc::new(crate::secrets::DaemonToolSecretHook::new(db, user_text));
-    let project_work = extras.editing_project.is_some() || team_enabled;
+    let project_work = extras.editing_project.is_some() || (team_enabled && directives.workers);
     let gauges_tx = ui_tx.clone();
     let live = crate::agent_usage::of_chat(db, dot_id, thread_id)
         .telling(move |gauges| drop(gauges_tx.send(UiMsg::Gauges(Box::new(gauges)))));
@@ -5012,7 +5044,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                     watching_lane.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&lane);
                     if team_enabled {
                         if let Ok(mut selected) = worker_lane.lock() {
-                            *selected = dedicated_worker.clone().or_else(|| lane.clone());
+                            *selected = helper.for_lane(lane.as_ref());
                         }
                     }
                     let lane_now = lane.clone();
@@ -5095,7 +5127,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 }) => {
                     clock_worker.go_on();
                     in_thinking = false;
-                    if eva_actions::reads_outside_content(name) {
+                    if name == "task" || eva_actions::reads_outside_content(name) {
                         outside_content.store(true, Ordering::Relaxed);
                     }
                     trace.tool(name);
@@ -5724,6 +5756,40 @@ fn borrow_screen(
     }
 }
 
+/// The coordinator and each read-only worker report refusals to the same run. Only
+/// the coordinator gets tool-finished events, so each worker has a separate queue.
+fn routine_gate(
+    db: &EvaDb,
+    folder: &Path,
+    refused: &Arc<Mutex<Vec<String>>>,
+    pending: &Arc<Mutex<VecDeque<String>>>,
+) -> ApprovalGate {
+    let (refused_for_gate, pending_for_gate) = (Arc::clone(refused), Arc::clone(pending));
+    let (refused_by_rule, pending_by_rule) = (Arc::clone(refused), Arc::clone(pending));
+    let noted = crate::modes::refused_in_log(db, "routine");
+    ApprovalGate::with_outcome(
+        ApprovalPolicy::AskAllChanges,
+        move |req: &ApprovalRequest| {
+            let sentence = unattended_refusal_sentence(req);
+            if let Ok(mut list) = refused_for_gate.lock() {
+                list.push(sentence);
+            }
+            if let Ok(mut q) = pending_for_gate.lock() {
+                q.push_back(req.tool_name.clone());
+            }
+            ApprovalOutcome::NoAnswer(Some("a routine runs with nobody there to ask".to_string()))
+        },
+    )
+    .with_asked_reads_fn(crate::modes::asked_reads(folder))
+    .with_never(crate::modes::never(folder, move |request, why| {
+        noted(request, why);
+        if let (Ok(mut list), Ok(mut q)) = (refused_by_rule.lock(), pending_by_rule.lock()) {
+            list.push(format!("{} {why}", unattended_refusal_sentence(request)));
+            q.push_back(request.tool_name.clone());
+        }
+    }))
+}
+
 /// Run one unattended custom routine turn through `eva_turns::run_turn`, regardless of `chat_engine`.
 ///
 /// Safety guarantees:
@@ -5752,7 +5818,9 @@ pub fn run_routine_harness_turn(
     let data_dir = db.data_dir();
     let loader = default_plugin_loader(&data_dir);
     run_routine_harness_turn_with_plugins(
-        cfg, db, dot, thread_id, run_id, prompt, "", plugins, Reading::default(), max_steps, cancel, loader,
+        cfg, db, dot, thread_id, run_id, prompt, "", plugins,
+        Reading { workers_requested: directives::Directives::parse(prompt).workers, ..Reading::default() },
+        max_steps, cancel, loader,
     )
 }
 
@@ -5762,6 +5830,8 @@ pub struct Reading<'a> {
     pub sites: &'a [String],
     /// The ID of the routine when it reads in the person's Chrome instead of its agent's browser.
     pub chrome: Option<&'a str>,
+    /// Only the saved instructions can request a team. Never use text from a preceding step.
+    pub workers_requested: bool,
     /// What stands in the request besides the person's own words.
     pub given: crate::custom_routines::Given,
 }
@@ -5774,7 +5844,7 @@ enum Browser {
 }
 
 /// [`run_routine_harness_turn`] with an injectable [`PluginLoader`] for tests, and with the one
-/// `model` that may answer (`lane:<id>[:<level>]`). An empty one follows the order in Models.
+/// `model` that may answer (`lane:<id>[:<level>]`). Otherwise use the agent, Native preset or model order.
 #[allow(clippy::too_many_arguments)]
 pub fn run_routine_harness_turn_with_plugins(
     cfg: &EvaConfig,
@@ -5874,6 +5944,31 @@ pub(crate) fn run_routine_harness_turn_with_env(
     };
     let outside = if private { Outside { web: false, agents: false } } else { Outside::of(prefs.as_ref()) };
 
+    let mut lanes = match model {
+        "" => crate::agent_spaces::routes::without_chat(cfg, db, prefs.as_ref())?,
+        chosen => crate::work_sessions::chosen_lanes(cfg, db, chosen)?,
+    };
+    let pinned = !model.is_empty()
+        || prefs.as_ref().is_some_and(|p| p.has_own_model())
+        || !matches!(crate::local::checked_provider_default(db, "eva"), Ok(None));
+    // Even when the IDs match, an agent's own model never opts into a different worker.
+    let preset = if pinned {
+        None
+    } else {
+        crate::agent_spaces::routes::apply_preset(cfg, db, &mut lanes)?
+    };
+    crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
+    let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { purpose_for_dot(dot_id) };
+    let team_enabled = (preset.is_some() || reading.workers_requested) && outside.agents
+        && matches!(cap, CapabilityLevel::Orchestrator | CapabilityLevel::WorktreeWrite);
+    // A routine pinned to one model may only send its task to that same model.
+    let agent_worker = if team_enabled && model.is_empty() {
+        crate::agent_spaces::routes::work_helper(cfg, db, prefs.as_ref())
+    } else { None };
+    let helper = crate::agent_spaces::routes::Helper::for_turn(
+        cfg, db, agent_worker, preset.as_ref().filter(|_| team_enabled),
+    )?;
+
     // Private agent notebooks and chat recall are only for direct chats.
     let core_memory_yaml = if prefs.as_ref().is_some_and(|p| !p.options.shared_memory) {
         String::new()
@@ -5917,7 +6012,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
     let workbench_block = build_workbench_state_block(cfg, db, eva_tool_policy);
 
     let sys_prompt = format!(
-        "You are {} ({}). Capability: {}.\n{}\n{}\n{}\n{} {}\nThis is a scheduled routine running with nobody watching. You cannot run commands, write or edit files, or use actions that need approval; if a step is refused, go on without it and answer with what you can read.{}{}\n\n{}{}{}",
+        "You are {} ({}). Capability: {}.\n{}\n{}\n{}\n{} {}{}\nThis is a scheduled routine running with nobody watching. You cannot run commands, write or edit files, or use actions that need approval; if a step is refused, go on without it and answer with what you can read.{}{}\n\n{}{}{}",
         dot.name,
         dot.role,
         dot.capability,
@@ -5926,6 +6021,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         UNTRUSTED_CONTENT_INSTRUCTION,
         ROUTINE_SCHEDULE_INSTRUCTION,
         ROUTINE_UNATTENDED_ANSWER_INSTRUCTION,
+        if team_enabled { eva_helpers::presets::WORKER_GUIDANCE } else { "" },
         previous_answer(db, dot_id, thread_id),
         if sites.is_empty() { String::new() } else { screen::SiteReader::prompt(sites, place) },
         core_memory_yaml,
@@ -5945,31 +6041,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
 
     let context_store = ContextWindowStore::for_turns(&data_dir);
 
-    let refused_for_gate = Arc::clone(&refused_shared);
-    let pending_for_gate = Arc::clone(&pending_gate_refusals);
-    let (refused_by_rule, pending_by_rule) = (Arc::clone(&refused_shared), Arc::clone(&pending_gate_refusals));
-    let noted = crate::modes::refused_in_log(db, "routine");
-    let mut approval_gate = ApprovalGate::with_outcome(
-        ApprovalPolicy::AskAllChanges,
-        move |req: &ApprovalRequest| {
-            let sentence = unattended_refusal_sentence(req);
-            if let Ok(mut list) = refused_for_gate.lock() {
-                list.push(sentence);
-            }
-            if let Ok(mut q) = pending_for_gate.lock() {
-                q.push_back(req.tool_name.clone());
-            }
-            ApprovalOutcome::NoAnswer(Some("a routine runs with nobody there to ask".to_string()))
-        },
-    )
-    .with_asked_reads_fn(crate::modes::asked_reads(&ws_path))
-    .with_never(crate::modes::never(&ws_path, move |request, why| {
-        noted(request, why);
-        if let (Ok(mut list), Ok(mut q)) = (refused_by_rule.lock(), pending_by_rule.lock()) {
-            list.push(format!("{} {why}", unattended_refusal_sentence(request)));
-            q.push_back(request.tool_name.clone());
-        }
-    }));
+    let mut approval_gate = routine_gate(db, &ws_path, &refused_shared, &pending_gate_refusals);
 
     let meter = crate::agent_usage::Meter::default();
     // Background routines never inherit locks from an interactive session.
@@ -5980,18 +6052,11 @@ pub(crate) fn run_routine_harness_turn_with_env(
         max_steps: max_steps.max(1),
         skill_dirs: Vec::new(), // One filtered registry below, including configured skill folders.
         usage_observer: Some(meter.observer()),
-        secret_hook: Some(secret_hook),
+        secret_hook: Some(Arc::clone(&secret_hook)),
         ..cfg.harness.turn_config()
     };
     harness_config.tuning.work_context = false; // The prompt already gives the day.
     harness_config.tuning.folder_rules = false; // As in chats outside a project.
-
-    let mut lanes = match model {
-        "" => crate::agent_spaces::routes::without_chat(cfg, db, prefs.as_ref())?,
-        chosen => crate::work_sessions::chosen_lanes(cfg, db, chosen)?,
-    };
-    crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
-    let purpose = purpose_for_dot(dot_id);
 
     let mut extra_tools = if outside.web { crate::web_search::tools(cfg, db) } else { Vec::new() };
     // The lease of its own screen is held for the whole run. Dropping it closes or returns it.
@@ -6065,6 +6130,26 @@ pub(crate) fn run_routine_harness_turn_with_env(
     crate::agent_spaces::own_skills::offer(db, dot_id, prefs.as_ref(), limit, &mut extra_skills);
     meter.track(&mut extra_skills);
 
+    let mut lane_options = LaneModelOptions {
+        context_window: prefs.as_ref().and_then(|p| p.context_window()),
+        on_notice: Some(model_notice(Arc::clone(&notices_shared))),
+        ..Default::default()
+    };
+    let worker_lane = tasks::CurrentLane::default();
+    if team_enabled {
+        let (db, refused) = (db.clone(), Arc::clone(&refused_shared));
+        let task = tasks::TaskTool::reporting(
+            Arc::clone(&worker_lane), purpose, lane_options.clone(), secret_hook, |_| {},
+        )
+        .with_turn_steps(max_steps)
+        .with_limit(prefs.as_ref().map(|p| p.options.workers))
+        .with_usage(meter.of_others())
+        .with_windows(ContextWindowStore::for_turns(&data_dir))
+        .with_approval(move |_, _, folder, _| routine_gate(&db, folder, &refused, &Default::default()));
+        extra_tools.push(Box::new(task));
+    }
+    let key_lanes = crate::vertex_accounts::google_key_lanes(cfg, db);
+    lane_options.google_key_lanes = key_lanes.clone();
     let request = TurnRequest {
         lanes: &lanes,
         purpose,
@@ -6073,12 +6158,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         harness_config,
         user_input: prompt.to_string(),
         images: Vec::new(),
-        lane_options: LaneModelOptions {
-            context_window: prefs.as_ref().and_then(|p| p.context_window()),
-            on_notice: Some(model_notice(Arc::clone(&notices_shared))),
-            google_key_lanes: crate::vertex_accounts::google_key_lanes(cfg, db),
-            ..Default::default()
-        },
+        lane_options,
         extra_tools,
         extra_skills,
     };
@@ -6093,8 +6173,14 @@ pub(crate) fn run_routine_harness_turn_with_env(
     let pending_for_ev = Arc::clone(&pending_gate_refusals);
 
     let mut on_event = |ev: &TurnEvent| match ev {
-        TurnEvent::Lane(LaneEvent::LaneStarted { read_only, .. }) => {
+        TurnEvent::Lane(LaneEvent::LaneStarted { lane_id, read_only, .. }) => {
             lane_ro_for_ev.store(*read_only, Ordering::Relaxed);
+            if team_enabled {
+                let active = lanes.iter().chain(&key_lanes).find(|lane| lane.id == *lane_id);
+                if let Ok(mut selected) = worker_lane.lock() {
+                    *selected = helper.for_lane(active);
+                }
+            }
         }
         TurnEvent::Harness(HarnessEvent::ToolStarted { tool_call_id, .. }) => {
             tool_starts.insert(tool_call_id.clone(), Instant::now());
@@ -6106,10 +6192,10 @@ pub(crate) fn run_routine_harness_turn_with_env(
             summary,
             ..
         }) => {
-            if eva_actions::reads_outside_content(name) {
+            if name == "task" || eva_actions::reads_outside_content(name) {
                 outside_content.store(true, Ordering::Relaxed);
             }
-            if *ok && !matches!(name.as_str(), "load_tools" | "update_todo" | "ask_user") {
+            if *ok && !crate::custom_routines::is_bookkeeping_tool(name) {
                 any_tool_succeeded = true;
             }
             let duration_ms = tool_starts
@@ -6318,6 +6404,8 @@ pub(crate) mod tests {
     mod long_plugins;
     mod my_chrome;
     mod my_chrome_routine;
+    mod native_bot;
+    mod routine_workers;
     mod native_plugin_approval;
     mod open_folder;
     mod other_computers;

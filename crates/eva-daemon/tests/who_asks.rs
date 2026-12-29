@@ -402,7 +402,7 @@ const LOOKS: &str = "
     /api/local/factories/x/graph /api/local/folders /api/local/hardware /api/local/harness-defaults /api/local/kits /api/local/kits/suggest
     /api/local/lanes /api/local/look /api/local/machines /api/local/makers /api/local/mcp-servers /api/local/memory/config /api/local/memory/core
     /api/local/memory/entries /api/local/memory/scopes /api/local/memory/scopes/x/consolidation /api/local/model-connections /api/local/model-menu
-    /api/local/model-router /api/local/models /api/local/models/downloads /api/local/open-eva /api/local/other-evas /api/local/overview
+    /api/local/model-router /api/local/models /api/local/models/downloads /api/local/native-presets /api/local/open-eva /api/local/other-evas /api/local/overview
     /api/local/packs /api/local/packs/jobs/x /api/local/packs/x/plan /api/local/phone/pair /api/local/plugins /api/local/plugins/found
     /api/local/plugins/native-sources /api/local/plugins/sign-in/x /api/local/plugins/x/key /api/local/plugins/x/tools /api/local/plugins/x/who
     /api/local/presets /api/local/projects /api/local/proofs /api/local/recommendation

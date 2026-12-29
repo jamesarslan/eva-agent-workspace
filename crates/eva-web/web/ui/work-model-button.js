@@ -7,7 +7,7 @@ import { withLevel } from "./model-store.js";
  * preset, `omp` is OMP's own default, `presets` the ready presets of the agent, `account` the row of
  * a pinned account. `onPreset` gets the name of a preset that the person takes from the menu.
  */
-export function workModelView({ harness, label, preset, connection, primary, effort, cliModel, omp, base, presets, account, onPreset }) {
+export function workModelView({ harness, label, preset, connection, primary, effort, cliModel, omp, base, presets, account, onPreset, native, localUsesPreset }) {
   const own = presets.find(p => p.name === preset);
   const chosen = joinCliModel(cliModel.model, cliModel.effort);
   const value = { harness, model_connection: connection, preset, agent_model: "" };
@@ -30,7 +30,18 @@ export function workModelView({ harness, label, preset, connection, primary, eff
   } else if (harness === "eva" && !connection) {
     if (effort) value.agent_model = "thinking:" + effort;
     const auto = presets.find(p => p.name === "local");
-    if (auto) extra.push({ name: "Automatic", detail: "The first model answers. If it cannot, the next one takes over.", active: preset === "local", onPick: () => onPreset("local") });
+    if (auto) {
+      const use = native && localUsesPreset;
+      extra.push({
+        name: use ? auto.label + " · Messages only" : "Automatic",
+        detail: use ? auto.detail : "The first model answers. If it cannot, the next one takes over.",
+        active: preset === "local", onPick: () => onPreset("local"),
+      });
+    }
+    if (native && preset === "agent-default" && own) {
+      extra.push({ name: own.label, detail: own.detail, active: true, shown: { ...fallback, title: own.detail },
+        onPick: () => onPreset("agent-default") });
+    }
   } else {
     value.agent_model = chosen;
     if (connection) {

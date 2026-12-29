@@ -36,6 +36,10 @@ fn first_requests(tuning: &[&str]) -> [String; 5] {
     .unwrap();
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 5);
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(tool_names_in_request(request).contains("task"), i == 3, "turn {i}");
+        assert!(!system_prompt_in_request(request).contains("independent investigations"));
+    }
     let _ = std::fs::remove_dir_all(&f.dir);
     [0, 1, 2, 3, 4].map(|n| system_prompt_in_request(&requests[n]))
 }

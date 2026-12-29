@@ -82,6 +82,10 @@ pub(crate) struct Connection {
     pub(crate) place: String,
     /// What decides how much text the model gets to work with.
     pub(super) target: Target,
+    /// Even a same-model preset is a deliberate choice. A pinned or resumed lane isn't.
+    pub(crate) preset_active: bool,
+    /// Separate target only when the selected preset matches the primary.
+    pub(super) worker: Option<Target>,
     /// What the start found out about that, for whoever asks next.
     pub(super) found: Mutex<Option<(Instant, eva_turns::Context)>>,
     /// Thinking level of a Vertex model.
@@ -234,6 +238,60 @@ pub(crate) fn connect(
     saved: Option<&Session>,
     listens: &Listens,
 ) -> Result<Connection, Failure> {
+    let separate_place = args.server.is_some() || args.account.is_some() || args.provider.is_some()
+        || args.project.is_some() || args.location.is_some() || args.key_env.is_some();
+    // A pin selects just one model even if it happens to be the default preset's
+    // primary. Only the folder UI passes a lane it resolved from a preset.
+    let preset = if separate_place || saved.is_some() {
+        None
+    } else if args.lane.is_none() && args.model.is_none() {
+        eva_helpers::presets::selected(&eva_data_dir(), args.preset.as_deref())?
+    } else {
+        args.folder_preset.clone().filter(|p| args.lane.as_deref() == Some(p.primary.as_str()))
+    };
+    let exact = preset.as_ref().map(|p| ("primary", p.primary.as_str()));
+    let mut primary = connect_model(args, saved, listens, exact)?;
+    primary.target.check_primary()?;
+    primary.preset_active = preset.is_some();
+    if let Some(preset) = preset.filter(|_| !args.no_workers) {
+        if let Some(worker) = primary.keep.get("lane").and_then(|id| preset.worker_for(id)) {
+            let (lanes, _) = load_resume_lanes(&eva_data_dir())?;
+            let configured = preset_lane(&lanes, "primary", &preset.primary)?;
+            // A one-off model on the same account is a different choice.
+            if configured.reach.model.is_empty() || configured.reach.model == primary.model {
+                let lane = preset_lane(&lanes, "worker", worker)?;
+                primary.worker = Some(worker_target(lane, listens)
+                    .map_err(|why| Failure { message: format!("Could not use worker {worker}. {}", why.message), ..why })?);
+            }
+        }
+    }
+    Ok(primary)
+}
+
+/// A known API endpoint needs no network probe or throwaway client for a
+/// worker that may never start. Discovery and Vertex reuse normal sign-in.
+fn worker_target(lane: &ConfiguredLane, listens: &Listens) -> Result<Target, Failure> {
+    let reach = &lane.reach;
+    if lane.kind == "openai" && !reach.model.is_empty() && reach.base_url.trim_end_matches('/').ends_with("/v1") {
+        let base = eva_endpoints::normalise_address(&reach.base_url).map_err(|why| why.to_string())?;
+        let server = Server { base, model: reach.model.clone(), key: lane_key(lane)?, key_env: None };
+        return Ok(Target::new(Some(&lane.id), on_server(server, Some(lane)).kind, None)
+            .timeout(reach.timeout_secs)
+            .policy(reach.policy.as_ref())
+            .thinking(reach.thinking_level.clone())
+            .called(models::called(Some(lane), &reach.model)));
+    }
+    connect_model(&HarnessCommonArgs::default(), None, listens, Some(("worker", &lane.id))).map(|c| c.target)
+}
+
+/// Resolve a preset ID only in configured, enabled lanes. A matching display name or
+/// a different account from the Models page must never replace a missing lane.
+fn connect_model(
+    args: &HarnessCommonArgs,
+    saved: Option<&Session>,
+    listens: &Listens,
+    exact: Option<(&str, &str)>,
+) -> Result<Connection, Failure> {
     eva_turns::keep_facts_in(&eva_data_dir());
     let (saved_provider, saved_model) =
         match saved.and_then(Session::model).map(str::trim).filter(|s| !s.is_empty() && *s != chats::NO_MODEL) {
@@ -295,10 +353,14 @@ pub(crate) fn connect(
     } else {
         (Vec::new(), 0)
     };
-    let mut lane = match (&args.lane, kept("lane")) {
-        (Some(wanted), _) => Some(find_lane(&lanes, wanted)?),
-        (None, Some(id)) => lanes.iter().find(|l| l.id == id && usable(l)),
-        (None, None) => None,
+    let mut lane = if let Some((role, id)) = exact {
+        Some(preset_lane(&lanes, role, id)?)
+    } else {
+        match (&args.lane, kept("lane")) {
+            (Some(wanted), _) => Some(find_lane(&lanes, wanted)?),
+            (None, Some(id)) => lanes.iter().find(|l| l.id == id && usable(l)),
+            (None, None) => None,
+        }
     };
     let saved_binding = saved.filter(|_| same_place).map(SavedLaneBinding::of_session);
     // Another sign-in is another account and another bill, so nobody changes to it without a word.
@@ -604,7 +666,13 @@ pub(crate) fn load_resume_lanes(data: &Path) -> Result<(Vec<ConfiguredLane>, usi
     let of_file = lanes.len();
     // Those of the page Models count when somebody names them, or when there is nothing else.
     lanes.extend(crate::front::google::saved(data));
-    lanes.extend(crate::front::accounts::saved(data));
+    let (accounts, reserved) = crate::front::accounts::saved_and_ids(data);
+    for lane in &mut lanes[..of_file] {
+        if let Some(policy) = &mut lane.reach.policy {
+            policy.preset_eligible &= reserved.as_ref().is_some_and(|ids| !ids.contains(&lane.id));
+        }
+    }
+    lanes.extend(accounts);
     Ok((lanes, of_file))
 }
 
@@ -774,6 +842,17 @@ pub(crate) fn usable(lane: &ConfiguredLane) -> bool {
         || lane.kind == "codex"
 }
 
+pub(crate) fn preset_lane<'a>(lanes: &'a [ConfiguredLane], role: &str, id: &str) -> Result<&'a ConfiguredLane, String> {
+    let mut matched = lanes.iter().filter(|l| l.id == id);
+    let allowed = |policy: &crate::lanes_cmd::LanePolicy| {
+        policy.preset_eligible && (policy.purposes.is_empty() || policy.purposes.contains(&eva_router::ModelPurpose::Reasoning))
+    };
+    match (matched.next(), matched.next()) {
+        (Some(lane), None) if usable(lane) && lane.reach.policy.as_ref().is_some_and(allowed) => Ok(lane),
+        _ => Err(format!("The Native preset needs one enabled {role} lane with ID \"{id}\" that allows reasoning. Check eva lanes and eva native list.")),
+    }
+}
+
 fn find_lane<'a>(lanes: &'a [ConfiguredLane], wanted: &str) -> Result<&'a ConfiguredLane, String> {
     let wanted = wanted.trim();
     // A saved ID must not be redirected to a different provider by its label.
@@ -929,6 +1008,7 @@ fn ready(
 ) -> Result<Connection, Failure> {
     let Found { provider, kind, place, mut keep } = found;
     let target = Target::new(lane.map(|l| l.id.as_str()), kind, args.window)
+        .policy(lane.and_then(|l| l.reach.policy.as_ref()))
         .timeout(lane.and_then(|l| l.reach.timeout_secs));
     let level = own_level(&settings, lane, target.is_own_server());
     let target = target.thinking(level);
@@ -941,6 +1021,8 @@ fn ready(
         keep.insert("lane".into(), lane.id.clone());
     }
     Ok(Connection {
+        preset_active: false,
+        worker: None,
         client: Arc::from(model.model),
         fallback_client: std::sync::OnceLock::new(),
         google_key_fallback: std::sync::Mutex::new(None),
@@ -1118,12 +1200,15 @@ fn on_vertex(
         credentials_file,
     };
     let target = Target::new(lane.map(|l| l.id.as_str()), kind, args.window)
+        .policy(lane.and_then(|l| l.reach.policy.as_ref()))
         .timeout(lane.and_then(|l| l.reach.timeout_secs))
         .thinking(thinking.as_api_str().unwrap_or("").into())
         .at(elsewhere)
         .called(models::called(lane, &model));
     let effort = target.hosted_effort(&model);
     Ok(Connection {
+        preset_active: false,
+        worker: None,
         client: Arc::new(client),
         fallback_client: std::sync::OnceLock::new(),
         google_key_fallback: std::sync::Mutex::new(google_key_fallback),

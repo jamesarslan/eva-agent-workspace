@@ -400,8 +400,22 @@ struct LanesConfigFile {
     lanes: Vec<RawLaneEntry>,
 }
 
+/// Restrictions that must survive a handoff from a configured lane to a terminal worker.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct LanePolicy {
+    #[serde(skip)]
+    pub(crate) preset_eligible: bool,
+    pub(crate) purposes: Vec<eva_router::ModelPurpose>,
+    pub(crate) read_only: bool,
+    pub(crate) max_output_tokens: Option<u32>,
+    pub(crate) thinking_headroom_tokens: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawLaneEntry {
+    #[serde(flatten)]
+    pub(crate) policy: LanePolicy,
     #[serde(default)]
     pub(crate) id: String,
     #[serde(default)]
@@ -439,6 +453,17 @@ pub(crate) struct RawLaneEntry {
 }
 
 impl RawLaneEntry {
+    /// A shared preset must resolve to one explicit ID and one source of credentials
+    /// on the service as well as in the terminal.
+    pub(crate) fn lane_policy(&self) -> LanePolicy {
+        let sources = [&self.api_key, &self.api_key_env, &self.api_key_vault, &self.api_key_file];
+        let preset_eligible = self.vault_key.trim().is_empty() && eva_helpers::presets::eligible(
+            &self.id, &self.kind, sources.iter().filter(|s| !s.trim().is_empty()).count(),
+            !self.credentials_file.trim().is_empty(),
+        );
+        LanePolicy { preset_eligible, ..self.policy.clone() }
+    }
+
     fn vault_name(&self) -> &str {
         let primary = self.api_key_vault.trim();
         if !primary.is_empty() { primary } else { self.vault_key.trim() }
@@ -2632,6 +2657,7 @@ port = 18790
     #[test]
     fn key_source_never_exposes_inline_secret_value() {
         let entry = RawLaneEntry {
+            policy: LanePolicy::default(),
             id: "legacy".to_string(),
             label: String::new(),
             kind: "openai".to_string(),

@@ -414,6 +414,26 @@ pub(crate) fn native_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane>
     native_agent_lanes(cfg, db)
 }
 
+/// Native presets can name only the file lanes shared with the standalone
+/// runner. Skip mirrored accounts, ambiguous IDs and disabled models.
+pub(crate) fn preset_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane> {
+    let Some(saved) = db.open_conn().ok().and_then(|conn| all(&conn).ok()) else {
+        return Vec::new();
+    };
+    cfg.ready_lanes().into_iter().filter(|l| {
+        crate::work_sessions::native_tool_lane(l)
+            && !saved.iter().any(|p| p.id == l.id)
+            && cfg.lanes.iter().filter(|row| row.enabled && row.id == l.id).count() == 1
+            && cfg.lanes.iter().any(|row| {
+                let sources = [&row.api_key, &row.api_key_env, &row.api_key_vault, &row.api_key_file];
+                row.enabled && row.id == l.id && eva_helpers::presets::eligible(
+                    &row.id, &row.kind, sources.iter().filter(|s| !s.trim().is_empty()).count(),
+                    !row.credentials_file.trim().is_empty(),
+                )
+            })
+    }).collect()
+}
+
 /// An explicit Native agent default has the same meaning after a handoff
 /// to Work. It excludes shared API accounts, even if an old file mirrors one.
 pub(crate) fn native_agent_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane> {
