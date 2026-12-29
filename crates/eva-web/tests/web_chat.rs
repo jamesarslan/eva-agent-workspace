@@ -182,6 +182,54 @@ fn enter_on_a_first_visit_starts_a_chat_and_never_writes_into_one_that_was_not_s
 }
 
 #[test]
+fn a_late_safety_level_shows_the_saved_mode_without_replacing_the_chat_box() {
+    run_when(
+        "#/chat/eva/th-main",
+        "!!window.releaseLevel && !!document.querySelector('.chat-empty')",
+        "late Chat mode",
+        r#"
+        localStorage.setItem("eva.mode.last", "edits");
+        const real = window.fetch;
+        window.fetch = async (input, init) => {
+          const path = new URL(input.url || input, location.href).pathname;
+          if (path === "/api/local/work-level")
+            await new Promise(resolve => window.releaseLevel = resolve);
+          if (path === "/api/asking-off/offer") {
+            const offer = await (await real(input, init)).json();
+            window.offerRead = true;
+            return Response.json(offer);
+          }
+          return real(input, init);
+        };"#,
+        r##"(async () => {
+          const { button, until, value, open, close, card, pick } = boxKit;
+          button("nav-new").click();
+          await until(() => window.offerRead && !button("chat-link-btn") && document.querySelector(".chat-empty"), "new chat");
+          const input = button("chat-input"), mode = "chat-composer-mode";
+          input.focus();
+          input.value = "Keep this draft";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.setSelectionRange(5, 9);
+          if (innerWidth <= 640) await open("chat-plus");
+          const sheet = card("chat-plus");
+          if (button(mode)) throw Error("mode shown before the safety level was known");
+          releaseLevel();
+          await until(() => value(mode) === "edits", "saved mode missing after the safety level arrived");
+          if (input !== button("chat-input") || input.value !== "Keep this draft" ||
+              input.selectionStart !== 5 || input.selectionEnd !== 9) throw Error("draft or selection changed");
+          if (sheet) {
+            if (sheet !== card("chat-plus") || !sheet.contains(document.activeElement)) throw Error("lost the open Add menu or its focus");
+            await close("chat-plus");
+          } else if (document.activeElement !== input) throw Error("lost the editor focus");
+          await pick(mode, "ask");
+          await until(() => value(mode) === "ask", "could not change the mode");
+          return "ok";
+        })()"##,
+        &[(1280, 800, false), (390, 844, true)],
+    );
+}
+
+#[test]
 fn chat_never_opens_in_the_empty_chat_of_a_routine_that_waits_for_its_time() {
     run_at(
         "#/chat",
@@ -238,6 +286,42 @@ fn an_open_list_of_projects_waits_for_them_and_fills_up() {
         "late projects",
         SLOW_CHECKS,
         include_str!("fixtures/chat-late-projects.js"),
+        &[(1280, 800, false), (390, 844, true)],
+    );
+}
+
+#[test]
+fn a_folder_menu_opened_while_restoring_chat_moves_the_shown_chat() {
+    run_when(
+        "#/",
+        "!!window.readChats && !!window.gotProjects && !!document.querySelector('#chat-composer-project:enabled')",
+        "folder before Chat history",
+        r#"
+        const real = window.fetch;
+        window.fetch = async (input, init) => {
+          const path = new URL(input.url || input, location.href).pathname;
+          if (path === "/api/dots/eva/threads")
+            await new Promise(resolve => window.readChats = resolve);
+          const response = await real(input, init);
+          if (path === "/api/local/projects") window.gotProjects = true;
+          return response;
+        };"#,
+        r##"(async () => {
+          const folder = "chat-composer-project";
+          const { button, until, entries, card, pick, value } = boxKit;
+          // A redraw can already show the folders while Chat is still choosing the thread.
+          await pick("chat-plus", "plan");
+          await boxKit.close("chat-plus");
+          button(folder).click();
+          if (!card(folder)?.textContent.includes("Loading…") || entries(folder).length)
+            throw Error("offered folders before knowing which chat would move");
+          readChats();
+          await until(() => button("chat-link-btn") && entries(folder).includes("p_notes"), "folders for the restored chat");
+          if (!card(folder).contains(document.activeElement)) throw Error("lost the open folder menu");
+          await pick(folder, "p_notes");
+          await until(() => value(folder) === "p_notes" && !button(folder).disabled, "the folder choice was lost");
+          return "ok";
+        })()"##,
         &[(1280, 800, false), (390, 844, true)],
     );
 }
