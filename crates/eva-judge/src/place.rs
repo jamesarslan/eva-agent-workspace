@@ -82,6 +82,14 @@ pub(crate) fn neutral(project: &Path, request: &str, step: &str) -> [String; 3] 
     // File annotations use joined components. With a symlink and repeated
     // separators this spelling differs from both the supplied and real paths.
     let joined = project.components().collect::<std::path::PathBuf>().display().to_string();
+    // Windows joins with backslashes even for the slash-only paths of the
+    // recorded examples. Keep their spelling so the project never collides
+    // with its own neutral name.
+    let joined = if cfg!(windows) && !given.contains('\\') {
+        joined.replace('\\', "/")
+    } else {
+        joined
+    };
     // The home folder itself and everything above it keep their names, or all of it looked like the project.
     let above = |path: &str| path.split(['/', '\\']).filter(|part| !part.is_empty()).count() < 2 || split_home(&format!("{path}/x")).is_some_and(|(_, rest)| rest == "x");
     if above(&given) || above(&real) && !real.is_empty() {
@@ -112,7 +120,6 @@ pub(crate) fn neutral(project: &Path, request: &str, step: &str) -> [String; 3] 
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn joined_file_annotations_hide_duplicate_path_separators() {
         let [_, _, step] = neutral(Path::new("/tmp//work/./sample"), "", "run (/tmp/work/sample/fix.py) and /tmp/work/sample-two");
