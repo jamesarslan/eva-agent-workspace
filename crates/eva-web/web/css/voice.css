@@ -23,7 +23,10 @@
 .voice-line.is-trouble { flex-wrap: wrap; }
 .voice-line.is-trouble .voice-words { flex: 1 0 100%; order: 1; }
 .voice-line progress { flex: 1 1 6rem; min-width: 4rem; height: 6px; accent-color: var(--accent); }
-.voice-line .btn { flex: none; }
+/* Let a long prompt wrap before it crowds out the live transcript. */
+.voice-line:has(> .btn:not([hidden])) { flex-wrap: wrap; }
+.voice-line:not(.is-trouble):has(> .btn:not([hidden])) .voice-words { flex-basis: 12rem; }
+.voice-line .btn { flex: none; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .voice-languages {
   display: inline-flex;
   flex: none;
@@ -48,8 +51,6 @@
 /* Where there is little room, the place is only in the name of the button. */
 @container message-box (max-width: 520px) {
   .voice-line { flex-wrap: wrap; gap: var(--space-3); }
-  /* A button goes below the words instead of squeezing them. */
-  .voice-line:has(> .btn:not([hidden])) .voice-words { flex-basis: 12rem; }
   .voice-place { display: none; }
 }
 @media (max-width: 719px), (pointer: coarse) {
