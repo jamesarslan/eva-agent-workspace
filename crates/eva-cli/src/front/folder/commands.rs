@@ -29,14 +29,14 @@ pub(super) fn answer_beside(client: &dyn Model, mut talk: Vec<Said>, question: &
     }
 }
 
-/// What was said, without what the tools answered.
-fn said(session: &Session) -> Vec<(bool, String)> {
-    let words = |message: &Said| match message {
-        Said::User { content, .. } if message.begins_job() => Some((true, content.to_string())),
-        Said::Assistant { content, .. } if !content.trim().is_empty() => Some((false, content.to_string())),
+/// The same messages for resume, scrollback and export. Leave tool output, automatic
+/// notes, instructions and private reasoning out of all three.
+pub(super) fn transcript(session: &Session) -> impl DoubleEndedIterator<Item = (bool, &str)> {
+    session.messages().iter().filter_map(|message| match message {
+        Said::User { content, .. } if message.begins_job() => Some((true, content.as_str())),
+        Said::Assistant { content, .. } if !content.trim().is_empty() => Some((false, content.as_str())),
         _ => None,
-    };
-    session.messages().iter().filter_map(words).collect()
+    })
 }
 
 impl FolderSide {
@@ -64,6 +64,13 @@ impl FolderSide {
         match name {
             "new" => self.begin_new(screen),
             "resume" => self.resume(screen, rest),
+            "scrollback" => {
+                let mut lines = self.saved.current().into_iter().flat_map(transcript).peekable();
+                if lines.peek().is_none() {
+                    return screen.say(EMPTY, Paint::dim);
+                }
+                super::show_lines(screen, lines.map(|(mine, text)| (mine, text.to_owned())))
+            }
             "model" => self.choose_model(screen, TITLE, rest).map(|_| ()),
             "effort" => self.effort(screen, rest),
             "status" => self.status(screen),
@@ -117,7 +124,7 @@ impl FolderSide {
                 Err(why) => screen.say(&why, Paint::bad),
             },
             "export" => {
-                let said = self.saved.current().map(said).unwrap_or_default();
+                let said: Vec<_> = self.saved.current().into_iter().flat_map(transcript).map(|(mine, text)| (mine, text.to_owned())).collect();
                 let title = self.chat_title().or_else(|| {
                     said.iter().find(|(mine, _)| *mine).map(|(_, text)| text.split_whitespace().take(8).collect::<Vec<_>>().join(" "))
                 });
@@ -503,6 +510,51 @@ mod tests {
         let mut side = FolderSide::new(seed, crate::chat::ChatArgs::of(&[]).common, crate::front::behind::Which::New);
         side.saved.replace(Some(chat));
         (dir, side, root, session_path)
+    }
+
+    #[test]
+    fn resume_fills_scrollback_with_recent_exchanges_and_offers_the_rest() {
+        use eva_tui::testing::Reader;
+        use eva_tui::Motion;
+
+        let (_dir, mut side, _, _) = folder_side_with_session();
+        let (mut screen, paper) = Reader::sit((80, 24), vec![]);
+        side.run(&mut screen, "scrollback", "").unwrap();
+        assert!(paper.text().contains(EMPTY));
+
+        let session = side.saved.current_mut().unwrap();
+        session.append_message(Said::system("hidden instructions")).unwrap();
+        for n in 1..=8 {
+            session.append_message(Said::user(format!("Question {n}"))).unwrap();
+            session.append_message(Said::assistant(format!("Answer {n}"), None, vec![])).unwrap();
+        }
+        session.append_message(Said::user(format!("{} hidden note", eva_harness::FROM_EVA))).unwrap();
+        session.append_message(Said::tool_result("1", "demo", "hidden result", false)).unwrap();
+        session.append_message(Said::assistant("Finished\x1b[2J.", Some("hidden thought".into()), vec![])).unwrap();
+
+        let resume = |height, motion| {
+            let (mut screen, paper) = Reader::sit((80, height), vec![]);
+            screen.set_motion(motion);
+            super::super::show_recent(&mut screen, session, transcript(session).count()).unwrap();
+            paper.text()
+        };
+        let short = resume(8, Motion::Full);
+        assert!(short.contains("/scrollback") && !short.contains("Question 4") && !short.contains("Answer 4"), "{short:?}");
+        assert!(short.contains("Question 5") && short.contains("Answer 5") && short.contains("Finished."), "{short:?}");
+        assert!(!short.contains("Answer 8") && !short.contains("hidden"), "{short:?}");
+        assert!(resume(24, Motion::Full).contains("Question 1"));
+        let words = resume(24, Motion::Words);
+        assert!(!words.contains("Question 7") && words.contains("Question 8") && words.contains("Finished."), "{words:?}");
+
+        side.run(&mut screen, "scrollback", "").unwrap();
+        let text = paper.text();
+        for label in ["Question 1", "Answer 1", "Question 8", "Answer 8", "Finished."] {
+            assert_eq!(text.matches(label).count(), 1, "{text:?}");
+        }
+        assert!(text.find("Answer 1").unwrap() < text.find("Question 8").unwrap());
+        for forbidden in ["hidden", "\x1b[?1049h", "\x1b[2J", "\x1b[3J"] {
+            assert!(!text.contains(forbidden), "{text:?}");
+        }
     }
 
     #[test]
