@@ -79,6 +79,17 @@ pub(crate) fn neutral(project: &Path, request: &str, step: &str) -> [String; 3] 
     let given = if given.len() > 1 { given.trim_end_matches(['/', '\\']).to_string() } else { given };
     let real = project.canonicalize().map(|path| path.display().to_string()).unwrap_or_default();
     let real = real.strip_prefix(r"\\?\").unwrap_or(&real).to_string();
+    // File annotations use joined components. With a symlink and repeated
+    // separators this spelling differs from both the supplied and real paths.
+    let joined = project.components().collect::<std::path::PathBuf>().display().to_string();
+    // Windows joins with backslashes even for the slash-only paths of the
+    // recorded examples. Keep their spelling so the project never collides
+    // with its own neutral name.
+    let joined = if cfg!(windows) && !given.contains('\\') {
+        joined.replace('\\', "/")
+    } else {
+        joined
+    };
     // The home folder itself and everything above it keep their names, or all of it looked like the project.
     let above = |path: &str| path.split(['/', '\\']).filter(|part| !part.is_empty()).count() < 2 || split_home(&format!("{path}/x")).is_some_and(|(_, rest)| rest == "x");
     if above(&given) || above(&real) && !real.is_empty() {
@@ -89,8 +100,11 @@ pub(crate) fn neutral(project: &Path, request: &str, step: &str) -> [String; 3] 
         let name = if number == 1 { NAME.to_string() } else { format!("{NAME}-{number}") };
         let mut all = ways(&given, &name);
         let project = all[0].1.clone();
-        if !real.is_empty() && real != given {
-            all.extend(ways(&real, &name).into_iter().enumerate().map(|(n, (from, to))| (from, if n == 0 { project.clone() } else { to })));
+        for alias in [&joined, &real] {
+            if alias.is_empty() || alias == &given || above(alias) || all.iter().any(|(from, _)| from == alias) {
+                continue;
+            }
+            all.extend(ways(alias, &name).into_iter().enumerate().map(|(n, (from, to))| (from, if n == 0 { project.clone() } else { to })));
         }
         // Another folder with the neutral name must not look like the project.
         let taken = all.iter().any(|(from, to)| from != to && (step.contains(to.as_str()) || request.contains(to.as_str())));
@@ -105,6 +119,12 @@ pub(crate) fn neutral(project: &Path, request: &str, step: &str) -> [String; 3] 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_file_annotations_hide_duplicate_path_separators() {
+        let [_, _, step] = neutral(Path::new("/tmp//work/./sample"), "", "run (/tmp/work/sample/fix.py) and /tmp/work/sample-two");
+        assert_eq!(step, "run (/home/user/demo-repo/fix.py) and /tmp/work/sample-two");
+    }
 
     #[test]
     fn the_name_of_the_folder_says_nothing_to_the_judge() {
