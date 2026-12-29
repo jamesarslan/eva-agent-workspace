@@ -77,7 +77,7 @@ Build (tune and manage):
   recommend   Recommend what local model this computer can run
   engines     Inspect, plan, install, or check updates for local model engines
   hardware    Show this computer's processor, memory, and GPUs
-  update      Check installed version, install mode, and safe upgrade instructions
+  update      Update Eva or show upgrade steps. Use --check to only check
   shortcut    Create, preview, or remove a desktop shortcut for Eva
   hook        Run fast safety checks for coding agent tool calls
   version     Print the version of eva

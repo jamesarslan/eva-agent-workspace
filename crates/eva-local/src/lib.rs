@@ -336,6 +336,7 @@ pub mod packs;
 pub mod presets;
 pub mod sandbox;
 pub mod server_models;
+pub mod windows_install;
 #[cfg(windows)]
 pub mod windows_projects;
 

@@ -6,26 +6,38 @@ For initial installation and hosting topologies, see [Hosting](hosting.md), [Set
 
 ## Checking for updates safely
 
-Run `eva update` to inspect your installed version, platform, and install mode (`installer`, `package`, `bundle`, `source`, or `cargo`) without touching the network:
+For a Windows x64 workspace installed with Setup or in the usual per-user
+`Programs\Eva` folder, finish any active work and run **`eva update`**. Eva checks
+the latest public GitHub release. If it is newer, Eva downloads the matching
+Setup file over HTTPS and checks its length and SHA-256 against the GitHub
+release asset. Setup continues in its own window so the terminal can release
+`eva.exe`. Wait for Setup to finish, then run `eva --version`.
 
-```bash
-eva update
-```
+Windows builds through 0.29.0 only print instructions. Run the new Setup file
+once to get the updater. For a source build, another package manager or a
+different platform, follow the instructions printed by `eva update`.
 
-To check the GitHub Releases API for a newer version over HTTPS:
+| Command | What it does |
+| --- | --- |
+| `eva update --check` | Check GitHub over HTTPS without installing anything |
+| `eva update --check --json` | Return the check as JSON |
+| `eva update --json` | Show local version, platform and install method offline |
 
-```bash
-eva update --check
-eva update --check --json
-```
+A custom metadata URL works only with `--check --source <https-url>`. Eva never
+runs a download from a custom feed or installs updates in the background.
 
-You can override the release metadata endpoint (for example, an internal mirror) with `--source <https-url>`.
+### Windows says access is denied
 
-**Why Eva never auto-updates or auto-executes downloads:**
+If Setup reports error 5, **cancel instead of skipping a file**. Close Eva
+commands, quit Eva beside the clock and retry Setup. If another program still
+holds a file, restart Windows and quit Eva before retrying. Check that you can
+write to the installation folder. Your chats and settings are in a separate
+data folder.
 
-- `eva update --check` only fetches release metadata over strict `https://` with a 5-second timeout; non-`https://` URLs are rejected.
-- Eva never downloads a binary in the background, never pipes remote scripts into a shell, and never replaces executables automatically.
-- Every release archive ships with a `SHA256SUMS` file so you can verify checksums locally before replacing binaries.
+If the version still looks old, run `Get-Command eva -All` in PowerShell.
+The first path wins. Compare `eva --version` with
+`& "$env:LOCALAPPDATA\Programs\Eva\eva.exe" --version`. A separate Cargo copy
+has its own version.
 
 ## Upgrading and instant rollback
 
