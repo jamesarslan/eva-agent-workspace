@@ -941,15 +941,10 @@ impl Accounts {
                         eva_local::presets::OmpCapabilities::default()
                     })
             }
-            Ok(bin) => {
-                let cfg_path = eva_local::presets::default_omp_config_path();
-                eva_local::presets::probe_omp_capabilities_cached(
-                    Some(bin.as_path()),
-                    cfg_path.as_deref(),
-                    false,
-                )
-            }
-            Err(_) => eva_local::presets::OmpCapabilities::default(),
+            Err(_) if composer => eva_local::presets::OmpCapabilities::default(),
+            _ => crate::model_catalog::omp_catalog(
+                omp_bin.as_deref().ok(), eva_local::presets::default_omp_config_path().as_deref(), false,
+            ),
         };
         let available = crate::freehand_chat::resolve_freehand_bin(&self.cfg.freehand).is_some();
         let turbo =

@@ -23,6 +23,10 @@ pub(crate) enum PresetAction {
         name: String,
         /// A provider/model selector, such as openrouter/vendor/model.
         model: String,
+        /// Assign another OMP role. Repeat for each role, e.g. --role plan=vendor/large:high --role task=vendor/fast.
+        /// OMP plan mode can keep the main model in Eva Work even with a plan role.
+        #[arg(long = "role", value_name = "ROLE=PROVIDER/MODEL")]
+        roles: Vec<String>,
         #[arg(long, value_parser = ["off","minimal","low","medium","high","xhigh","max","auto"])]
         thinking: Option<String>,
     },
@@ -71,7 +75,7 @@ pub(crate) fn run_preset_with(
 ) -> io::Result<ExitCode> {
     match action {
         PresetAction::List => cmd_list(api, json, style),
-        PresetAction::Add { name, model, thinking } => package::add(api, name, model, thinking, json),
+        PresetAction::Add { name, model, roles, thinking } => package::add(api, name, model, roles, thinking, json),
         PresetAction::Export { file } => package::export(api, &file, json),
         PresetAction::Import { file, apply } => package::import(api, &file, apply, json),
     }

@@ -76,11 +76,24 @@ pub(super) fn add(
     api: &dyn PresetApi,
     name: String,
     model: String,
+    roles: Vec<String>,
     thinking: Option<String>,
     json: bool,
 ) -> io::Result<ExitCode> {
+    // Keep the entire selector intact, including provider variants and effort.
+    // The setup service validates the roles and model IDs for both clients.
+    let mut models = std::collections::BTreeMap::from([("default", model.as_str())]);
+    for pair in &roles {
+        let Some((role, selector)) = pair.split_once('=').map(|(r, s)| (r.trim(), s.trim()))
+            .filter(|(r, s)| !r.is_empty() && !s.is_empty()) else {
+            return emit_error("Give each role a model, for example --role plan=vendor/large.", json, 1);
+        };
+        if models.insert(role, selector).is_some() {
+            return emit_error("Choose each role once. The first model already sets the default.", json, 1);
+        }
+    }
     let package = json!({"format":"eva-setup-v1","omp_presets":[{
-        "name":name, "model_roles":{"default":model}, "thinking_level":thinking
+        "name":name, "model_roles":models, "thinking_level":thinking
     }]});
     transfer(api, package, true, true, json)
 }
@@ -209,6 +222,7 @@ mod tests {
             &api,
             "demo".into(),
             "provider/model".into(),
+            vec![],
             Some("high".into()),
             true,
         )
@@ -223,10 +237,35 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_reviews_all_roles_once_and_rejects_repeated_assignments() {
+        let api = FakeApi::default();
+        let save = |roles: &[&str]| add(
+            &api, "daily".into(), "vendor/main".into(),
+            roles.iter().map(|s| s.to_string()).collect(), Some("medium".into()), true,
+        ).unwrap();
+        for bad in [&["plan"][..], &["task="], &["=vendor/a"], &["default=vendor/b"],
+                    &["task=vendor/a", "task=vendor/b"]] {
+            assert_ne!(save(bad), ExitCode::SUCCESS);
+        }
+        assert!(api.0.borrow().is_empty());
+        assert_eq!(save(&["plan=vendor/large:high", "task=openrouter/vendor/fast:free"]), ExitCode::SUCCESS);
+        let calls = api.0.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["apply"], false);
+        assert_eq!(calls[1]["apply"], true);
+        assert_eq!(calls[1]["review"], "reviewed");
+        assert_eq!(calls[0]["package"], calls[1]["package"]);
+        assert_eq!(calls[1]["package"]["omp_presets"][0], json!({
+            "name":"daily", "thinking_level":"medium",
+            "model_roles":{"default":"vendor/main","plan":"vendor/large:high","task":"openrouter/vendor/fast:free"}
+        }));
+    }
+
+    #[test]
     fn a_preset_is_saved_when_only_its_provider_still_needs_a_sign_in() {
         for (name, code, requests) in [("signed-out", ExitCode::SUCCESS, 2), ("taken", ExitCode::from(1), 1)] {
             let api = FakeApi::default();
-            assert_eq!(add(&api, name.into(), "provider/model".into(), None, false).unwrap(), code);
+            assert_eq!(add(&api, name.into(), "provider/model".into(), vec![], None, false).unwrap(), code);
             assert_eq!(api.0.borrow().len(), requests, "{name}");
         }
     }

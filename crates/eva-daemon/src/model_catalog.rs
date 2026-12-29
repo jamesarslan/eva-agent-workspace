@@ -141,6 +141,19 @@ pub(crate) struct CatalogInput<'a> {
     pub freehand_turbo: bool,
 }
 
+/// Keep saved presets visible even before OMP is installed. Probing a binary
+/// determines availability, while the profile supplies the names and models.
+pub(crate) fn omp_catalog(
+    bin: Option<&std::path::Path>,
+    config: Option<&std::path::Path>,
+    fresh: bool,
+) -> OmpCapabilities {
+    match bin {
+        Some(_) => eva_local::presets::probe_omp_capabilities_cached(bin, config, fresh),
+        None => eva_local::presets::probe_omp_capabilities(None, config),
+    }
+}
+
 /// Whether OMP can answer. It lists only models it has a sign-in or key for and starts with one
 /// of them by itself, except the Mac's built-in model, which has to be chosen.
 pub(crate) fn omp_usable(caps: &OmpCapabilities) -> bool {
@@ -1787,6 +1800,25 @@ model = "local-demo-7b"
         for forbidden in ["api_key", "https://openrouter.ai/api/v1", "127.0.0.1:8080", "approved", "vault"] {
             assert!(!serialized.contains(forbidden), "unexpected substring `{forbidden}` in catalog");
         }
+    }
+
+    #[test]
+    fn saved_omp_preset_stays_visible_but_unavailable_without_omp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        std::fs::write(&path, "modelPresets:\n  coding:\n    modelRoles:\n      default: vendor/main\n      plan: vendor/large:high\n").unwrap();
+        let caps = omp_catalog(None, Some(&path), false);
+        let bundle = build(CatalogInput {
+            cfg: &EvaConfig::default(), db: None, shared_providers: &[], managed_connections: &[], vendor_profiles: &[],
+            default_harnesses: &json!({}), sign_in_options: &json!({}),
+            omp_caps: &caps, omp_pending: false, omp_work_preset: "", unavailable_ids: &HashSet::new(),
+            lane_reachability: None, freehand_turbo: false,
+        });
+        let item = bundle.catalog.iter().find(|i| i.id == "omp_preset:coding").unwrap();
+        assert_eq!(item.model, "vendor/main");
+        assert!(!item.ready && !item.can_use_in_chat && !item.can_use_in_work);
+        assert!(item.detail.contains("Install OMP"));
+        assert!(!omp_usable(&caps));
     }
 
     #[test]

@@ -3080,17 +3080,9 @@ async fn api_model_router(
             &crate::route::BinEnv::from_process(),
             None,
         );
-        let omp_caps = match &omp_bin {
-            Ok(bin) => {
-                let cfg_path = eva_local::presets::default_omp_config_path();
-                eva_local::presets::probe_omp_capabilities_cached(
-                    Some(bin.as_path()),
-                    cfg_path.as_deref(),
-                    fresh,
-                )
-            }
-            Err(_) => eva_local::presets::OmpCapabilities::default(),
-        };
+        let omp_caps = crate::model_catalog::omp_catalog(
+            omp_bin.as_deref().ok(), provider.omp_config_path().as_deref(), fresh,
+        );
         let omp_work_preset = db
             .as_ref()
             .and_then(|d| omp_work::saved(d).ok())
