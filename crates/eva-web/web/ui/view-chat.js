@@ -3663,7 +3663,9 @@ export function renderChat(
     else if (newDraft || !activeThreadObj) onPickNewChatProject?.(id);
     else onPickThreadProject?.(activeThreadObj, id);
   };
-  const projectEntries = () => projectsLoading ? null : [
+  // Until Chat knows which thread it is restoring, a folder pick could target the wrong draft.
+  const restoringChat = loading && !newDraft && !chatConnection && !activeThreadObj;
+  const projectEntries = () => projectsLoading || restoringChat ? null : [
     ...allProjects.filter((p) => p?.id && (p.shown !== false || p.id === selectedProject)).map((p) => ({
       id: p.id, icon: "folder", text: p.name || p.folder || p.id, line: p.folder_exists === false ? "This folder is missing" : p.folder || "",
       checked: p.id === projectId, pick: () => pickProject(p.id),
@@ -3874,21 +3876,23 @@ export function renderChat(
 
   // Eva Native: what it does without asking. Other programs keep the ways of working they really have.
   const reads = (description) => [{ id: "read", label: "Read only", description, allowed: true }];
-  const modes = !eva ? [
+  const fixedModes = !eva ? [
     ["chat", "Chat", "Questions and answers"], ["plan", "Plan", "Reads and makes a plan. Changes nothing."],
     ["build", "Build", "Makes the change and checks it"], ["freeform", "Autonomous", "Works through the task alone"],
   ].map(([id, label, description]) => ({ id, label, description, allowed: !streaming && !creatingThread }))
     : activeDot.capability && !["orchestrator", "worktree_write"].includes(activeDot.capability) ? reads("This agent only reads. Its page in Agents changes that.")
       : chosenProject?.sandbox_enabled ? reads("This project uses a sandbox. Run it as a Work session to change files.")
         : chosenProject && !chatProjectAccess ? reads("This agent does not change files here. Run it as a Work session.")
-          : chatAccessOptions || [];
-  const mode = chatConnection || !onChangeChatMode || !modes.length ? null : listButton(modeButton({
-    id: "chat-composer-mode", options: modes, value: !eva ? chatMode || "chat" : modes.length === 1 ? modes[0].id : chatProjectPolicy, saved: eva && chatProjectPolicy === "full", usual: eva && !chatModeChosen,
+          : null;
+  const modeSpec = (modes, policy, chosen) => modeButton({
+    id: "chat-composer-mode", options: modes, value: !eva ? chatMode || "chat" : modes.length === 1 ? modes[0].id : policy, saved: eva && policy === "full", usual: eva && !chosen,
     watch: eva || asking?.isOff() ? asking : null, plan: planFirst, onPlan: () => onChangeChatMode("chat"),
     onPick: (id) => (eva ? onChangeAccess(id) : onChangeChatMode(id)),
     note: eva ? streaming ? "Counts from the next step" : "" : selectedAgent.label + "’s own permission settings decide what it may do",
     disabled: Boolean(creatingThread || (eva && !activeDot.capability)),
-  }));
+  });
+  const modes = fixedModes || chatAccessOptions;
+  let mode = chatConnection || !onChangeChatMode || !modes?.length ? null : listButton(modeSpec(modes, chatProjectPolicy, chatModeChosen));
 
   const form = el(
     "form",
@@ -3961,6 +3965,22 @@ export function renderChat(
     !chatConnection && !chatProfileIssue && activeProjectId && activeEngine === "omp"
       ? el("span", { class: "hint chat-file-hint", text: "Chat uses project notes. Use Work for files." }) : null,
   );
+
+  // The safety level can arrive last. Keep the current editor, selection and other open menus.
+  if (eva && !fixedModes && onChangeChatMode) form.updateAccess = ({ accessOptions, projectPolicy, modeChosen }) => {
+    if (!accessOptions?.length) {
+      mode?.update({ disabled: true });
+      mode?.remove();
+      mode = null;
+      return;
+    }
+    const spec = modeSpec(accessOptions, projectPolicy, modeChosen);
+    if (mode) mode.update(spec);
+    else {
+      mode = listButton(spec);
+      projectButton.after(mode);
+    }
+  };
 
   const noModelBar = practice || chatConnection || chatProfile || offerAgent || configured || selectedAgent.kind === "cli"
     // The welcome card already says that a model is missing, with the same link.

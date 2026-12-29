@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Choose a [Native preset](docs/models-and-lanes.md#native-presets) in Models or with `eva native`. Chat, Work, the terminal, bots and routines can share a main model and a read-only worker. Pinned models keep their own settings. Run `eva run --no-workers` to work alone.
 
+### Fixed
+
+- When Chat loads slowly, the access selector appears as soon as permissions arrive without disturbing your draft. The folder menu waits for the conversation to load so your selection carries over to Work.
+
 ## [0.29.0] - 2026-12-28
 
 **Public beta** · [Install Eva](docs/getting-started.md) · [Connect an MCP server](docs/plugins.md#native-tool-calls)

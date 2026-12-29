@@ -1813,6 +1813,8 @@ function rerenderForWorkLevel() {
   const name = state.route.name;
   if (name === "settings" || name === "first-steps" || name === "factories") {
     renderKeepingFocus();
+  } else if (name === "chat" && !state.workLevelLoading && !state.workLevelSaving) {
+    $("chat-composer-form")?.updateAccess?.(chatDestination());
   }
 }
 
