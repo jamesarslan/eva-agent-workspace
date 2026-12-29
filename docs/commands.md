@@ -1104,8 +1104,9 @@ inside the copy. It requires at least Balanced access. It applies to the model's
 commands and your independent `--check`, including retries. Both see the same
 project files, so use a separate grader if you need tests the model cannot change.
 A command can delete project files. Each command gets a fresh temporary home,
-system tools and no network. The parent still contacts your chosen model and
-can send it project text and command output.
+system tools and no network. Use `$TMPDIR` for temporary files. Programs that
+write directly to `/tmp` can fail. The parent still contacts your chosen model
+and can send it project text and command output.
 
 Eva checks for a working sandbox before starting. Use macOS with `sandbox-exec`
 or Linux with Bubblewrap and user namespaces. On macOS, programs can see

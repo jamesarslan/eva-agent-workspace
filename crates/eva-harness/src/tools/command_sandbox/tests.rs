@@ -70,6 +70,9 @@ fn commands_run_tests_with_a_private_home_and_no_network_or_sibling_access() {
     let result = shell("test -z \"$EVA_HOME$USERPROFILE\" && echo ok > \"$HOME/private\" && python3 -m unittest discover && echo yes > proof");
     assert!(!result.is_error, "{}", result.content);
     assert_eq!(fs::read_to_string(root.join("proof")).unwrap(), "yes\n");
+    let temp = shell("echo ok > \"$TMPDIR/scratch\" && cat \"$TMPDIR/scratch\"");
+    assert!(!temp.is_error, "{}", temp.content);
+    assert!(shell("cat \"$TMPDIR/scratch\"").is_error);
     assert!(shell("cat ../private").is_error);
     assert!(shell("cat .git/config").is_error);
     assert!(shell("echo no > ../private").is_error);

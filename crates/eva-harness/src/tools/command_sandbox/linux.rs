@@ -116,10 +116,10 @@ fn build(
             "HOME",
             HOME,
         ])
-        .args(["--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8"])
-        .args([
-            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", HOME,
-        ]);
+        .args(["--setenv", "TMPDIR", HOME, "--setenv", "LANG", "C.UTF-8"])
+        // A project may itself be under /tmp. Keep the reconstructed parents on
+        // the read-only root so writes beside the project fail, even in scratch.
+        .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", HOME]);
     for &dir in RUNTIME {
         if runtime_exists(Path::new(dir)) {
             cmd.args(["--ro-bind", dir, dir]);
@@ -183,7 +183,11 @@ mod tests {
         assert!(options.contains(&"--unshare-all") && options.contains(&"--die-with-parent"));
         assert!(options.contains(&"--clearenv"));
         assert!(options.windows(3).any(|w| w == ["--setenv", "HOME", HOME]));
-        assert!(options.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+        assert!(options
+            .windows(3)
+            .any(|w| w == ["--setenv", "TMPDIR", HOME]));
+        assert!(options.windows(2).any(|w| w == ["--tmpfs", HOME]));
+        assert!(!options.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
         assert!(options
             .windows(2)
             .any(|w| w == ["--chdir", "/tmp/example project/src"]));
