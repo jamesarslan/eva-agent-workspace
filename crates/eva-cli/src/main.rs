@@ -434,7 +434,7 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             },
             HelpCommandEntry {
                 name: "update",
-                summary: "Check installed version, install mode, and safe upgrade instructions",
+                summary: "Update Eva or show upgrade steps. Use --check to only check",
             },
             #[cfg(not(feature = "full"))]
             HelpCommandEntry {
@@ -533,7 +533,7 @@ Build (tune and manage):
   recommend   Recommend what local model this computer can run
   engines     Inspect, plan, install, or check updates for local model engines
   hardware    Show this computer's processor, memory, and GPUs
-  update      Check installed version, install mode, and safe upgrade instructions
+  update      Update Eva or show upgrade steps. Use --check to only check
   shortcut    Create, preview, or remove a desktop shortcut for Eva
   hook        Run fast safety checks for coding agent tool calls
   version     Print the version of eva
@@ -581,7 +581,7 @@ Build (tune and manage):
   lanes       List, add, enable, disable, reorder, or remove models
   settings    Show, set, or unset Eva's model and provider settings
   endpoints   Find running model servers on this computer, or check one address
-  update      Check installed version, install mode, and safe upgrade instructions
+  update      Update Eva or show upgrade steps. Use --check to only check
   forget      Delete all chats, settings and saved keys of Eva on this computer
   version     Print the version of eva
   help        Print this message or the help of the given subcommand(s)
@@ -988,7 +988,7 @@ enum Command {
     /// Speech for the message box: whether it works here, its setup, languages and speed.
     Voice(voice_cmd::VoiceArgs),
 
-    /// Check installed version, install mode, and safe upgrade instructions.
+    /// Update Eva or show upgrade steps. Use --check to only check.
     Update(update_cmd::UpdateArgs),
     /// Delete all chats, settings and saved keys of Eva on this computer.
     #[cfg(not(feature = "full"))]
@@ -1524,7 +1524,8 @@ fn run_main() -> io::Result<ExitCode> {
     let says_no_itself = matches!(cli.command, Command::OtherEva { .. });
     #[cfg(not(feature = "full"))]
     let says_no_itself = false;
-    if !says_no_itself && changes::changes_eva(&cli.command, false) && asking_off::an_agent_asks() {
+    let update_report = cli.json && matches!(cli.command, Command::Update(_));
+    if !says_no_itself && !update_report && changes::changes_eva(&cli.command, false) && asking_off::an_agent_asks() {
         // Asked last, because it reads the data folder.
         #[cfg(feature = "full")]
         let new_here = matches!(cli.command, Command::Setup(_)) && eva_setup::is_new(&factory_cmd::resolve_eva_home());

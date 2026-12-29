@@ -73,7 +73,22 @@ try {
     Expect (Test-Path "$data\first-open") 'the first window is still to come'
 
     $before = (Get-Process -Name 'eva-d').Id
+    # Reproduce a file held by something outside the installer's process list.
+    # The bundle marker would be deleted at the first installation step.
+    $marker = Join-Path $app '.eva-installed-files'
+    Set-Content -LiteralPath $marker -Value 'eva.exe'
+    $locked = [IO.File]::Open("$app\eva.exe", 'Open', 'Read', 'None')
+    try {
+        $blocked = Start-Process -FilePath $Setup -ArgumentList $quiet -PassThru
+        $null = $blocked.Handle
+        Expect ($blocked.WaitForExit(60000) -and $blocked.ExitCode -ne 0) 'a locked CLI blocks Setup'
+        Expect (Test-Path -LiteralPath $marker) 'Setup stopped before replacing programs'
+        Expect ((Get-Process -Name 'eva-d').Id -eq $before) 'a blocked upgrade leaves Eva running'
+        Expect (Select-String -Quiet -SimpleMatch 'Windows blocked replacement of eva.exe' -Path (Join-Path $env:RUNNER_TEMP 'eva-setup.log')) 'Setup names the blocked program'
+    } finally { $locked.Dispose() }
+
     Run $Setup $quiet
+    Expect (!(Test-Path -LiteralPath $marker)) 'Setup finishes when the file is released'
     Wait-Until { (Answers) -and (Get-Process -Name 'eva-d').Id -ne $before } 'an update ends the running Eva and starts her again'
     Expect ((Get-Process -Name 'eva-tray').Count -eq 1) 'one Eva runs after the update'
 

@@ -1,4 +1,6 @@
-//! Check installed Eva version, install mode, and safe manual upgrade instructions (`eva update`).
+//! Inspect releases or hand a verified Windows workspace update to Setup.
+#[cfg(feature = "full")]
+mod windows;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,12 +44,27 @@ pub(crate) struct UpdateArgs {
     pub(crate) check: bool,
 
     /// Override the HTTPS release metadata URL used with --check.
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", requires = "check")]
     pub(crate) source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Asset {
+    #[serde(default)]
+    name: String,
+    digest: Option<String>,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReleaseMeta {
+    #[serde(default)]
+    assets: Vec<Asset>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
     pub(crate) tag_name: String,
     #[serde(default)]
     pub(crate) html_url: Option<String>,
@@ -100,7 +117,7 @@ impl UpdateHost for SystemUpdateHost {
 
     fn fetch_latest_release(&self, url: &str) -> Result<ReleaseMeta, String> {
         validate_source_url(url)?;
-        let agent = ureq::AgentBuilder::new().timeout(CHECK_TIMEOUT).build();
+        let agent = ureq::AgentBuilder::new().https_only(true).timeout(CHECK_TIMEOUT).build();
         let resp = agent
             .get(url)
             .set(
@@ -123,6 +140,7 @@ impl UpdateHost for SystemUpdateHost {
         Ok(ReleaseMeta {
             tag_name: tag,
             html_url: meta.html_url.filter(|u| !u.trim().is_empty()),
+            ..meta
         })
     }
 }
@@ -164,6 +182,11 @@ pub(crate) fn detect_install_mode(exe_path: Option<&Path>) -> &'static str {
     };
     if let Some(dir) = exe.parent() {
         if dir.join(UNINSTALLER).is_file() {
+            return "installer";
+        }
+        #[cfg(windows)]
+        #[cfg(feature = "full")]
+        if eva_local::windows_install::workspace_folder(dir) && !dir.join(INSTALLED_FILES_MARKER).is_file() {
             return "installer";
         }
         if dir == Path::new("/usr/bin") {
@@ -221,7 +244,7 @@ fn upgrade_instructions(is_windows: bool, install_mode: &str) -> (String, String
 
     let upgrade_command = match (is_windows, install_mode) {
         (_, "installer") => {
-            "Download Eva-<version>-windows-x86_64-setup.exe from the release page and run it. It replaces the programs, keeps your data and starts Eva again.".to_string()
+            "Run eva update, or download Eva-<version>-windows-x86_64-setup.exe from the release page.".to_string()
         }
         (_, "package") => {
             "Download the .deb or .rpm from the release page, install it with your package manager (sudo apt install ./eva_<version>_amd64.deb or sudo dnf install ./eva-<version>-1.x86_64.rpm), then run eva service restart".to_string()
@@ -275,6 +298,24 @@ pub(crate) fn run_update_with_host(
     let exe = host.current_exe();
     let install_mode = detect_install_mode(exe.as_deref()).to_string();
     let (upgrade_command, rollback_note) = upgrade_instructions(host.is_windows(), &install_mode);
+
+    // JSON without --check is the existing offline status interface.
+    #[cfg(feature = "full")]
+    if host.is_windows() && !json && !args.check && args.source.is_none() {
+        if let Some(dir) = exe.as_deref().and_then(Path::parent) {
+            if windows::managed(dir, &install_mode) && platform == "windows-x86_64" {
+                out_line(&format!("Eva {current_version}. Checking for updates..."))?;
+                let outcome = windows::update(host, dir, &current_version, &windows::SystemSetup);
+                return match outcome {
+                    Ok(message) => {
+                        out_line(&message)?;
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(message) => emit_error(&message, false, 1),
+                };
+            }
+        }
+    }
 
     let source_url = args
         .source
@@ -344,6 +385,7 @@ pub(crate) fn run_update_with_host(
                 out_line(&style.green(&format!(
                     "You are up to date (latest release: {latest})."
                 )))?;
+                return Ok(ExitCode::SUCCESS);
             }
             if let Some(url) = &output.release_url {
                 out_line(&format!("Release page: {url}"))?;
@@ -479,6 +521,14 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_is_only_for_an_explicit_check() {
+        use clap::Parser;
+        let mirror = "https://example.com/latest";
+        assert!(crate::Cli::try_parse_from(["eva", "update", "--source", mirror]).is_err());
+        assert!(crate::Cli::try_parse_from(["eva", "update", "--check", "--source", mirror]).is_ok());
+    }
+
+    #[test]
     fn run_update_check_rejects_non_https_source() {
         let host = FakeUpdateHost {
             exe: None,
@@ -487,6 +537,7 @@ mod tests {
             release: Ok(ReleaseMeta {
                 tag_name: "v9.9.9".into(),
                 html_url: None,
+                ..Default::default()
             }),
         };
         let args = UpdateArgs {
@@ -511,6 +562,7 @@ mod tests {
             release: Ok(ReleaseMeta {
                 tag_name: "v9.9.9".into(),
                 html_url: Some("https://example.com/releases/tag/v9.9.9".into()),
+                ..Default::default()
             }),
         };
         let args = UpdateArgs {

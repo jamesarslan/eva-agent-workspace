@@ -682,6 +682,7 @@ const GROUPS: &[(&str, bool, &[&str])] = &[
     ("shortcut", false, &[]),
     ("stop", false, &[]),
     ("trust", true, &["list", "show"]),
+    ("update", false, &[]),
     ("voice", true, &["measure"]),
 ];
 
@@ -727,6 +728,9 @@ pub(crate) fn changes_eva(words: &[Option<&str>]) -> bool {
     }
     let mut acts = words.iter().filter(|word| word.is_none_or(|word| !word.starts_with('-')));
     let Some(group) = acts.next().copied().flatten() else { return false };
+    if group == "update" {
+        return !has(&["--check", "--json"]);
+    }
     if group == "doctor" {
         return has(&["--fix"]);
     }

@@ -74,6 +74,9 @@ pub fn build_update_status(data_dir: &Path, exe_path: Option<&Path>) -> UpdateSt
     let install_mode = match exe_path {
         // The Windows installer leaves its uninstaller here, and the Linux packages use /usr/bin.
         Some(exe) if exe.with_file_name("unins000.exe").is_file() => "installer",
+        #[cfg(windows)]
+        Some(exe) if exe.parent().is_some_and(eva_local::windows_install::workspace_folder)
+            && !exe.with_file_name(".eva-installed-files").is_file() => "installer",
         Some(exe) if exe.parent() == Some(Path::new("/usr/bin")) => "package",
         Some(exe)
             if exe

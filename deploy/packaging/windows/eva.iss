@@ -91,15 +91,37 @@ const
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
-  Stopped: Boolean;
+  Locked: String;
 begin
   Result := '';
   if DirExists(ExpandConstant('{app}')) then
   begin
-    ExtractTemporaryFile('eva-tray.exe');
-    Stopped := Exec(ExpandConstant('{tmp}\eva-tray.exe'), '--stop-in "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
-    if (not Stopped) or (Code <> 0) then
-      Result := 'Eva is still running. Quit Eva from her icon beside the clock, then try again.';
+    if not FileExists(ExpandConstant('{tmp}\eva-tray.exe')) then
+      ExtractTemporaryFile('eva-tray.exe');
+    if not Exec(ExpandConstant('{tmp}\eva-tray.exe'), '--stop-in "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      Result := 'Setup could not check for running copies of Eva. Close Eva and run Setup again.'
+    else if Code <> 0 then
+    begin
+      case Code of
+        10: Locked := 'eva.exe';
+        11: Locked := 'wb.exe';
+        12: Locked := 'eva-evals.exe';
+        13: Locked := 'eva-d.exe';
+        14: Locked := 'eva-tray.exe';
+      end;
+      if Locked <> '' then
+        Result := 'Windows blocked replacement of ' + Locked + '. Finish any open Eva commands, quit Eva beside the clock and retry. If this continues, check write access to ' + ExpandConstant('{app}') + '.'
+      else if Code = 2 then
+        Result := 'Setup could not check running programs or save how to restart Eva. Check access to Windows PowerShell and the temporary folder.'
+      else
+        Result := 'Eva is still running. Quit Eva from her icon beside the clock, then try again.';
+    end;
+    if Result <> '' then
+    begin
+      Log(Result);
+      if WizardSilent then
+        SuppressibleMsgBox(Result, mbError, MB_OK, IDOK);
+    end;
   end;
 end;
 

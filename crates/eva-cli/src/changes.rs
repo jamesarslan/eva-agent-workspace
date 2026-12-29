@@ -97,9 +97,13 @@ pub(crate) fn changes_eva(command: &Command, new_here: bool) -> bool {
         // It adds a key that lets another computer in.
         #[cfg(feature = "full")]
         Command::OtherEva { introduce, .. } => *introduce,
+        #[cfg(feature = "full")]
+        Command::Update(args) => cfg!(windows) && !args.check && args.source.is_none(),
+        #[cfg(not(feature = "full"))]
+        Command::Update(_) => false,
         Command::Stop { .. } => true,
         Command::Sessions { clean, .. } => *clean,
-        Command::Sculta { .. } | Command::Import { .. } | Command::Kits { .. } | Command::History(_) | Command::Endpoints { .. } | Command::Run(_) | Command::Chat { .. } | Command::Resume { .. } | Command::Update(_) | Command::Usage(_) | Command::Version => false,
+        Command::Sculta { .. } | Command::Import { .. } | Command::Kits { .. } | Command::History(_) | Command::Endpoints { .. } | Command::Run(_) | Command::Chat { .. } | Command::Resume { .. } | Command::Usage(_) | Command::Version => false,
         #[cfg(feature = "full")]
         Command::Open(_) | Command::Hardware | Command::Templates { .. } | Command::Hook { .. } | Command::Recommend { .. } | Command::Home | Command::Today | Command::Overview | Command::Look(_) | Command::Shortcut(_) => false,
     }
@@ -195,8 +199,11 @@ mod tests {
             batteries show, batteries try, sculta, freehand status, hook, history, machines list, machines check, machines forwards, machines agents, endpoints, recommend, \
             home, chat, today, overview, other-eva, routines list, routines show, routines runs, work, accounts list, accounts check, \
             session, preset list, preset export, project list, agents list, agents show, sessions, resume, settings show, \
-            look, voice measure, update, usage, version";
+            look, voice measure, usage, version";
         assert_eq!(free.join(", "), expected);
+        assert!(asks_in_code("eva update"));
+        assert!(!changes("eva update --check"));
+        assert_eq!(changes("eva update"), cfg!(windows));
         // Starting another run from a script needs a question. A pack named run does not.
         assert!(asks_in_code("eva run demo"));
         assert!(asks_in_code("eva run --yolo demo"));
