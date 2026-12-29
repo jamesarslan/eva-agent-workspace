@@ -814,7 +814,7 @@ pub struct ServerConfig {
     pub bind: String,
     #[serde(default)]
     pub cf_access_allowed_emails: Vec<String>,
-    /// Optional, single verified browser identity for native Work on a private hub.
+    /// Optional verified hub owner for Native Work, Usage and agent notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_access: Option<crate::work_access::Owner>,
     /// v0.9.0: route clearly single-source read-only questions to one fast per-source sub-agent.

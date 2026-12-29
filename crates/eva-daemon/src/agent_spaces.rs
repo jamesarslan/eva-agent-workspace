@@ -589,15 +589,7 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
     if edit.archived && (!custom || new) {
         return Err("Only your own saved agents can be archived.".into());
     }
-    if t.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE dot_id=?1 AND turn_outcome='running')",
-        [&id],
-        |r| r.get::<_, bool>(0),
-    )
-    .map_err(|_| STORE)?
-    {
-        return Err("Wait for this agent to finish or stop its current message first.".into());
-    }
+    require_idle(&t, &id)?;
     let opts = &edit.options;
     let cap = if custom {
         if edit.read_only {
@@ -699,12 +691,53 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
     Ok(id)
 }
 
+fn require_idle(c: &Connection, id: &str) -> Result<(), String> {
+    if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE dot_id=?1 AND turn_outcome='running')",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(|_| STORE)?
+    {
+        return Err("Wait for this agent to finish or stop its current message first.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn same_desktop(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
 ) -> bool {
     crate::local::plugin_desktop::same_computer(peer.map(|p| p.0 .0), headers)
         && headers.get("x-eva-agent").is_some_and(|v| v == "active")
+}
+
+pub(crate) struct NotebookOwner {
+    actor: String,
+    hub: bool,
+}
+
+/// Only Usage and the two notebook fields may use the hub identity. Agent
+/// configuration still requires same_desktop, even for the verified owner.
+pub(crate) async fn notebook_owner(
+    st: &AppState,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Result<NotebookOwner, Response> {
+    let actor = crate::check_cf_access(&st.cfg, headers).map_err(IntoResponse::into_response)?;
+    if crate::asking_off::owner_here(&st.cfg, peer.clone(), headers, &actor) {
+        return Ok(NotebookOwner { actor, hub: false });
+    }
+    if headers.get("x-eva-agent").is_some_and(|v| v == "active")
+        && crate::work_access::verified(
+            &st.cfg, eva_worklevel::current_level(&st.db.data_dir()), peer, headers, true,
+        ).await
+    {
+        return Ok(NotebookOwner { actor, hub: true });
+    }
+    Err((StatusCode::FORBIDDEN, Json(json!({
+        "error":"Open Eva on the computer running it or sign in as the hub owner in a desktop browser."
+    }))).into_response())
 }
 
 /// A new agent that may only read starts off the internet, unless the request says otherwise.

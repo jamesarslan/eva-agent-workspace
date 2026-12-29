@@ -2659,7 +2659,7 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/api/agents/{id}/suggestions", post(agent_spaces::suggestions::handle))
         .route("/api/agents/setup", get(agent_spaces::steps::api::show).post(agent_spaces::steps::api::act))
         .route("/api/agents/vertex",post(vertex_accounts::handle))
-        .route("/api/agents/{id}/memory",post(agent_spaces::notes::inspect))
+        .route("/api/agents/{id}/memory",post(agent_spaces::notes::inspect).put(agent_spaces::notes::update))
         .route("/api/agents/{id}/history",post(agent_spaces::recall::search))
         .route("/api/agents/{id}/screen",post(agent_screen::handle))
         .route("/api/dots/{id}/threads", get(api_list_threads).post(api_create_thread))

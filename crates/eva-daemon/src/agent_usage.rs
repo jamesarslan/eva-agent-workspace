@@ -1,5 +1,4 @@
-//! Daily totals for the local Usage view. No prompts, answers, tool
-//! arguments, credentials, site addresses or per-account data are collected.
+//! Daily totals for the owner's Usage view, including account and model totals.
 use crate::{activity::Tokens, agent_spaces, db::EvaDb, AppState};
 use axum::{
     extract::{rejection::JsonRejection, ConnectInfo, State},
@@ -454,15 +453,8 @@ pub(crate) async fn handle(
     headers: HeaderMap,
     body: Result<Json<Query>, JsonRejection>,
 ) -> Response {
-    if let Err(e) = crate::check_cf_access(&st.cfg, &headers) {
-        return e.into_response();
-    }
-    if !agent_spaces::same_desktop(peer, &headers) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Open Usage on the computer running Eva."})),
-        )
-            .into_response();
+    if let Err(e) = agent_spaces::notebook_owner(&st, peer, &headers).await {
+        return e;
     }
     let Ok(Json(query)) = body else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -480,7 +472,7 @@ pub(crate) async fn handle(
     })
     .await;
     if let Ok(Some(report)) = result {
-        Json(report).into_response()
+        ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,

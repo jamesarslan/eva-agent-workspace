@@ -464,6 +464,14 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
   }
   const memory = stack();
   let readingMemory = false, savedNotes = JSON.stringify(edit.memory);
+  let notesOnly = !!kept?.held?.notesOnly;
+  function showSave() {
+    if (!notesOnly) return;
+    button.textContent = "Save notes";
+    button.hidden = tab !== "memory";
+    if (button.hidden) notice.replaceChildren(sub("Use Memory to save notes. Change other settings on the computer running Eva."));
+    else notice.replaceChildren();
+  }
   function showMemory() {
     const book = edit.memory;
     if (!book) return;
@@ -486,9 +494,14 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     };
     memory.replaceChildren(
       head("Agent memory"),
-      sub("Saved on this computer and sent to the selected model in your direct chats with this agent, across its projects. Leave out passwords and private keys. Templates exclude these notes by default."),
+      sub("Saved where Eva runs and sent to the selected model in your direct chats with this agent, across its projects. Leave out passwords and private keys. Templates exclude these notes by default."),
       write("preferences","Your preferences","How you like to work, preferred language or level of detail…",1375),
-      write("facts","Facts and decisions","Useful context for future conversations…",2200),
+      write("facts","Facts and decisions","Useful context for future conversations…",2200));
+    if (notesOnly) {
+      memory.append(note("The hub saves only these two notes. Change other agent settings on the computer running Eva."));
+      return;
+    }
+    memory.append(
       row(edit.id && action("Review suggestions",()=>reviewSuggestions(dot,{edit:preview}))),
       check("Let this agent learn by itself",!o.disable_learning,v=>o.disable_learning=!v,
         "After a correction, a stated wish, a problem it solved or long work, Eva Native looks back once the conversation is quiet, in direct chats and in Work. It asks the same model again, in up to eight short requests. What it learns goes into skills of its own, which you see, undo and lock under Skills. Notes and instructions stay drafts until you review them."),
@@ -514,8 +527,10 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     try {
       const response=await readNotes(edit);
       if (closed) return;
-      edit.memory = response;
-      savedNotes = JSON.stringify(response);
+      notesOnly = !!response.notes_only;
+      showSave();
+      edit.memory = response.memory;
+      savedNotes = JSON.stringify(edit.memory);
       showMemory();
     } catch (e) {
       memory.replaceChildren(note(failure(e),"error"),row(action("Try again",getMemory)));
@@ -525,6 +540,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
   const tabs = [["profile","Profile"],["model","Models"],["tools","Skills & apps"],["memory","Memory"],["computer","Workspace"],["permissions","Access"]];
   if (!tabs.some(([key])=>key===tab)) tab="profile";
   function display() {
+    showSave();
     controls.replaceChildren(nav(tabs,tab,k=>{tab=k;display();},"Agent settings"));
     content.replaceChildren();
     ui.body.scrollTop=0;
@@ -575,6 +591,21 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
   const button = action(dot?"Save changes":"Create agent",()=>save(),"primary");
   async function save(confirm = false) {
     if (saving || closed) return;
+    if (notesOnly) {
+      if (tab !== "memory" || !edit.memory) return;
+      saving = button.disabled = ui.body.inert = true;
+      notice.replaceChildren(loading("Saving notes…"));
+      try {
+        const result = await form.submit(() => request("/api/agents/" + encodeURIComponent(edit.id) + "/memory", {
+          method:"PUT", redirect:"error", headers:{"X-Eva-Agent":"active"},
+          body:{revision:edit.revision, preferences:edit.memory.preferences, facts:edit.memory.facts},
+        }));
+        ui.close(); done(result.id,"Notes saved.");
+      } catch(e) {
+        notice.replaceChildren(note(failure(e),"error"));
+      } finally { saving = button.disabled = ui.body.inert = false; }
+      return;
+    }
     edit.name=edit.name.trim();
     edit.role=edit.role.trim();
     if (!edit.name) {
@@ -632,7 +663,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
       machine:o.screen==="off" ? "" : o.machine, fallbacks:o.fallbacks?.length ? o.fallbacks : null,
       worker_model:o.worker_model?.engine ? o.worker_model : null}],
     // Private notes never leave this page's memory.
-    held:() => ({template,importedNotes,memory:edit.memory && {...edit.memory}}),
+    held:() => ({template,importedNotes,notesOnly,memory:edit.memory && {...edit.memory}}),
   });
   if (typed) {
     restoreScroll(ui.body,typed.scroll);
