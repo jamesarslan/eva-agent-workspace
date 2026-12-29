@@ -245,8 +245,10 @@ jobs:
             } elseif ($env:SUITE -in 'eva-runtime', 'runtime-connections', 'runtime-peers') {
               # Balance by measured duration, not test count. A test matching
               # both lists belongs to peers. New modules run in the main group.
-              $peers = 'other_evas::', 'harness_chat::', 'work_policy::', 'memory::'
-              $connections = 'agent_spaces::', 'custom_routines::', 'model_connections::', 'work_sessions::'
+              # The seven most recent green builds put about 166 seconds
+              # in agent spaces, 51 in ACP agents and 62 in asking_off.
+              $peers = 'other_evas::', 'harness_chat::', 'work_policy::', 'memory::', 'agent_spaces::', 'acp_agents::'
+              $connections = 'custom_routines::', 'model_connections::', 'work_sessions::', 'asking_off::'
               [string[]]$filters = if ($env:SUITE -eq 'runtime-peers') {
                 $peers
               } elseif ($env:SUITE -eq 'runtime-connections') {
