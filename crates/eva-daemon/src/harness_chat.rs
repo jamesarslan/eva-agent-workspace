@@ -1362,6 +1362,7 @@ impl<V: Vault + Send + Sync> PluginLoader for CompositePluginLoader<V> {
             } else {
                 srv.notes.trim().to_string()
             };
+            let summary = catalogue_summary(&summary);
             out.push(PluginCandidate {
                 key: base_key.clone(),
                 consent: PluginConsent::custom(&srv),
@@ -1534,6 +1535,32 @@ struct PluginSession {
     tool_outputs: Arc<Mutex<Vec<String>>>,
     failures: eva_mcp::FailureMemory,
     chrome_seen: my_chrome::Seen,
+}
+
+// A custom server contributes one short description, regardless of how
+// many tools it exports. Keep user notes from closing the catalogue.
+fn catalogue_summary(notes: &str) -> String {
+    let mut line = String::new();
+    let mut space = false;
+    let mut remaining = 200;
+    for c in notes.chars() {
+        if c.is_control() || c.is_whitespace() {
+            space = !line.is_empty();
+            continue;
+        }
+        let count = if space { 2 } else { 1 };
+        if remaining < count {
+            line.push('…');
+            break;
+        }
+        remaining -= count;
+        if space {
+            line.push(' ');
+            space = false;
+        }
+        line.push(match c { '<' => '‹', '>' => '›', _ => c });
+    }
+    line
 }
 
 impl PluginSession {
@@ -2139,18 +2166,13 @@ impl Tool for LoadPluginToolsTool {
     }
 
     fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
-        let names: Vec<String> = args
-            .get("names")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let names: Vec<String> = args["names"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && seen.insert(*s))
+            .map(str::to_owned)
+            .collect();
         if names.is_empty() {
             return ToolOutput::err("Provide at least one plugin name in 'names'.");
         }
@@ -2184,9 +2206,11 @@ impl Tool for LoadPluginToolsTool {
         });
         let whole = body(usize::MAX);
         let compact = whole.to_string();
-        let pretty = serde_json::to_string_pretty(&whole).ok().filter(|text| {
-            text.len() <= budget && !sections.iter().any(|tools| matches!(tools, LoadedTools::Github(_)))
-        });
+        let pretty = if compact.len() <= budget && !sections.iter().any(|tools| matches!(tools, LoadedTools::Github(_))) {
+            serde_json::to_string_pretty(&whole).ok().filter(|text| text.len() <= budget)
+        } else {
+            None
+        };
         let content = match pretty {
             Some(text) => text,
             None if compact.len() <= budget => compact,
@@ -2222,7 +2246,7 @@ impl LoadedTools {
             })
             .collect();
         let section = json!({ "plugin": name, "tools": tools });
-        if section.to_string().len() <= limit {
+        if limit == usize::MAX || section.to_string().len() <= limit {
             return section;
         }
         eva_mcp::short_tool_list(name, &defs.iter().collect::<Vec<_>>(), limit, ASK_FOR_ONE_TOOL)
