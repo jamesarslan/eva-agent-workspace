@@ -853,13 +853,13 @@ impl FolderSide {
         self.show(screen);
         self.close_head(screen)?;
         let session = &chat.0;
-        let count = session.messages().iter().filter(|message| message.begins_job() || matches!(message, Said::Assistant { .. })).count();
+        let count = commands::transcript(session).count();
         if let Some(glance) = eva_harness::glance(session.path()) {
             let ago = Some(since(glance.used_ms / 1000)).filter(|ago| !ago.is_empty()).map(|ago| format!(" · {ago}")).unwrap_or_default();
             let title = eva_tui::clip(&list::title(&glance), screen.columns().saturating_sub(40).max(16));
             screen.say(&format!("   {title}{ago}, {count} message{}\n", if count == 1 { "" } else { "s" }), Paint::dim)?;
         }
-        show_last(screen, session)?;
+        show_recent(screen, session, count)?;
         if let Some(why) = cut_off(session) {
             screen.say(&format!("{why}\n"), Paint::warn)?;
         }
@@ -2215,20 +2215,38 @@ fn offer<K: Keys, W: Write>(screen: &mut Screen<K, W>, models: &[(String, String
     screen.say("/login signs in to a plan or a service.\n", Paint::dim)
 }
 
-/// The last question and answer of a chat that is opened again.
-fn show_last<K: Keys, W: Write>(screen: &mut Screen<K, W>, session: &Session) -> io::Result<()> {
+/// Restore about two screens of recent exchanges to the terminal's own history. Keep
+/// the newest exchange even if it is longer, and only that one for a screen reader.
+fn show_recent<K: Keys, W: Write>(screen: &mut Screen<K, W>, session: &Session, count: usize) -> io::Result<()> {
+    let columns = screen.columns();
+    let rows = |s: &str| 1 + s.split('\n').map(|line| eva_tui::width(line).div_ceil(columns).max(1)).sum::<usize>();
+    let mut room = if screen.motion() == Motion::Words { 0 } else { screen.size().1.min(100) * 2 };
     let mut lines = Vec::new();
-    for message in session.messages().iter().rev() {
-        match message {
-            Said::User { content, .. } if message.begins_job() => {
-                lines.push((true, content.to_string()));
-                break;
-            }
-            Said::Assistant { content, .. } if !content.trim().is_empty() && lines.is_empty() => lines.push((false, content.to_string())),
-            _ => {}
+    let mut answer = None;
+    for (mine, text) in commands::transcript(session).rev() {
+        if !mine {
+            // Only the last reply to each question. /scrollback includes intermediate replies.
+            answer.get_or_insert(text);
+            continue;
+        }
+        let needed = rows(text) + answer.map_or(0, rows);
+        if !lines.is_empty() && needed > room {
+            break;
+        }
+        lines.extend(answer.take().map(|reply| (false, reply)));
+        lines.push((true, text));
+        room = room.saturating_sub(needed);
+        if room == 0 {
+            break;
         }
     }
-    show_lines(screen, lines.into_iter().rev())
+    if lines.is_empty() {
+        lines.extend(answer.map(|reply| (false, reply)));
+    }
+    if lines.len() < count {
+        screen.say("Type /scrollback to see all saved messages.\n", Paint::dim)?;
+    }
+    show_lines(screen, lines.into_iter().rev().map(|(mine, text)| (mine, text.to_owned())))
 }
 
 impl<K: Keys, W: Write> Side<K, W> for FolderSide {

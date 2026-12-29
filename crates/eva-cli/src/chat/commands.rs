@@ -128,6 +128,7 @@ const ALL: &[Known] = &[
     on(ALL_FOUR, "help", Group::Look, "The commands").also(&["commands"]).busy().often(1),
     on(ALL_FOUR, "new", Group::Talk, "A new conversation. The old one stays").also(&["clear", "reset"]).often(6),
     on(ALL_FOUR, "resume", Group::Talk, "Go on with an earlier conversation").also(&["continue", "sessions", "history"]).often(7),
+    on(&[Local], "scrollback", Group::Talk, "Print this chat’s messages in the terminal"),
     on(TALKS, "rename", Group::Talk, "Give this conversation another name").also(&["title", "name"]).takes().busy(),
     on(TALKS, "fork", Group::Talk, "Go on in a copy. This one stays as it is").also(&["branch"]).only(Works::Omp),
     on(CHATS, "rewind", Group::Talk, "Go back to an earlier message of yours").also(&["back"]),

@@ -145,6 +145,7 @@ In iTerm2, Kitty, WezTerm or Ghostty you can start with `EVA_INLINE_IMAGES=1 eva
 | --- | --- |
 | `/new` | A new conversation. The old one stays |
 | `/resume` | Go on with an earlier conversation |
+| `/scrollback` | Print this chat’s messages in the terminal |
 | `/rename` | Give this conversation another name |
 | `/fork` | Go on in a copy. This one stays as it is |
 | `/rewind` | Go back to an earlier message of yours |

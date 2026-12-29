@@ -1193,6 +1193,7 @@ In the table, **folder** is a conversation in a folder (`eva`, `eva chat`), **ch
 |---|---|---|
 | `/new` | A new conversation. The old one stays | everywhere |
 | `/resume` | Go on with an earlier conversation | everywhere |
+| `/scrollback` | Print this chat’s messages in the terminal | folder |
 | `/rename` | Give this conversation another name | folder, chat, Work |
 | `/fork` | Go on in a copy. This one stays as it is | folder, chat, Work with OMP |
 | `/rewind` | Go back to an earlier message of yours | folder, chat |

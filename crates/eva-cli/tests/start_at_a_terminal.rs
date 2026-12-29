@@ -435,6 +435,28 @@ fn a_chat_goes_on_with_its_model_and_only_one_terminal_writes_into_it() {
 }
 
 #[test]
+fn scrollback_restores_saved_replies_without_sending_a_message() {
+    let model = Model::start();
+    let place = Place::new(&lane("demo", "Demo 32B", &model.url));
+    place.write("data/settings.toml", "[terminal]\nchat_names = \"off\"\n");
+    let seat = Seat::new(&place, &["first task"]);
+    seat.until("You said: first task");
+    seat.send("second task\r");
+    seat.until("You said: second task");
+    seat.leave();
+
+    let resumed = Seat::new(&place, &["-c"]);
+    let text = resumed.until("You said: second task");
+    assert_eq!(text.matches("You said: first task").count(), 1, "{text}");
+    resumed.send("/scrollback\r");
+    let text = resumed.leave();
+    for reply in ["You said: first task", "You said: second task"] {
+        assert_eq!(text.matches(reply).count(), 2, "{text}");
+    }
+    assert_eq!(model.messages(), 2);
+}
+
+#[test]
 fn fork_rewind_retry_keep_counters_and_show_estimated_gauge_and_model_switch_recomputes() {
     let big = Model::with_window("big-model", Some(100_000), 10_000);
     let mid = Model::with_window("mid-model", Some(25_000), 10_000);
