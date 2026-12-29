@@ -1,10 +1,19 @@
-//! Explicit alternate models for one named agent's direct Native Chat turn.
-//! There is no global registration, fuzzy model match, or automatic opt-in.
+//! Exact Native routes for agent choices and owner-selected presets.
 use super::{AppState, EvaDb, Model, Options};
 use crate::{agent_profiles::lent, config::EvaConfig, local, model_connections::Bridge};
 use eva_router::{Lane, ModelPurpose};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+
+/// New clients submit the lineup the person saw. Missing is an older
+/// caller. Explicit null means the picker showed no active preset.
+pub(crate) fn reviewed_preset(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<Option<eva_helpers::presets::Preset>>, &'static str> {
+    headers.get("x-eva-native-preset").map(|raw| {
+        serde_json::from_slice(raw.as_bytes()).map_err(|_| "Review the Native preset before sending.")
+    }).transpose()
+}
 
 const REFRESH: &str =
     "The agent's model settings changed. Refresh Chat and check the selected models.";
@@ -102,6 +111,59 @@ pub(crate) fn own(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences
 /// Eva's order.
 pub(crate) fn without_chat(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences>) -> Result<Vec<Lane>, String> {
     own(cfg, db, prefs).unwrap_or_else(|| Ok(local::native_lanes(cfg, db)))
+}
+
+/// Only for an automatic selection. Keep the primary and its worker
+/// together for this turn even if the owner changes the default.
+pub(crate) fn apply_preset(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    lanes: &mut Vec<Lane>,
+) -> Result<Option<eva_helpers::presets::Preset>, String> {
+    let Some(preset) = eva_helpers::presets::selected(&db.data_dir(), None)? else {
+        return Ok(None);
+    };
+    *lanes = vec![preset_lane(cfg, db, &preset.primary)?];
+    Ok(Some(preset))
+}
+
+pub(crate) fn preset_lane(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Lane, String> {
+    let mut matching = local::preset_lanes(cfg, db).into_iter().filter(|l| l.id == id);
+    match (matching.next(), matching.next()) {
+        (Some(lane), None) => Ok(lane),
+        _ => Err(format!("Native preset model {id} is unavailable. Check Models or run eva native list.")),
+    }
+}
+
+/// A worker belongs to the reviewed agent or to a specific primary.
+/// Without either choice, it follows the actual model that took the turn.
+pub(crate) struct Helper {
+    dedicated: Option<Lane>,
+    primary: Option<String>,
+}
+
+impl Helper {
+    pub(crate) fn for_turn(
+        cfg: &EvaConfig,
+        db: &EvaDb,
+        agent: Option<Lane>,
+        preset: Option<&eva_helpers::presets::Preset>,
+    ) -> Result<Self, String> {
+        if agent.is_none() {
+            if let Some(p) = preset {
+                let dedicated = p.worker_for(&p.primary)
+                    .map(|id| preset_lane(cfg, db, id)).transpose()?;
+                return Ok(Self { dedicated, primary: Some(p.primary.clone()) });
+            }
+        }
+        Ok(Self { dedicated: agent, primary: None })
+    }
+
+    pub(crate) fn for_lane(&self, active: Option<&Lane>) -> Option<Lane> {
+        let active = active?;
+        let matched = self.primary.as_ref().is_none_or(|id| id == &active.id);
+        Some(self.dedicated.as_ref().filter(|_| matched).unwrap_or(active).clone())
+    }
 }
 
 /// The models that may read the chats of this agent, such as to shorten them.
@@ -253,7 +315,6 @@ pub(crate) async fn prepare(
     id: &str,
     profile: Option<&str>,
     selector: Option<&str>,
-    workers: bool,
 ) -> Result<Plan, &'static str> {
     let p = reviewed(db, id, profile, selector)?;
     let mut plan = Plan {
@@ -267,7 +328,7 @@ pub(crate) async fn prepare(
         let lane = plan.resolve(st, choice).await?;
         plan.backups.push(lane);
     }
-    if workers && p.options.worker_model != Model::default() {
+    if super::may_ask_others(Some(&p)) && p.options.worker_model != Model::default() {
         plan.worker = Some(plan.resolve(st, &p.options.worker_model).await?);
     }
     Ok(plan)

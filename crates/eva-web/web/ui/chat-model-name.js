@@ -12,7 +12,10 @@ function nativeName(report, selector) {
   const chosen = models.find(c => selector === c.model.model || c.levels.some(level => selector === c.model.model + ":" + level));
   if (!chosen && selector.startsWith("lane:")) return models.length ? "Model unavailable" : "Checking model…";
   const ready = models.filter(c => c.ready);
-  const used = chosen || ready.find(c => c.item.is_chat_default) || ready.find(c => c.model.model === "lane:" + report.native_first) || ready[0];
+  const automatic = report?.active_native_preset;
+  const used = chosen || (automatic ? ready.find(c => c.model.model === "lane:" + automatic.primary)
+    : ready.find(c => c.item.is_chat_default) || ready.find(c => c.model.model === "lane:" + report.native_first) || ready[0]);
+  if (automatic && !used) return "Model unavailable";
   if (!used) return "";
   const asked = chosen ? selector.slice(chosen.model.model.length + 1) : splitCliModel(selector).effort;
   return named(used.item.model || used.item.model_label, used.levels.includes(asked) ? asked : used.item.default_thinking);

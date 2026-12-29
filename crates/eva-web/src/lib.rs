@@ -1267,6 +1267,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/native-presets.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/native-presets.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/model-takeover.js",
         Asset {
             bytes: include_bytes!("../web/ui/model-takeover.js"),

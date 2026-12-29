@@ -2642,8 +2642,9 @@ fn unattended_refusal_prefix(refused_entry: &str) -> String {
     "Could not do this unattended: it needs approval for a step.".to_string()
 }
 
-fn is_bookkeeping_tool(name: &str) -> bool {
-    matches!(name, "load_tools" | "update_todo" | "ask_user")
+pub(crate) fn is_bookkeeping_tool(name: &str) -> bool {
+    // A worker can report back even when the requested step was refused.
+    matches!(name, "load_tools" | "update_todo" | "ask_user" | "task")
 }
 
 /// Whether a step gave the run something to report. Planning and asking do not.
@@ -6210,6 +6211,11 @@ mod tests {
             step("read_file", "Could not read ~/notes/todo.md", true),
         ];
         assert_eq!(finished_outcome(&plan_then_fail, &[]), "failed");
+
+        // A worker's report cannot turn an unread site into a successful check.
+        let delegated = [step("task", "Started one worker", false)];
+        let unread = [format!("{UNREAD_SITE}example.com")];
+        assert_eq!(finished_outcome(&delegated, &unread), "failed");
 
         // An answer without any step.
         assert_eq!(finished_outcome(&[], &[]), "done");

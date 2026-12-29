@@ -284,8 +284,8 @@ impl LiveWorkSession {
     /// An amount can be watched only when the price of the model is known.
     pub(super) fn check_money(&self, limits: Limits) -> Result<(), WorkSessionError> {
         let priced = || {
-            super::native_tool_lanes(&self.cfg, &self.db, &self.choice().preset)
-                .is_ok_and(|lanes| lanes.first().is_some_and(|lane| eva_turns::lane_price(lane).is_some()))
+            super::session_lineup(&self.cfg, &self.db, &self.id, &self.choice().preset, true)
+                .is_ok_and(|(lanes, _)| lanes.first().is_some_and(|lane| eva_turns::lane_price(lane).is_some()))
         };
         if limits.money.is_some_and(|money| money > 0.0) && !priced() {
             return Err(WorkSessionError::bad_request("price_unknown", "Eva does not know the price of this model, so it cannot watch an amount."));

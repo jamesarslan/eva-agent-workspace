@@ -197,7 +197,7 @@ impl WorkSessionManager {
 
 fn answers<'a>(live: &'a Arc<LiveWorkSession>, cfg: &EvaConfig) -> Result<impl Fn(&str, &[(String, String)], &str) -> Option<String> + Sync + 'a, WorkSessionError> {
     let choice = live.choice();
-    let lanes = super::super::native_tool_lanes(cfg, &live.db, &choice.preset).map_err(not_now)?;
+    let (lanes, _) = super::super::session_lineup(cfg, &live.db, &live.id, &choice.preset, true).map_err(not_now)?;
     let mut lanes = choice.with_chosen_effort(lanes);
     crate::agent_profiles::lent::check_accounts(&live.db, &mut lanes).map_err(not_now)?;
     Ok(move |system: &str, history: &[(String, String)], asked: &str| {

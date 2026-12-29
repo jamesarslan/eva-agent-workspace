@@ -1,0 +1,140 @@
+use super::native_bot::with_preset;
+use super::*;
+
+#[test]
+fn routine_preset_workers_are_read_only_and_respect_private_and_pinned_runs() {
+    let task = || sse_tool_call("a", "task", r#"{"tasks":["Check the available notes"]}"#);
+    let (url, requests) = spawn_scripted_openai(vec![
+        task(),
+        sse_tool_call("b", "read_file", r#"{"path":"private.md"}"#),
+        sse_text("The notes could not be opened."),
+        sse_text("No notes available."),
+        task(),
+        sse_text("Nothing due."),
+        sse_text("Nothing due today."),
+        sse_text("Private summary."),
+    ]);
+    let (dir, cfg, db, dot) = with_preset(&url);
+    let file = dir.join("ws/private.md");
+    std::fs::write(&file, "DO_NOT_FORWARD").unwrap();
+    eva_approvals::protect_secret_file(&file);
+
+    let run = |run_id: &str, model: &str, given| {
+        run_routine_harness_turn_with_env(
+            &cfg,
+            &db,
+            &dot,
+            "",
+            run_id,
+            "Read today's notes",
+            model,
+            &[],
+            Reading {
+                given,
+                ..Reading::default()
+            },
+            20,
+            &AtomicBool::new(false),
+            None,
+            &BinEnv::default(),
+        )
+        .unwrap()
+    };
+    let result = run("automatic", "", Given::Nothing);
+    assert_eq!(result.answer, "No notes available.");
+    assert_eq!(result.refused.len(), 1);
+    assert!(!result.any_tool_succeeded);
+    assert_eq!(
+        run("pinned", "lane:first", Given::Nothing).answer,
+        "Nothing due today."
+    );
+    assert_eq!(
+        run("private", "", Given::Private).answer,
+        "Private summary."
+    );
+
+    let log = requests.lock().unwrap();
+    let models: Vec<_> = log.iter().map(|r| r["model"].as_str().unwrap()).collect();
+    assert_eq!(
+        models,
+        ["lead", "helper", "helper", "lead", "first", "first", "first", "lead"]
+    );
+    assert!(tool_names_in_request(&log[0]).contains("task"));
+    let child = tool_names_in_request(&log[1]);
+    assert!(child.contains("read_file"));
+    for denied in [
+        "write_file",
+        "edit_file",
+        "run_command",
+        "run_shell",
+        "use_plugin_tool",
+        "task",
+    ] {
+        assert!(!child.contains(denied), "{denied}");
+    }
+    assert!(!log.iter().any(|r| r.to_string().contains("DO_NOT_FORWARD")));
+    assert!(last_tool_result_in_request(&log[3]).contains("could not be opened"));
+    assert!(!tool_names_in_request(&log[7]).contains("task"));
+    assert!(db.list_approvals(100).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn routine_preset_workers_never_replace_an_agents_own_choices_even_for_the_same_primary() {
+    let task = || sse_tool_call("a", "task", r#"{"tasks":["Look for notes"]}"#);
+    let (url, requests) = spawn_scripted_openai(vec![
+        task(),
+        sse_text("Nothing."),
+        sse_text("No notes."),
+        task(),
+        sse_text("Nothing."),
+        sse_text("No notes."),
+    ]);
+    let (dir, cfg, db, dot) = with_preset(&url);
+    for (run_id, worker) in [
+        ("same", json!({})),
+        ("agent", json!({"engine": "harness", "model": "lane:first"})),
+    ] {
+        let prefs = json!({
+            "model": {"engine": "harness", "model": "lane:lead"},
+            "worker_model": worker,
+            "workers": 1,
+        });
+        db.open_conn().unwrap().execute(
+            "INSERT OR REPLACE INTO agent_settings(dot_id,revision,profile_id,custom,archived,options)
+             VALUES('eva',1,'',0,0,?1)",
+            [prefs.to_string()],
+        ).unwrap();
+        let result = run_routine_harness_turn_with_env(
+            &cfg,
+            &db,
+            &dot,
+            "",
+            run_id,
+            "Read today's notes",
+            "",
+            &[],
+            Reading::default(),
+            20,
+            &AtomicBool::new(false),
+            None,
+            &BinEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(result.answer, "No notes.");
+    }
+    let log = requests.lock().unwrap();
+    let models: Vec<_> = log.iter().map(|r| r["model"].as_str().unwrap()).collect();
+    assert_eq!(models, ["lead", "lead", "lead", "lead", "first", "lead"]);
+    let task = log[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "task")
+        .unwrap();
+    assert_eq!(
+        task["function"]["parameters"]["properties"]["tasks"]["maxItems"],
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

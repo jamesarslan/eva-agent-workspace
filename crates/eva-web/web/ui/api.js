@@ -669,7 +669,7 @@ const signInNeeded = body => body?.code === "sign_in_required" && typeof body.ag
 
 export async function streamChat(
   dotId = "eva",
-  { message, thread_id = "", files = [], replace_from = null, chat_mode = "", chat_engine = "", chat_model = "", latest_message_id = null, route = null, agentRevision = null, projectPolicy = "", agentRouting = false, checkSignIn = false },
+  { message, thread_id = "", files = [], replace_from = null, chat_mode = "", chat_engine = "", chat_model = "", latest_message_id = null, route = null, agentRevision = null, projectPolicy = "", agentRouting = false, nativeReview, checkSignIn = false },
   handlers = {},
 ) {
   const { onDesktopRequest, signal } = handlers;
@@ -682,12 +682,13 @@ export async function streamChat(
     }
     guard["X-Eva-Local-Desktop"] = "review";
   }
+  const checked = nativeReview === undefined ? guard : { ...guard, "X-Eva-Native-Preset": nativeReview };
   const headers = buildHeaders({ accept: "text/event-stream", hasBody: true,
     extra: route && agentRevision != null
-      ? { ...guard, "X-Eva-Agent": "active", "X-Eva-Agent-Revision": String(agentRevision),
+      ? { ...checked, "X-Eva-Agent": "active", "X-Eva-Agent-Revision": String(agentRevision),
           ...(agentRouting && !onDesktopRequest ? { "X-Eva-Agent-Routing": "reviewed" } : {}),
           ...(projectPolicy ? { "X-Eva-Project-Access": projectPolicy } : {}) }
-      : guard });
+      : checked });
   const reqBody = { message, thread_id, notices: "separate" };
   if (files.length) reqBody.files = files;
   if (replace_from != null) reqBody.replace_from = replace_from;
@@ -1661,10 +1662,10 @@ export function saveWorkPlugins(project_id, choices, expected) {
   });
 }
 
-export function createWorkSession(payload = {}) {
+export function createWorkSession(payload = {}, nativeReview) {
   return request("/api/local/work-sessions", {
     method: "POST",
-    headers: HERE,
+    headers: nativeReview === undefined ? HERE : { ...HERE, "X-Eva-Native-Preset": nativeReview },
     body: payload,
   });
 }

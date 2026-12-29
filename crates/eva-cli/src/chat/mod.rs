@@ -91,6 +91,8 @@ impl ChatArgs {
     fn needs_local(&self) -> Option<&'static str> {
         let c = &self.common;
         [
+            ("--preset", c.preset.is_some()),
+            ("--no-workers", c.no_workers),
             ("--server", c.server.is_some()),
             ("--window", c.window.is_some()),
             ("--provider", c.provider.is_some()),

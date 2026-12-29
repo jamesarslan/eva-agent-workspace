@@ -1053,7 +1053,18 @@ pub fn run_turn_recorded_with_options(
     let cancel = rec.cancel_flag();
     let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
     let named = opts.chat_model.take();
-    let db = match db.claim_turn_with_model(
+    let mut assignment = db.clone();
+    assignment.native_preset = None;
+    if engine == crate::config::ChatEngine::Harness
+        && opts.route.as_ref().and_then(|r| r.profile()).is_none()
+        && !named.as_deref().is_some_and(|s| s.starts_with("lane:"))
+        && db.model_routes.is_none()
+        && (opts.route.is_some() || matches!(crate::local::checked_provider_default(db, "eva"), Ok(None)))
+    {
+        assignment.native_preset = eva_helpers::presets::selected(&db.data_dir(), None)
+            .inspect_err(|why| rec.finish_failed(why))?;
+    }
+    let db = match assignment.claim_turn_with_model(
         dot_id, thread_id, rec.id(), user_text, opts.latest_message_id,
         engine, opts.route.as_ref(),
         crate::chat_route::ModelChoice::for_turn(
@@ -1068,7 +1079,8 @@ pub fn run_turn_recorded_with_options(
     };
     // A message that names no model gets the owner's default for this program and account.
     opts.chat_model = named.or_else(|| {
-        let first = cfg.ready_lanes().into_iter().find(|lane| lane.enabled).map(|lane| lane.id);
+        let first = db.native_preset.as_ref().map(|p| p.primary.clone())
+            .or_else(|| cfg.ready_lanes().into_iter().find(|lane| lane.enabled).map(|lane| lane.id));
         crate::local::menu::unnamed_choice(&db, engine, opts.route.as_ref().and_then(|r| r.profile()), first.as_deref())
     });
     let _chatting = db.learning.chat_started(dot_id, thread_id);

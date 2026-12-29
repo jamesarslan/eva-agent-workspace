@@ -49,6 +49,20 @@ pub(crate) struct Ask {
     pub(crate) model: Option<String>,
 }
 
+/// Bind each new folder separately so its own model still takes priority after a folder change.
+fn session_args(seed: &Seed, args: &HarnessCommonArgs, which: &Which, model: Option<&str>) -> Result<HarnessCommonArgs, String> {
+    let mut session = args.clone();
+    if *which == Which::New && model.is_none() && models::Chosen::of_args(args).is_none()
+        && (args.preset.is_some() || seed.last.here(&seed.folder).is_none())
+    {
+        if let Some((chosen, preset)) = models::preset_choice(&seed.data, args)? {
+            chosen.apply_to(&mut session);
+            session.folder_preset = Some(preset);
+        }
+    }
+    Ok(session)
+}
+
 pub(crate) fn run(ask: Ask, style: &Style) -> io::Result<ExitCode> {
     if let Err(why) = harness_cmd::check_args(&ask.args) {
         return emit_error(&why, false, 2);
@@ -62,6 +76,10 @@ pub(crate) fn run(ask: Ask, style: &Style) -> io::Result<ExitCode> {
         crate::out_line(&style.dim(&harness_cmd::opening_in_line(&folder)))?;
     }
     let seed = Seed::read(&Disk, &data, &settings_cmd::settings_path(), folder.clone());
+    let session_args = match session_args(&seed, &ask.args, &which, ask.model.as_deref()) {
+        Ok(args) => args,
+        Err(why) => return emit_error(&why, false, 2),
+    };
     // When the folder cannot be made, keeping the chat says so.
     let _ = eva_worklevel::begin(&data);
     let history = History::for_folder(&data.join("terminal"), &folder.to_string_lossy());
@@ -74,7 +92,7 @@ pub(crate) fn run(ask: Ask, style: &Style) -> io::Result<ExitCode> {
     let raw = RawMode::enter()?;
     let mut screen = Screen::new(TerminalKeys, io::stdout(), paint, editor);
     terminal::put_on(&mut screen, &wishes, &folder, true);
-    let mut side = FolderSide::new(seed, ask.args.clone(), which);
+    let mut side = FolderSide::new(seed, session_args, which);
     side.show(&mut screen);
     if screen.motion() != Motion::Words {
         screen.frame()?;
@@ -149,7 +167,11 @@ pub(crate) fn enter<K: Keys, W: Write>(screen: &mut Screen<K, W>, history: &Hist
         }
         let seed = Seed::read(&Disk, &data, &settings_cmd::settings_path(), folder.clone());
         let _ = eva_worklevel::begin(&data);
-        let mut side = FolderSide::new(seed, ask.args.clone(), which);
+        let session_args = match session_args(&seed, &ask.args, &which, ask.model.as_deref()) {
+            Ok(args) => args,
+            Err(why) => return screen.say(&why, Paint::bad),
+        };
+        let mut side = FolderSide::new(seed, session_args, which);
         side.show(screen);
         if screen.motion() != Motion::Words {
             screen.frame()?;

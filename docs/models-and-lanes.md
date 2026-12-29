@@ -4,6 +4,39 @@ For **OMP** or **FreeHand** with an OpenRouter Free account, see [Use a named ac
 
 Eva separates local model selection (`eva recommend`, `eva models`, `eva serve`, `eva endpoints` — see [Local models](local-models.md)) from how the background service `eva-d` routes chat and background work across one or more model backends (`eva-router` and `eva-turns`).
 
+## Native presets
+
+Choose **Models → Native presets** or run [`eva native`](commands.md#eva-native).
+A preset has two roles. The main model answers and handles any changes. The worker
+model investigates separate questions and reports back. Leave the worker blank
+to use the main model for both. Helpers can make additional model calls. A
+different worker can see the assignment and the files it reads.
+
+Save a name and choose **Use as default** to apply it on this computer. Saving
+alone leaves the current selection in place. Eva uses exact IDs for enabled,
+compatible model lanes in `eva.toml`. A missing model needs attention. Eva
+keeps the names and IDs in `native-presets.json` in the Eva data folder. The
+preset contains no keys, sign-ins, tools, approval settings or sandbox choices.
+
+![The daily-work preset shows the main model and its read-only worker before you choose Use as default](images/native-presets.png)
+
+| Where | When the default applies |
+| --- | --- |
+| Native Chat and tool-enabled Work | Automatic choices use the preset. An explicit account, model, or agent plan takes priority. Chat checks a change of destination before sending history. |
+| Terminal | A fresh connection without a saved folder choice uses the preset. Use `--preset NAME` for one run or `--no-workers` to work alone. |
+| Bots | Ordinary Native bot turns follow Chat. A paired text-only channel uses only the main model. |
+| Scheduled work | Custom Native routines without a pin use the preset. Unattended workers only read. Private steps cannot delegate. |
+
+Work sessions remember the preset and the order of the model lanes. If these
+change before a queued message runs or a session resumes, choose a specific
+model or start a new session. Eva compares lane IDs. Changing the server behind
+an existing ID keeps that ID, so use a new one when changing destinations.
+
+Eva offers helpers for independent questions when the mode and agent allow it.
+The main model can handle the entire request itself. A preset does not turn a
+text-only session into a tool session or switch another program to Eva Native.
+Classic and external runners keep their own configuration.
+
 ## Switching models during a folder chat
 
 When you use `/model` or `/login` to change provider or account, your next message can share earlier messages with the new destination. Eva warns you in the terminal when it detects this change. A message waiting for that choice goes back to the input line so you can decide. Use `/new` to start fresh. Some saved chats lack the details Eva needs to recognise the previous destination.

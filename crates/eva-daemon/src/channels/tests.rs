@@ -994,6 +994,75 @@ async fn shared_native_phone_chats_stream_only_text_through_the_selected_account
     server.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn phone_preset_selects_only_the_primary_and_never_redirects_history() {
+    use eva_helpers::presets::{update, Change, Preset};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, c) = setup(tmp.path());
+    let (base, calls) = crate::tests::spawn_scripted_openai_server(|path, _, _| {
+        let payload = if path == "/health" {
+            json!({"status":"ok"})
+        } else {
+            json!({"model":"lead","choices":[{"index":0,"message":{"role":"assistant",
+                "content":"Text reply."},"finish_reason":"stop"}]})
+        };
+        (StatusCode::OK, "application/json", payload.to_string())
+    }).await;
+    let cfg = Arc::make_mut(&mut h.st.cfg);
+    cfg.chat_engine = crate::config::ChatEngine::Harness;
+    cfg.agents.clear();
+    cfg.lanes = ["helper", "lead"].into_iter().map(|id| {
+        crate::tests::make_openai_lane(id, id, &format!("{base}/v1"), id, false)
+    }).collect();
+    let preset = Preset {
+        name: "daily".into(),
+        primary: "lead".into(),
+        worker: Some("helper".into()),
+    };
+    let data = h.st.db.data_dir();
+    update(&data, Change::Add { preset }, |_| Ok(())).unwrap();
+    update(&data, Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
+    let s = pair(&h, &c).await;
+    for (i, question) in ["First question", "Follow-up", "Keep this here"].into_iter().enumerate() {
+        if i == 2 {
+            update(&data, Change::Clear, |_| Ok(())).unwrap();
+        }
+        receive(&h, &s, direct(&tg(100 + i as i64, 1111, question)).unwrap()).await.unwrap();
+        eventually(|| s.lock().active.is_none()).await;
+        if i < 2 {
+            assert_eq!(c.last(), "Text reply.");
+        } else {
+            assert!(c.last().contains("/new"));
+        }
+    }
+    let log = calls.lock().unwrap().clone();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|request| request["model"] == "lead" && request.get("tools").is_none()));
+    assert!(log[1].to_string().contains("First question"));
+    // Even matching primary IDs do not put a pinned agent under the preset.
+    // Clearing that preset must leave the agent's text-only history intact.
+    let options = json!({"model": {"engine": "harness", "model": "lane:lead"}});
+    h.st.db.open_conn().unwrap().execute(
+        "INSERT OR REPLACE INTO agent_settings(dot_id,revision,profile_id,custom,archived,options)
+         VALUES('eva',1,'',0,0,?1)",
+        [options.to_string()],
+    ).unwrap();
+    update(&data, Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
+    for (i, question) in ["/new", "Agent question", "Still here?"].into_iter().enumerate() {
+        if i == 2 {
+            update(&data, Change::Clear, |_| Ok(())).unwrap();
+        }
+        receive(&h, &s, direct(&tg(110 + i as i64, 1111, question)).unwrap()).await.unwrap();
+        eventually(|| s.lock().active.is_none()).await;
+    }
+    let log = calls.lock().unwrap().clone();
+    assert_eq!(log.len(), 4);
+    assert!(log[3].to_string().contains("Agent question"));
+    assert!(!log[3].to_string().contains("First question"));
+    assert_eq!(log[3]["model"], "lead");
+    remove(&h, &s).await;
+}
+
 // Cross the real HTTP parser, router, turn recorder, project sampler and SQL store.
 // Only the two external dependencies (a chat platform and a model) are replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

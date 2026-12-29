@@ -44,6 +44,11 @@ export function splitCliModel(raw) {
   return { model: model === "thinking" ? "" : model, effort };
 }
 
+// A Native preset changes the models behind Automatic. Never send its name as a lane.
+export function nativePresetDetail(preset) {
+  return "Main " + preset.primary + " · Worker " + (preset.worker || preset.primary);
+}
+
 // The name of a model with the level that is a part of its text.
 export function modelAndLevel(raw) {
   const { model, effort } = splitCliModel(raw);

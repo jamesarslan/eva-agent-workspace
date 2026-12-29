@@ -1,5 +1,6 @@
 /* The Models page: one calm column. */
 .models-hub-view:has(> .models-page) { max-width: 52rem; }
+#models-native-presets .truncate { max-width: min(10rem, 32vw); color: var(--text-muted); }
 .models-page { display: grid; gap: var(--space-10); }
 .models-notices:empty { display: none; }
 .models-notices { margin-bottom: var(--space-6); }

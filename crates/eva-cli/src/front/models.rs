@@ -374,6 +374,20 @@ pub(crate) fn at_start(data: &Path, folder: &Path, last: &Last, args: &HarnessCo
     at_start_with(data, folder, last, args, signed_in)
 }
 
+pub(crate) fn preset_choice(data: &Path, args: &HarnessCommonArgs) -> Result<Option<(Chosen, eva_helpers::presets::Preset)>, String> {
+    let Some(preset) = eva_helpers::presets::selected(data, args.preset.as_deref())? else {
+        return Ok(None);
+    };
+    let (lanes, _) = crate::harness_cmd::load_resume_lanes(data)?;
+    let primary = crate::harness_cmd::preset_lane(&lanes, "primary", &preset.primary)?;
+    if !args.no_workers {
+        if let Some(worker) = preset.worker_for(&preset.primary) {
+            crate::harness_cmd::preset_lane(&lanes, "worker", worker)?;
+        }
+    }
+    Ok(Some((of_lane(primary), preset)))
+}
+
 fn at_start_with(data: &Path, folder: &Path, last: &Last, args: &HarnessCommonArgs, signed_in: bool) -> Option<(Chosen, bool)> {
     let asked = Chosen::of_args(args);
     let lanes = lanes(data);
@@ -416,8 +430,13 @@ fn at_start_with(data: &Path, folder: &Path, last: &Last, args: &HarnessCommonAr
         }
         Some(Chosen { effort: chosen.effort.clone(), ..on_google(lane, model).chosen })
     };
-    let place = last.here(folder).filter(there).cloned().and_then(reached)
-        .or_else(|| match super::preference::read(data) {
+    let here = last.here(folder).filter(there).cloned().and_then(reached);
+    let preset = if asked.is_none() && (args.preset.is_some() || here.is_none()) {
+        preset_choice(data, args).ok()?.map(|(chosen, _)| chosen)
+    } else {
+        None
+    };
+    let place = preset.or(here).or_else(|| match super::preference::read(data) {
             // A terminal choice is more specific than the provider shared with
             // non-interactive commands. A stale choice must never switch accounts.
             Ok(None) => settings().and_then(reached)
@@ -2413,6 +2432,21 @@ model = "vendor/harbour-large"
         assert_eq!(start(&last, here, &[]).lane, "home-1");
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(at_start(empty.path(), here, &Last::default(), &args(&[])), None);
+    }
+
+    #[test]
+    fn native_default_follows_folder_choice_and_precedes_the_terminal_default() {
+        let data = data(LANES);
+        let folder = Path::new("/home/user/demo-repo");
+        let mut last = Last::default();
+        let start = |last: &Last, options: &[&str]| at_start(data.path(), folder, last, &args(options)).unwrap().lane;
+        let catalog = r#"{"presets":[{"name":"coding","primary":"away","worker":"home-1"}],"active":"coding"}"#;
+        std::fs::write(data.path().join("native-presets.json"), catalog).unwrap();
+        assert_eq!(start(&last, &[]), "away");
+        assert_eq!(start(&last, &["--lane", "home-1"]), "home-1");
+        last.chose(folder, &Chosen { lane: "home-1".into(), ..Chosen::default() }, 1);
+        assert_eq!(start(&last, &[]), "home-1");
+        assert_eq!(start(&last, &["--preset", "coding"]), "away");
     }
 
     #[test]

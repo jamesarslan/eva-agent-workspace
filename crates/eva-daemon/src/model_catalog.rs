@@ -662,6 +662,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         })
     };
 
+    let native_preset = input.db.and_then(|db| eva_helpers::presets::selected(&db.data_dir(), None).ok().flatten());
     let resolve_native_lane = |pinned_preset: Option<&str>| -> Option<&eva_router::Lane> {
         let non_cli = effective_lanes.iter().filter(|l| {
             l.enabled
@@ -670,6 +671,9 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         });
         if let Some(lane_id) = pinned_preset.and_then(|p| p.strip_prefix("lane:")) {
             return non_cli.chain(&extra).find(|l| l.id == lane_id);
+        }
+        if let Some(p) = &native_preset {
+            return non_cli.into_iter().find(|l| l.id == p.primary);
         }
         let only_first = input.cfg.only_first_answers();
         non_cli

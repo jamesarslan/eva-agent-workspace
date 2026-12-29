@@ -1,5 +1,5 @@
 // The model button of the message box: what the next message uses, in the words of the model menu.
-import { CLI_MODEL_AGENTS, hostSignIn, modelAndLevel, modelName, splitCliModel } from "./chat-model-picker.js";
+import { CLI_MODEL_AGENTS, hostSignIn, modelAndLevel, modelName, nativePresetDetail, splitCliModel } from "./chat-model-picker.js";
 import { modelMenu } from "./model-menu.js";
 import { menuView, ompChatDefault, withLevel } from "./model-store.js";
 
@@ -32,7 +32,15 @@ export function chatModelButton({ engine, profile, selector, agent, lanes, first
     fallback = lane ? { name: laneName(lane), title: lane.model || lane.id, effort, default_effort: lane.default_thinking || lane.own_thinking,
       own_effort: !lane.default_thinking, efforts: lane.thinking_levels }
       : { name: base ? "Model unavailable" : "" };
-    if (first && lanes.length > 1) extra.push({
+    const preset = !connection && report?.active_native_preset;
+    if (preset) {
+      const detail = nativePresetDetail(preset);
+      extra.push({
+        name: "Native preset · " + preset.name, detail, active: !base, onPick: pick(""),
+        shown: { ...fallback, name: (first ? laneName(first) : "Model unavailable") + " · " + preset.name, title: detail },
+        uses: { engine, profile: "", model: "lane:" + preset.primary }, onLevel: name => pick(name && "thinking:" + name)(),
+      });
+    } else if (first && lanes.length > 1) extra.push({
       name: "Automatic", detail: laneName(first) + " answers. If it cannot, the next one takes over.", active: !base, shown: fallback, onPick: pick(""),
       // Another level keeps the order.
       uses: { engine, profile: "", model: "lane:" + first.id }, onLevel: (name) => pick(name && "thinking:" + name)(),

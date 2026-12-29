@@ -114,12 +114,60 @@ fn work_lanes_for_preset(cfg: &EvaConfig, preset: &str) -> Result<Vec<Lane>, Str
 pub(crate) const NATIVE_CHAT_DEFAULT: &str = "agent-default";
 
 pub(crate) fn native_chat_default_lanes(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Lane>, String> {
-    let lanes = crate::local::native_agent_lanes(cfg, db);
-    if lanes.iter().any(|lane| lane.enabled && lane.matches_purpose(ModelPurpose::Reasoning)) {
-        Ok(lanes)
+    native_lineup(cfg, db, NATIVE_CHAT_DEFAULT).map(|(lanes, _)| lanes)
+}
+
+const NATIVE_CHANGED: &str = "The Native models for this session changed. Choose a specific model or start a new session before continuing.";
+
+/// Resolve the primary and its helper once. The older text-only Work default
+/// honors a selected API account, while Agent default always excludes it.
+fn native_lineup(cfg: &EvaConfig, db: &EvaDb, choice: &str) -> Result<(Vec<Lane>, Option<eva_helpers::presets::Preset>), String> {
+    if choice != NATIVE_CHAT_DEFAULT {
+        if let Some(account) = crate::local::checked_provider_default(db, "eva")? {
+            let lane = crate::local::shared_provider_to_lane(db, &account).ok_or(NATIVE_CHANGED)?;
+            return Ok((vec![lane], None));
+        }
+    }
+    let mut lanes = crate::local::native_agent_lanes(cfg, db);
+    let preset = crate::agent_spaces::routes::apply_preset(cfg, db, &mut lanes)?;
+    if choice != NATIVE_CHAT_DEFAULT || lanes.iter().any(|lane| lane.enabled && lane.matches_purpose(ModelPurpose::Reasoning)) {
+        Ok((lanes, preset))
     } else {
         Err("Eva Native’s Chat default is unavailable for Work. Choose a model before starting.".into())
     }
+}
+
+/// Store only routing IDs, never a lane's credentials. Include the ordinary
+/// order even with no preset so later activation cannot redirect a queue.
+fn native_snapshot(lanes: &[Lane], preset: Option<&eva_helpers::presets::Preset>) -> String {
+    let order: Vec<_> = lanes.iter().map(|lane| &lane.id).collect();
+    json!([preset, order]).to_string()
+}
+
+/// Check the same resolved lanes that will receive the data. A session from
+/// before presets may keep its old order but may never adopt a new preset.
+fn session_lineup(
+    cfg: &EvaConfig, db: &EvaDb, id: &str, choice: &str, tools: bool,
+) -> Result<(Vec<Lane>, Option<eva_helpers::presets::Preset>), String> {
+    if choice.starts_with("lane:") {
+        let lanes = if tools { native_tool_lanes(cfg, db, choice)? } else { work_lanes_for_preset_with_db(cfg, db, choice)? };
+        return Ok((lanes, None));
+    }
+    if tools && choice != NATIVE_CHAT_DEFAULT {
+        return Err(native::REVIEW.into());
+    }
+    let (mut lanes, preset) = native_lineup(cfg, db, choice)?;
+    let saved: String = db.open_conn()?.query_row(
+        "SELECT native_route FROM work_sessions WHERE id=?1", [id], |r| r.get(0),
+    ).map_err(|_| NATIVE_CHANGED.to_string())?;
+    if !(saved.is_empty() && preset.is_none()) && saved != native_snapshot(&lanes, preset.as_ref()) {
+        return Err(NATIVE_CHANGED.into());
+    }
+    if tools {
+        lanes.retain(native_tool_lane);
+        if lanes.is_empty() { return Err(native::REVIEW.into()); }
+    }
+    Ok((lanes, preset))
 }
 
 pub(crate) fn native_tool_lane(lane: &Lane) -> bool {
@@ -157,11 +205,8 @@ fn work_lanes_for_preset_with_db(
     db: &EvaDb,
     preset: &str,
 ) -> Result<Vec<Lane>, String> {
-    if preset == NATIVE_CHAT_DEFAULT {
-        return native_chat_default_lanes(cfg, db);
-    }
     let Some(id) = preset.strip_prefix("lane:") else {
-        return Ok(crate::local::native_lanes(cfg, db));
+        return native_lineup(cfg, db, preset).map(|(lanes, _)| lanes);
     };
     let base = id.split('/').next().unwrap_or(id);
     if eva_turns::plan::id(base).is_some() || eva_plugins::profiles::valid_id(base) {
@@ -798,6 +843,9 @@ pub struct HandoffRequest {
 /// Request parameters for creating a Work Session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateWorkSessionRequest {
+    /// The automatic choice shown in the browser, including no active preset.
+    #[serde(skip)]
+    pub(crate) reviewed_native_preset: Option<Option<eva_helpers::presets::Preset>>,
     #[serde(default)]
     pub assignment: Option<assignment::Assignment>,
     /// Per-launch confirmation that a named agent's instructions may go to OMP.
@@ -1066,6 +1114,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("SQLite work_sessions schema failed: {e}"))?;
     assignment::schema(conn)?;
     goal::schema(conn)?;
+    if conn.prepare("SELECT native_route FROM work_sessions LIMIT 0").is_err() {
+        conn.execute("ALTER TABLE work_sessions ADD COLUMN native_route TEXT NOT NULL DEFAULT ''", [])
+            .map_err(|e|format!("Could not store Work model choices: {e}"))?;
+    }
     if conn.prepare("SELECT native_identity FROM work_sessions LIMIT 0").is_err() {
         conn.execute("ALTER TABLE work_sessions ADD COLUMN native_identity TEXT NOT NULL DEFAULT ''", [])
             .map_err(|e|format!("Could not store Work folder identities: {e}"))?;
@@ -3641,10 +3693,33 @@ impl WorkSessionManager {
                 preset = format!("lane:{}", rec.id);
             }
         }
-        if harness == HarnessKind::Eva && (preset == NATIVE_CHAT_DEFAULT || preset.starts_with("lane:")) {
-            work_lanes_for_preset_with_db(&self.cfg, &self.db, &preset)
-                .map_err(|msg| WorkSessionError::bad_request("model_unavailable", msg))?;
-        }
+        let mut model_connection = req
+            .model_connection
+            .clone()
+            .or_else(|| {
+                saved_profile
+                    .as_ref()
+                    .filter(|p| p.harness == harness.as_str())
+                    .map(|p| p.model_connection.clone())
+            })
+            .or_else(|| default_provider.filter(|_| harness != HarnessKind::Eva).map(|p| p.connection_id()))
+            .unwrap_or_default();
+        let mut native_route = String::new();
+        let native_models = if harness == HarnessKind::Eva && model_connection.is_empty() {
+            let unavailable = |msg| WorkSessionError::bad_request("model_unavailable", msg);
+            if preset.starts_with("lane:") {
+                work_lanes_for_preset_with_db(&self.cfg, &self.db, &preset).map_err(unavailable)?
+            } else {
+                let (lanes, active) = native_lineup(&self.cfg, &self.db, &preset).map_err(unavailable)?;
+                if req.reviewed_native_preset.as_ref().is_some_and(|shown| shown != &active) {
+                    return Err(WorkSessionError::conflict("model_changed", NATIVE_CHANGED));
+                }
+                native_route = native_snapshot(&lanes, active.as_ref());
+                lanes
+            }
+        } else {
+            Vec::new()
+        };
 
         let requested = req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let session_only = req.session_only || requested == Some(OMP_SESSION_TRUST);
@@ -3680,15 +3755,8 @@ impl WorkSessionManager {
                 }),
         };
         let judged = match harness {
-            HarnessKind::Eva => {
-                let lanes = work_lanes_for_preset_with_db(&self.cfg, &self.db, &preset).unwrap_or_default();
-                lanes.first().map(crate::second_look::working)
-            }
-            HarnessKind::Omp => {
-                let saved = saved_profile.as_ref().filter(|p| p.harness == harness.as_str()).map(|p| p.model_connection.clone());
-                let connection = req.model_connection.clone().or(saved).or_else(|| default_provider.as_ref().map(|p| p.connection_id())).unwrap_or_default();
-                Some(crate::second_look::working_omp(&self.db, &connection, req.agent_model.as_deref().unwrap_or_default()))
-            }
+            HarnessKind::Eva => native_models.first().map(crate::second_look::working),
+            HarnessKind::Omp => Some(crate::second_look::working_omp(&self.db, &model_connection, req.agent_model.as_deref().unwrap_or_default())),
             _ => None,
         }
         .filter(|_| trust_mode == TrustMode::ExperiencedEngineer && req.allow_everything.0.is_none());
@@ -3720,17 +3788,6 @@ impl WorkSessionManager {
             .or_else(|| saved_profile.as_ref().map(|p| p.worktree))
             .unwrap_or(false);
 
-        let mut model_connection = req
-            .model_connection
-            .clone()
-            .or_else(|| {
-                saved_profile
-                    .as_ref()
-                    .filter(|p| p.harness == harness.as_str())
-                    .map(|p| p.model_connection.clone())
-            })
-            .or_else(|| default_provider.filter(|_| harness != HarnessKind::Eva).map(|p| p.connection_id()))
-            .unwrap_or_default();
         if req.omp_role && req.assignment.is_none(){
             return Err(WorkSessionError::bad_request("missing_role","Choose the named agent in Plan work."));
         }
@@ -3760,8 +3817,9 @@ impl WorkSessionManager {
                     }
                 }
             }
-            native_tool_lanes(&self.cfg, &self.db, &preset)
-                .map_err(|m| WorkSessionError::bad_request("native_tools_unavailable", m))?;
+            if !native_models.iter().any(native_tool_lane) {
+                return Err(WorkSessionError::bad_request("native_tools_unavailable", native::REVIEW));
+            }
             native::check_folder(&base_cwd).map_err(|m|WorkSessionError::bad_request("folder_changed",m))?;
         }
         if harness == HarnessKind::Omp && model_connection.is_empty() {
@@ -3923,9 +3981,8 @@ impl WorkSessionManager {
         {
             let failed = |e: rusqlite::Error| WorkSessionError::Internal(format!("Failed saving work session: {e}"));
             // A page and a terminal show the model before its first answer.
-            let first = (harness == HarnessKind::Eva && preset.starts_with("lane:"))
-                .then(|| work_lanes_for_preset_with_db(&self.cfg, &self.db, &preset).ok()).flatten();
-            let current_model = first.and_then(|lanes| lanes.first().map(|lane| crate::local::menu::called::model_name(&self.db, lane))).unwrap_or_default();
+            let current_model = native_models.first().filter(|_| preset.starts_with("lane:"))
+                .map(|lane| crate::local::menu::called::model_name(&self.db, lane)).unwrap_or_default();
             let mut conn = self.db.open_conn().map_err(WorkSessionError::Internal)?;
             // Asked again together with the new row, because the same request may have come twice.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
@@ -3934,8 +3991,8 @@ impl WorkSessionManager {
                 "INSERT INTO work_sessions
                     (id, project_id, project_name, cwd, harness, preset, trust_mode, advisor, worktree,
                      sandbox_enabled, sandbox_backend, status, harness_session_id, title, last_error,
-                     created_at, updated_at, ended_at, model_connection, model_override, model_effort, native_tools, native_identity, launch_ticket, assigned_agent, assigned_revision, current_model, assigned_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, COALESCE((SELECT name FROM dots WHERE id=?21),''))",
+                     created_at, updated_at, ended_at, model_connection, model_override, model_effort, native_tools, native_identity, launch_ticket, assigned_agent, assigned_revision, current_model, assigned_name, native_route)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, COALESCE((SELECT name FROM dots WHERE id=?21),''), ?24)",
                 params![
                     id,
                     project_id,
@@ -3960,6 +4017,7 @@ impl WorkSessionManager {
                     req.assignment.as_ref().map(|a|a.agent_id.as_str()).unwrap_or_default(),
                     req.assignment.as_ref().map(|a|a.revision).unwrap_or_default(),
                     current_model,
+                    native_route,
                 ],
             )
             .map_err(failed)?;
@@ -4613,11 +4671,10 @@ impl WorkSessionManager {
                 self.start_acp_driver(live, bin, old.as_deref(), None).await
             }
             HarnessKind::Eva => {
-                if resuming && (live.preset == NATIVE_CHAT_DEFAULT || live.preset.starts_with("lane:")) {
-                    work_lanes_for_preset_with_db(&self.cfg, &self.db, &live.preset)?;
+                if live.model_connection.is_empty() && (resuming || live.native_tools || !live.preset.starts_with("lane:")) {
+                    session_lineup(&self.cfg, &self.db, &live.id, &live.preset, live.native_tools)?;
                 }
                 if live.native_tools {
-                    native_tool_lanes(&self.cfg, &self.db, &live.preset)?;
                     native::check_project(live)?;
                 }
                 self.start_eva_fallback_driver(live).await;
@@ -5458,8 +5515,7 @@ impl WorkSessionManager {
                 // Recheck because models may have been switched off mid-session.
                 let choice = session.choice();
                 let preset = choice.preset.as_str();
-                let lanes = work_lanes_for_preset_with_db(&cfg, &db, preset)
-                    .map(|lanes| choice.with_chosen_effort(lanes));
+                let route = session_lineup(&cfg, &db, &session.id, preset, false);
                 let pinned = preset == NATIVE_CHAT_DEFAULT || preset.starts_with("lane:");
                 let prompt = queued.message.clone();
                 let cwd_display = session.cwd.display().to_string();
@@ -5468,7 +5524,9 @@ impl WorkSessionManager {
                 let sys = "You are Eva. Answer clearly and concisely. You only have the current message, with no file or tool access.";
 
                 let reply_fut = tokio::task::spawn_blocking(move || {
-                    let lanes = lanes?;
+                    let (lanes, active) = route?;
+                    let pinned = pinned || active.is_some();
+                    let lanes = choice.with_chosen_effort(lanes);
                     if lanes.is_empty() {
                         Ok((
                             format!("Received in {}: {}", cwd_display, prompt),
@@ -5693,6 +5751,13 @@ impl WorkSessionManager {
         };
         if norm_mode == "guide" && !live.native_tools {
             return Err(WorkSessionError::bad_request("invalid_mode", "This agent cannot take a message between steps. Queue it instead."));
+        }
+        if live.harness == HarnessKind::Eva && live.model_connection.is_empty() {
+            let choice = live.choice();
+            if !choice.preset.starts_with("lane:") {
+                session_lineup(&self.cfg, &self.db, &live.id, &choice.preset, live.native_tools)
+                    .map_err(|why| WorkSessionError::conflict("model_changed", why))?;
+            }
         }
         if let Some(limits) = persistent {
             live.check_goal(msg, limits)?;

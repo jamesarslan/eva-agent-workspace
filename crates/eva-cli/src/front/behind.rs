@@ -229,8 +229,9 @@ fn look(wanted: Wanted) -> Result<Engine, String> {
             harness.register_tool(Box::new(super::helpers::WebTool { tool, asking: Arc::clone(&asking) }));
         }
     }
-    // Folder chat always offers helpers; the live per-turn tool replaces this placeholder on each turn.
-    harness.register_tool(Box::new(super::helpers::idle_task_tool(&args, settings.clone(), Arc::clone(&asking))));
+    if !args.no_workers {
+        harness.register_tool(Box::new(super::helpers::idle_task_tool(&args, settings.clone(), Arc::clone(&asking))));
+    }
     protect_eva(true);
     // The mode counts here, and an answer does not wait until it is known who started this program.
     let check = asking.last_check();

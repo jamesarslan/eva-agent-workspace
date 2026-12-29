@@ -76,6 +76,7 @@ pub(crate) fn changes_eva(command: &Command, new_here: bool) -> bool {
             action,
             None | Some(RoutinesAction::List | RoutinesAction::Show { .. } | RoutinesAction::Runs { .. } | RoutinesAction::Run { .. } | RoutinesAction::Stop { .. })
         ),
+        Command::Native { action } => !matches!(action, None | Some(crate::native_cmd::Action::List)),
         Command::Judge(args) => args.action.as_ref().is_some_and(crate::judge_cmd::JudgeAction::changes),
         Command::Trust(args) => args.action.as_ref().is_some_and(crate::trust_cmd::TrustAction::changes),
         // These say no themselves, in words of their own.
@@ -189,7 +190,7 @@ mod tests {
             }
             free.extend(group.get_subcommands().map(|act| format!("{name} {}", act.get_name())).filter(|line| !asks_in_code(&format!("eva {line} demo"))));
         }
-        let expected = "try, packs list, packs show, packs plan, service status, service logs, open, phone status, judge last, trust show, trust list, doctor, hardware, \
+        let expected = "try, packs list, packs show, packs plan, service status, service logs, open, phone status, native list, judge last, trust show, trust list, doctor, hardware, \
             engines list, engines plan, engines check-updates, factory list, factory show, factory runs, import list, models list, models menu, \
             serve status, serve logs, chatgpt list, chatgpt models, lanes list, kits, templates, plugins list, plugins catalogue, plugins tools, plugins test, \
             batteries show, batteries try, sculta, freehand status, hook, history, machines list, machines check, machines forwards, machines agents, endpoints, recommend, \
@@ -198,6 +199,10 @@ mod tests {
             look, voice measure, update, usage, version";
         assert_eq!(free.join(", "), expected);
         // Starting another run from a script needs a question. A pack named run does not.
+        for action in ["add example --primary main", "use example", "clear", "remove example"] {
+            let cmd = format!("eva native {action}");
+            assert!(changes(&cmd) && asks_in_code(&cmd), "{cmd}");
+        }
         assert!(asks_in_code("eva run demo"));
         assert!(asks_in_code("eva run --yolo demo"));
         assert!(!asks_in_code("eva packs show run"));

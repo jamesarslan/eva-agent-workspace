@@ -1209,6 +1209,10 @@ async fn api_chat_dot_stream(
     db.replace_from = body.replace_from;
     db.reviewed_agent_revision = headers.get("x-eva-agent-revision")
         .map(|v| v.to_str().ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1));
+    db.reviewed_native_preset = match agent_spaces::routes::reviewed_preset(&headers) {
+        Ok(preset) => preset,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error":msg,"code":"chat_route"}))).into_response(),
+    };
     db.mentions = desktop.is_none();
     db.direct_chat = routed.is_some() && desktop.is_none() && query.is_none()
         && headers.get("x-eva-agent").is_some_and(|s|s=="active")
@@ -1227,7 +1231,7 @@ async fn api_chat_dot_stream(
             return (StatusCode::BAD_REQUEST, Json(json!({"error":"Review these models in Eva Native Chat.","code":"chat_route"}))).into_response();
         }
         let profile=route.as_ref().and_then(chat_route::Route::profile);
-        match agent_spaces::routes::prepare(&st,&db,&dot_id,profile,chat_model.as_deref(),harness_chat::wants_workers(&user_text)).await{
+        match agent_spaces::routes::prepare(&st,&db,&dot_id,profile,chat_model.as_deref()).await{
             Ok(plan)=>db.model_routes=Some(Arc::new(plan)),
             Err(msg)=>return (StatusCode::CONFLICT,Json(json!({"error":msg,"code":"chat_route"}))).into_response(),
         }
@@ -2973,6 +2977,7 @@ mod tests {
             route_engine: None,
             route_profile: None,
             route_model: None,
+            route_target: None,
             route_plugins: None,
             route_native: None,
             route_plugins_reset: false,
