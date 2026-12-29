@@ -554,26 +554,33 @@ body:not(.keyboard-open) .chat-view.is-start .chat-composer-wrap { position: sta
 }
 /* They keep their place while a draft is written, so the message box does not jump. */
 .chat-view:has(.chat-input:not(:placeholder-shown)) .chat-prompts { visibility: hidden; }
-.chat-prompts-title { align-self: center; color: var(--text-muted); font-size: var(--text-sm); }
-.chat-prompt-btn {
+.chat-prompt-btn, .chat-start-tools {
   min-height: 38px;
   padding: var(--space-2) var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
   color: var(--text-muted);
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   cursor: pointer;
 }
-.chat-prompt-btn:hover { background: var(--surface-hover); color: var(--text); }
+.chat-start-tools {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--accent);
+}
+.chat-start-tools .icon { width: 16px; height: 16px; flex: none; }
+.chat-prompts button:hover { background: var(--surface-hover); color: var(--text); }
 @media (max-width: 719px) {
-  .chat-prompt-btn { min-height: 44px; }
+  .chat-prompts button { min-height: 44px; background: var(--surface-hover); }
 }
 @media (max-width: 430px) {
   .chat-prompts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .chat-prompts-title { grid-column: 1 / -1; }
-  .chat-prompt-btn { padding-inline: var(--space-3); border-radius: var(--radius-lg); line-height: 1.25; }
+  .chat-prompts button { padding-inline: var(--space-3); line-height: 1.25; }
+  .chat-prompts button:last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
 
 /* Messages */

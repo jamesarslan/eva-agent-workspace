@@ -535,6 +535,7 @@ impl Facts {
                 return None;
             }
             let id = format!("host:{agent}");
+            let acp = eva_acp::Program::parse(agent).is_some();
             let native = option["native"] == true;
             let engine = if native { "harness" } else { agent };
             let saved = self.list(&id);
@@ -563,11 +564,11 @@ impl Facts {
                     },
                     found: !used,
                     // Eva starts a vendor's tool only after a person used this sign-in here.
-                    stale: used && agent != "claude" && sign_in != "signed_out" && self.now - saved.listed_at > STALE,
+                    stale: !acp && used && agent != "claude" && sign_in != "signed_out" && self.now - saved.listed_at > STALE,
                     listed_at: saved.listed_at,
                     problem: saved.problem.clone(),
-                    can_refresh: true,
-                    can_add: agent != "agy",
+                    can_refresh: !acp,
+                    can_add: !acp && agent != "agy",
                     models,
                     id,
                     ..Default::default()
@@ -576,7 +577,8 @@ impl Facts {
                 make,
             ))
         };
-        ["codex", "claude", "agy"].into_iter().filter_map(row).collect()
+        ["codex", "claude", "agy"].into_iter()
+            .chain(eva_acp::Program::ALL.map(eva_acp::Program::id)).filter_map(row).collect()
     }
 
     fn google_account(&self) -> Option<Account> {
@@ -780,6 +782,7 @@ fn omp_list(omp: &OmpCapabilities) -> Vec<Listed> {
 
 fn known_engine(agent: &str) -> Option<&'static str> {
     ["codex", "claude", "agy", "pi", "omp", "freehand"].into_iter().find(|known| *known == agent)
+        .or_else(|| eva_acp::Program::parse(agent).map(eva_acp::Program::id))
 }
 
 /// What people call the thing they pay for.
@@ -790,6 +793,7 @@ fn plan(agent: &str, billing: &str) -> (&'static str, String) {
         "agy" => ("antigravity", "Google AI plan".into()),
         "pi" => ("pi", billing.into()),
         "omp" => ("omp", billing.into()),
+        _ if eva_acp::Program::parse(agent).is_some() => ("program", engine_label(agent).into()),
         _ => ("plan", billing.into()),
     }
 }
@@ -797,7 +801,7 @@ fn plan(agent: &str, billing: &str) -> (&'static str, String) {
 /// A model of a sign-in in the vendor's own program. An empty profile is the program's own sign-in.
 fn vendor_route(agent: &str, profile: &str, model: &str) -> Route {
     let work = match agent {
-        "codex" | "claude" => WorkRoute {
+        _ if matches!(agent, "codex" | "claude") || eva_acp::Program::parse(agent).is_some() => WorkRoute {
             harness: agent.into(),
             preset: "default".into(),
             model_connection: profile.into(),

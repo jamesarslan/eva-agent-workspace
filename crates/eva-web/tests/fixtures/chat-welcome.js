@@ -19,7 +19,7 @@
 
   const seen = new Map();
   for (const [id, name, heading] of [
-    ["eva", "Eva", "What do you want done?"],
+    ["eva", "Eva", "What are we working on?"],
     ["scout", "Scout", "What should Scout do?"],
     ["builder", "Builder", "What should Builder do?"],
   ]) {
@@ -35,6 +35,14 @@
     const lines = q(".chat-empty").innerText.split("\n").map((l) => l.trim()).filter(Boolean);
     check(new Set(lines).size === lines.length, "the same line twice: " + lines);
     check(document.documentElement.scrollWidth <= innerWidth, "page wider than the screen");
+    if (id === "eva") {
+      await wait(() => q(".chat-start-tools"), "tools for this chat");
+      q(".chat-start-tools").click();
+      await wait(() => q("#chat-plugins[open] [data-tool-group=skills]"), "skills in this chat");
+      q("#chat-plugins button").click();
+      await wait(() => !q("#chat-plugins[open]"), "back to the draft");
+      check(!q("#chat-input").value && !sent, "reviewing tools changed or sent the draft");
+    }
   }
 
   // A question fills the message box and waits for the person.

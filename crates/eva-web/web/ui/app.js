@@ -1776,6 +1776,8 @@ function updateSettingsFileBanner() {
   banner.hidden = !message || state.needsSignIn;
 }
 
+const turboNoticeKey = "eva.hideTurbo." + (visiting || "home");
+let turboNoticeClosed = false;
 function updateWorkLevelBanner(level = state.workLevel?.level) {
   const banner = $("work-level-banner");
   if (!banner) return;
@@ -1785,7 +1787,11 @@ function updateWorkLevelBanner(level = state.workLevel?.level) {
   if (trialPage && isTurbo && banner.hidden) {
     banner.querySelector("span").textContent = "This trial is in Turbo. Workers can change or delete files without asking. Work sessions and agents may still ask.";
   }
-  banner.hidden = !isTurbo;
+  if (level && level !== "turbo") {
+    turboNoticeClosed = false;
+    if (readStorage(turboNoticeKey)) writeStorage(turboNoticeKey, "");
+  }
+  banner.hidden = !isTurbo || turboNoticeClosed || readStorage(turboNoticeKey) === "1";
 }
 
 function workLevelViewProps() {
@@ -4445,7 +4451,7 @@ function mountChatWorkspace(viewHost, destination) {
     openTerminal:openPanelTerminal,
     planWork:()=>planChatWork(state.chatDraft,destination.project),
     stagePreview:text=>stageRemoteExcerpt(text,key,session,""),
-    all:state.agentSettings,dots:state.dots,onChoose:selectChatDot,openChat:openChatThread,
+    all:state.agentSettings,dots:state.dots,onChoose:id=>startNewChat(undefined,id),openChat:openChatThread,
     busy:Boolean(state.chatCreatingThread || state.chatStreaming),
     chat:{thread,canGrant:!reason,reason,full,means,approval,
       asking,
@@ -6118,17 +6124,18 @@ async function openChatTask(rawText, project, rendered) {
     }
     const text = protectedDraftText(draft.trim());
     state.chatSendIssue = "";
-    const ompPresetOverride =
-      match.harness === "omp" && !match.model_connection && state.chatOmpModel
-        ? { sourceProfile: { ...match.sourceProfile, preset: state.chatOmpModel } }
-        : {};
+    if (match.harness === "omp" && !match.model_connection && state.chatOmpModel) {
+      match.sourceProfile.preset = state.chatOmpModel;
+    } else if (CLI_MODEL_AGENTS.includes(match.harness) && refreshed.selector) {
+      match.sourceProfile.agent_model = refreshed.selector;
+    }
     const allowEverything = refreshed.accessOptions && chatAsking().isOff()
       ? boxesFor(chatAsking().state)
       : refreshed.accessOptions && refreshed.projectPolicy === "full"
         ? { in_my_name: false, deletes: false }
         : null;
     prepareWorkLaunch(folder.id, text, {
-      ...match, ...ompPresetOverride, fromChat: true, allowEverything, chatPlugins: Boolean(refreshed.plugins?.length), files,
+      ...match, fromChat: true, allowEverything, chatPlugins: Boolean(refreshed.plugins?.length), files,
       onStarted: sent => {
         if (sent !== text || draft.trim() !== text || !current()) return;
         state.chatDraft = "";
@@ -12194,6 +12201,13 @@ function wireShellControls() {
   }
 
   const workLevelBannerLink = $("work-level-banner-link");
+  $("work-level-banner")?.addEventListener("click", event => {
+    const dismiss = event.target.closest("[data-hide-turbo]");
+    if (!dismiss) return;
+    turboNoticeClosed = true;
+    if (dismiss.dataset.hideTurbo === "remember") writeStorage(turboNoticeKey, "1");
+    updateWorkLevelBanner();
+  });
   if (workLevelBannerLink) {
     workLevelBannerLink.addEventListener("click", (ev) => {
       ev.preventDefault();

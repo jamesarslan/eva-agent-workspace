@@ -155,7 +155,7 @@ export function modelMenu(config) {
       shown && el("span", { class: "model-trigger-effort" }, parts[0], parts[1] && el("span", { text: parts[1] })),
       persists && icon("infinite"),
       el("span", { class: "custom-select-chevron" }, icon("chevron")));
-    trigger.title = title + (known ? " · " + found.account.name : "");
+    trigger.title = title + (known ? " · " + found.account.name : "") + (parts[1] ? " · " + shown : "");
     trigger.setAttribute("aria-label", (config.label || "Model and effort") + ": " + [name, shown, persists && "Persistent"].filter(Boolean).join(" · "));
   };
   paint();

@@ -1098,6 +1098,8 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       issues.push("the Work launcher and the Turbo warning disagree");
     }
     turboDlg.close();
+    levelBanner.querySelector('[data-hide-turbo="remember"]').click();
+    if (!levelBanner.hidden || localStorage.getItem("eva.hideTurbo.home") !== "1") issues.push("Turbo dismissal was not saved");
 
     // Lower the safety level: only Strict stays selectable, the others say why.
     await fetch("/api/local/work-level", {
@@ -1116,6 +1118,7 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     );
     if (textOf("#work-launch-level") !== "Level: Safe") issues.push("launcher kept the old level after lowering");
     if (!levelBanner?.hidden) issues.push("stale Turbo warning after lowering");
+    if (localStorage.getItem("eva.hideTurbo.home")) issues.push("Turbo dismissal survived a change of level");
     const access = safeDlg.querySelector(".work-access");
     if (!access || access.open || !access.querySelector("summary")?.innerText.includes("Ask for everything")) {
       issues.push("access should summarize the saved level before opening");

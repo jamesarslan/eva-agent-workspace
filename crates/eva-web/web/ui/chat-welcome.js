@@ -2,6 +2,7 @@
 // An example goes into the message box, where the person finishes it. It is never sent by itself.
 
 import { el } from "./dom.js";
+import { icon } from "./components.js";
 
 const GENERAL = [
   ["Explain something", "Explain this in plain words, with one example: "],
@@ -12,10 +13,9 @@ const GENERAL = [
 
 // These need the abilities that Eva's own engine gives the main agent.
 const MAIN = [
-  ["Write a message", "Write a short, friendly message: I cannot come on Friday and ask for another day."],
-  ["Plan something", "Plan a dinner for six people with two dishes. What can I prepare the day before?"],
-  ["Check a page every morning", "Look at this web page every morning at 8 and tell me what changed: "],
-  ["Explain something", "Explain this in plain words, with one example: "],
+  ["Summarize notes", "Pull out the decisions, open questions and next steps from these notes:\n\n"],
+  ["Draft a reply", "Draft a short reply to this message. Leave it here for me to review:\n\n"],
+  ["Watch a page", "Check this page every morning at 8 and tell me only when something changes: "],
 ];
 
 const PROJECT = [
@@ -64,16 +64,15 @@ export function exampleQuestions(agent, { native = false, readsProject = false }
 
 /** The greeting in one line. `setup` is an optional row below it, for a first visit. */
 export function emptyChat({ agent, project = "", setup = null }) {
-  const title = "What " + (isMain(agent) ? "do you want done" : "should " + agent.name + " do") + (project ? " in " + project : "") + "?";
+  const title = (isMain(agent) ? "What are we working on" : "What should " + agent.name + " do") + (project ? " in " + project : "") + "?";
   return el("section", { class: "chat-empty", id: setup ? "chat-welcome" : null },
     el("h2", { class: "chat-empty-title", text: title }),
     setup);
 }
 
 /** One button per question. They step aside while the message box holds a draft. */
-export function examplePicker(questions, input) {
+export function examplePicker(questions, input, tools = null) {
   return el("div", { class: "chat-prompts", attrs: { role: "group", "aria-label": "Examples to start with" } },
-    el("span", { class: "chat-prompts-title", text: "For example" }),
     questions.map(([label, text]) => el("button", {
       class: "chat-prompt-btn", type: "button", text: label, attrs: { title: text.trim() },
       on: { click: () => {
@@ -83,5 +82,9 @@ export function examplePicker(questions, input) {
         input.focus();
         input.setSelectionRange(text.length, text.length);
       } },
-    })));
+    })),
+    tools?.skills && el("button", {
+      class: "chat-start-tools", type: "button", attrs: { "aria-haspopup": "dialog", title: "Choose apps, MCP servers and skills for this chat" },
+      on: { click: tools.all },
+    }, icon("plugins"), "Apps & skills"));
 }

@@ -5,6 +5,12 @@ const is = (list, overview) => wait(() => document.body.dataset.rail === list &&
   .catch((error) => { throw new Error(`${error.message}, now ${document.body.dataset.rail} and ${host.dataset.overview} in ${host.clientWidth}px`); });
 const calm = () => {
   check(document.documentElement.scrollWidth <= innerWidth, "the page scrolls sideways");
+  const pane = q(".chat-view").getBoundingClientRect();
+  const box = q(".chat-composer").getBoundingClientRect();
+  const send = q("#chat-send-btn").getBoundingClientRect();
+  const left = box.left - pane.left, right = pane.right - box.right;
+  check(left >= 0 && Math.abs(left - right) <= 1, "uneven composer margins " + left + " and " + right);
+  check(send.width > 0 && send.left >= box.left && send.right <= Math.min(innerWidth, box.right), "Send is clipped");
   check(input().value === "Unsent words", "the draft was lost: " + input().value);
 };
 
@@ -12,6 +18,7 @@ if (step === "start") {
   await is("in", "hidden");
   input().value = "Unsent words";
   input().dispatchEvent(new Event("input", { bubbles: true }));
+  calm();
   toggle("overview");
   await is("in", "inline");
   check(q(".chat-view").getBoundingClientRect().width >= 500, "the conversation has no room");
@@ -19,8 +26,11 @@ if (step === "start") {
   press("b", { code: "KeyB", ctrlKey: true }, document.body);
   await is("away", "inline");
   check(!seen(list()), "the hidden list is still seen");
+  calm();
   press("b", { code: "KeyB", ctrlKey: true }, document.body);
   await is("in", "inline");
+} else if (step === "laptop") {
+  await is("in", "hidden");
 } else if (step === "narrow") {
   // Nobody closed anything. Both had to go, the overview first.
   await is("away", "hidden");

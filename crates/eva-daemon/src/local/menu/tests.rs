@@ -462,6 +462,27 @@ fn a_menu_that_only_opens_starts_no_tool_that_nobody_used() {
 }
 
 #[test]
+fn installed_acp_programs_keep_their_own_models_for_work() {
+    let s = setup("studio/first");
+    let mut facts = s.facts();
+    for program in eva_acp::Program::ALL {
+        let id = program.id();
+        facts.sign_in = json!({ (id): {
+            "installed": true, "sign_in": "signed_in",
+            "models": [{"id": "maker/big", "label": "Big", "efforts": []}]
+        }});
+        let account = facts.host_accounts().pop().unwrap();
+        assert_eq!((account.engine, account.name.as_str()), (id, program.label()));
+        assert!(!account.can_refresh && !account.can_add);
+        let row = account.models.iter().find(|m| m.id == "maker/big").unwrap();
+        let pick = choose_row(&s.db, "owner", &account.id, &row.id, "", row).unwrap();
+        assert_eq!(pick.route.work.harness, id);
+        assert_eq!(pick.work_fields(), ("default".into(), "maker/big".into()));
+        assert!(takes(row, "high").is_err());
+    }
+}
+
+#[test]
 fn a_sign_in_that_eva_native_can_use_answers_there_and_not_in_its_own_program() {
     let s = setup("studio/first");
     let saved = format!("vp_{}", "8".repeat(32));

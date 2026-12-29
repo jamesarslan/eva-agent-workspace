@@ -8,7 +8,11 @@ const menu = { accounts: [
   menuKit.account("local", "This computer", ["harness", "Eva Native"], [
     menuKit.row("demo", "Demo", { engine: "harness", model: "lane:demo", work: { harness: "eva", preset: "lane:demo", model_connection: "", model: "" } }, { efforts: ["low", "high"], default_effort: "high" })]),
 ] };
-report.agent_sign_in = { claude: { installed: true, sign_in: "signed_in", checked_at: 1700000000, models: [] } };
+report.agent_sign_in = {
+  claude: { installed: true, sign_in: "signed_in", checked_at: 1700000000, models: [] },
+  kimi: { installed: true, sign_in: "signed_in", models: [{ id: "maker/big", label: "Big", efforts: [] }] },
+  goose: { installed: false, sign_in: "missing", models: [] },
+};
 window.fetch = async (target, options = {}) => {
   const url = new URL(target, location.href), path = url.pathname, method = options.method || "GET";
   const listed = menuKit.answer(menu, url, options);
@@ -91,3 +95,15 @@ got = await now(5);
 const { native_tools, trust_mode } = creates.at(-1);
 expect(got === "eva lane:demo " && native_tools === true && ["strict", "ask", "experienced_engineer"].includes(trust_mode),
   "Start now cannot change files: " + JSON.stringify(creates.at(-1)));
+
+// The launcher itself offers the installed program before anyone opens its settings.
+await visit();
+await openLauncher("Demo · High");
+const kimi = query('[data-harness="kimi"]');
+expect(kimi?.checkVisibility() && !query('[data-harness="goose"]').checkVisibility(), "wrong programs offered");
+kimi.click();
+expect(query(".work-program").open && query(".work-primary-field").checkVisibility(), "program parameters are hidden");
+choose("#work-launch-model", "maker/big");
+query("[data-launcher-submit]").click();
+got = await now(6);
+expect(got === "kimi default maker/big" && !creates.at(-1).native_tools && !creates.at(-1).omp_primary, "wrong agent parameters: " + got);

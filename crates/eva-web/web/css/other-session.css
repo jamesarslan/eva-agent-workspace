@@ -22,6 +22,8 @@
 .there-choices { display:flex; flex-wrap:wrap; align-items:end; gap:8px; }
 .there-choices:empty { display:none; }
 .there-choices > select { flex:0 1 auto; width:auto; max-width:100%; }
+.there-choices > .studio-field { flex:1 1 155px; max-width:100%; }
+.there-choices > .studio-field select { text-overflow:ellipsis; }
 .there-choices > .studio-note, .there-choices > .studio-loading { flex:1 0 100%; }
 .there-kinds { display:flex; flex:1 0 100%; gap:4px; }
 .there-kinds > button { min-height:32px; padding:4px 12px; border:0; border-radius:999px; background:none; color:var(--text-muted); font:inherit; font-size:var(--text-sm); cursor:pointer; }

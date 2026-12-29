@@ -3981,7 +3981,7 @@ export function renderChat(
     view.className += " is-start";
     view.append(examplePicker(exampleQuestions(activeDot, {
       native, readsProject: Boolean(activeProjectId) && activeEngine !== "omp" && !chatConnection && !chatProfile,
-    }), input));
+    }), input, tools));
   }
 
   layout.append(view);

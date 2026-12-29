@@ -49,6 +49,7 @@ window.fetch = async (target, options = {}) => {
   const response = await usual(target, options);
   if (path !== "/api/local/presets") return response;
   const data = await response.json();
+  data.agent_model = true;
   for (const sign of ["codex", second]) for (const model of ["", "/demo-large"]) {
     data.presets.push({ source: "eva_lane", name: "lane:" + sign + model, harness: "eva", label: "Demo", ready: true,
       thinking_level: "low", thinking_levels: ["low", "high"] });
@@ -111,6 +112,11 @@ expect(same(got, ["eva", "lane:codex/demo-large", "", "thinking:high"]), "wrong 
 await menuKit.pick(pick, "Demo Small", second);
 got = await start(2);
 expect(same(got, ["eva", "lane:" + second + "/demo-small", "", "thinking:low"]), "wrong session of the second plan: " + got);
+// Explicitly choosing Codex before the same model keeps its own route.
+query('[data-harness="codex"]').click();
+await menuKit.level(pick, "Demo Large", "High", "host:codex");
+got = await start(3);
+expect(same(got, ["codex", "default", "", "demo-large:high"]), "the agent changed under the selection: " + got);
 query('dialog[data-work-dialog="launcher"]').close();
 
 // A session that runs in Codex stays there, and one of Eva stays with Eva.

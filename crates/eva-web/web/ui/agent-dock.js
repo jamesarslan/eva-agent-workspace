@@ -6,6 +6,7 @@ import { reviewSuggestions } from "./agent-suggestions.js";
 import { avatar } from "./companions.js";
 import { engineLabel } from "./agent-model.js";
 import { agentHref } from "./router.js";
+import { openMenu } from "./menu.js";
 import { makePanes, paneKeys } from "./chat-panes.js";
 import { besidePane } from "./chat-beside.js";
 import { browserButton } from "./browser-needed.js";
@@ -249,8 +250,21 @@ function makeDock(viewHost, initial) {
       else show("screen",true);
     },"quiet","computer");
     if (watch) watch.dataset.tool="screen";
-    const who=el("a",{class:"chat-space-edit",href:agentHref(ctx.agent.id),title:"Manage "+ctx.agent.name},
-      avatar(ctx.agent,ctx.settings,"sm"),el("strong",{text:ctx.agent.name}));
+    const who=el("button",{type:"button",class:"chat-space-edit",title:"Switch agent",
+      attrs:{"aria-label":"Switch agent, currently "+ctx.agent.name,"aria-haspopup":"menu","aria-expanded":"false"},
+      on:{click:event=>openMenu({
+        name:"Switch agent",detail:"Start a chat with another agent",
+        items:[
+          ...ctx.dots.filter(d=>d.enabled!==false).map(d=>({
+            label:d.name, hint:d.role, mark:d.id===ctx.agent.id?"check":"",
+            disabled:d.id===ctx.agent.id || ctx.busy, run:()=>ctx.onChoose(d.id),
+          })),
+          "-",
+          {label:"Edit "+ctx.agent.name,mark:"settings",run:()=>{location.hash=agentHref(ctx.agent.id);}},
+          {label:"Manage agents",run:()=>{location.hash="#/agents";}},
+        ],
+      },{button:who,keyboard:event.detail===0})}},
+      avatar(ctx.agent,ctx.settings,"sm"),el("strong",{text:ctx.agent.name}),icon("chevron"));
     const title=el("div",{class:"studio chat-space-title"},who,chat.querySelector(":scope > .chat-proj-bar"),watch,side);
     chat.prepend(title);
     if (visible) show(tab);

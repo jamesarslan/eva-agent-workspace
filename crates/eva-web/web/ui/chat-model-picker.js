@@ -1,7 +1,17 @@
 // The names of models and effort levels, and the text `model:level` that a message carries.
 import { shortModelDisplay } from "./model-connections.js";
 
-export const CLI_MODEL_AGENTS = ["codex", "claude", "agy"];
+export const ACP_ENGINE_LABELS = {
+  copilot: "GitHub Copilot",
+  grok: "Grok Build",
+  cursor: "Cursor",
+  kimi: "Kimi Code",
+  qwen: "Qwen Code",
+  opencode: "OpenCode",
+  goose: "Goose",
+  gemini: "Gemini CLI",
+};
+export const CLI_MODEL_AGENTS = ["codex", "claude", "agy", ...Object.keys(ACP_ENGINE_LABELS)];
 
 const EFFORTS = {
   off: ["Off", "No extra thinking"],

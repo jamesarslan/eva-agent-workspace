@@ -190,6 +190,7 @@
   there = { state: "running", now: "", waiting: [], events: [event(1, "person", "Repair it"), event(2, "step", "Run cargo test")] };
   if (!await open("#/there/demo%40192.0.2.10/session/ws_1", "the session")) return problems;
   await until(() => $(".other-step", log()), "its steps");
+  check($(".there-project", pane())?.textContent === "Eva Native · demo-repo", "the session names the agent and project");
   check($(".studio-chip", pane()).textContent === "Working" && shown("End session"), "its state");
   write("And the docs");
   go().click();
@@ -285,7 +286,7 @@
   check($$('select[aria-label="Project"] option', pane()).map((one) => one.textContent).join() === "demo-repo (~/demo-repo),demo-repo (~/old/demo-repo),Another folder", "equal names have their folders");
   write("Repair <b>the</b> check");
   pick("Project", "p2");
-  check(pane().textContent.includes("No agent can work in this project"), "why nobody can work there is said before the start");
+  check(go().disabled && pane().textContent.includes("No agent can work in this project"), "why nobody can work there is said before the start");
   pick("Project", "p1");
   check(!pane().textContent.includes("sandbox") && box().value === "Repair <b>the</b> check", "and not about another project");
   fail = "session_start";

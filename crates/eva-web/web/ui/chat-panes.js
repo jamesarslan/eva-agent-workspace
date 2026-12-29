@@ -14,7 +14,7 @@ const band = (width = innerWidth) => width <= PHONE ? "phone" : width <= 1030 ? 
 function wanted() {
   // The choice older versions saved for wide windows.
   const before = band() === "wide" ? readPref("overviewOpen", null) : null;
-  return readPref("panes", {})?.[band()]?.overview ?? before ?? innerWidth >= 1780;
+  return readPref("panes", {})?.[band()]?.overview ?? before ?? false;
 }
 function want(on) {
   const saved = readPref("panes", {}) || {};
