@@ -189,7 +189,15 @@ impl Tool for RunCommandTool {
         let shell = !program.contains(['/', '\\']) || ["/bin/", "/usr/bin/"].iter().any(|at| program.strip_prefix(at).is_some_and(|name| !name.contains('/')));
         let is_line = shell && is_shell_program(program) && arg_list.len() == 2 && arg_list[0].starts_with('-') && arg_list[0].ends_with('c');
         let before = ctx.before_command(if is_line { &call[2..] } else { &call });
-        let mut cmd = command(program, &arg_list, &work_dir);
+        let sandboxed = ctx.workspace.commands_sandboxed();
+        let (mut cmd, _scratch) = if sandboxed {
+            match super::command_sandbox::prepare(ctx.workspace.root(), &work_dir, program, &arg_list) {
+                Ok((cmd, scratch)) => (configure(cmd), scratch),
+                Err(e) => return ToolOutput::err(format!("Could not start the sandboxed command. {e}")),
+            }
+        } else {
+            (command(program, &arg_list, &work_dir), None)
+        };
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -206,8 +214,12 @@ impl Tool for RunCommandTool {
         // For a shell found on PATH the first word in the process list is its full path.
         // Match what we started, or a timeout could let the shell continue after its client exits.
         call[0] = cmd.get_program().to_str().unwrap_or(program);
-        let stop_in_front = |child: &mut Child| jobs.is_some_and(|jobs| stop_foreground(child, &call, jobs));
+        let stop_in_front = |child: &mut Child| !sandboxed && jobs.is_some_and(|jobs| stop_foreground(child, &call, jobs));
         let (end, status) = wait_for(&mut child, [&out, &err], timeout, stop_in_front, ctx.cancel);
+        // A test may have left a server holding the output pipe.
+        if sandboxed {
+            signal_group(child.id(), "KILL");
+        }
         drop(running);
         let holds_output = !out.thread.is_finished() || !err.thread.is_finished();
         if holds_output {
@@ -311,9 +323,13 @@ fn command(program: &str, args: &[String], folder: &Path) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(not(windows))]
     cmd.args(args);
+    cmd.current_dir(folder);
+    configure(cmd)
+}
+
+fn configure(mut cmd: Command) -> Command {
     // Eva's own keys are not for commands started for the model or --check.
     crate::without_own_keys(&mut cmd)
-        .current_dir(folder)
         // Nobody could type in an editor. This one changes nothing, so that `git commit` without a
         // message ends at once, and a merge or rebase goes on with the text it has.
         .env("GIT_EDITOR", "true")

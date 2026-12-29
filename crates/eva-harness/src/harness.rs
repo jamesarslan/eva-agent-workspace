@@ -1192,6 +1192,24 @@ impl Harness {
         on_event: &mut dyn FnMut(&HarnessEvent),
         steer: &mut dyn FnMut(&mut Session) -> Result<bool, HarnessError>,
     ) -> Result<TurnResult, HarnessError> {
+        self.run_prepared_message(model, session, message, approval, cancel, on_event, steer, None)
+    }
+
+    /// Include evidence gathered before this turn and count those requests toward
+    /// its step limit. The note precedes the user's request in the model view only.
+    /// It never becomes a system instruction or part of the saved conversation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prepared_message<'a>(
+        &self,
+        model: &dyn Model,
+        session: &mut Session,
+        message: Message,
+        approval: &mut ApprovalGate,
+        cancel: impl Into<CancelRef<'a>>,
+        on_event: &mut dyn FnMut(&HarnessEvent),
+        steer: &mut dyn FnMut(&mut Session) -> Result<bool, HarnessError>,
+        preparation: Option<(&str, usize)>,
+    ) -> Result<TurnResult, HarnessError> {
         let cancel: CancelRef<'a> = cancel.into();
         self.forget_place();
         self.begin_pictures(session, &message);
@@ -1245,13 +1263,17 @@ impl Harness {
                 kept
             }
         };
+        let mut steps = 0usize;
+        if let Some((note, used)) = preparation {
+            session.add_note(note.to_owned());
+            steps = used;
+        }
         session.append_message(message)?;
         // What Eva does after a check that failed belongs to the same job, so /undo takes it back too.
         let job = |session: &Session| self.kept.as_ref().map_or_else(|| session.job(), |(_, turn)| *turn);
         let mut turn = job(session);
         let mut after_tools = false;
 
-        let mut steps = 0usize;
         let mut last_answer = String::new();
         let mut last_reasoning: Option<String> = None;
         let mut last_usage: Option<Usage> = None;

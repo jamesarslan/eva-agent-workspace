@@ -7,6 +7,7 @@ mod command_help;
 pub(crate) mod edit;
 mod command_jobs;
 mod command_output;
+pub(crate) mod command_sandbox;
 mod command_stop;
 #[cfg(windows)]
 mod command_windows;

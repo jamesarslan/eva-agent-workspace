@@ -12,6 +12,7 @@ use std::time::Duration;
 mod account;
 mod check;
 mod connect;
+mod planning;
 mod window;
 mod progress;
 mod room;
@@ -94,6 +95,10 @@ impl AskArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct HarnessCommonArgs {
+    // Only foreground Native runs can set this flag, after checking conflicting inputs.
+    #[arg(skip)]
+    pub(crate) sandbox_commands: bool,
+
     /// Folder to work in (defaults to the current folder).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
@@ -374,7 +379,7 @@ pub(crate) fn configure_harness(
     step_observer: Option<eva_harness::StepObserver>,
 ) -> Result<(Harness, Option<String>), String> {
     #[cfg(feature = "full")]
-    let memory = crate::memory_tools::tools(&eva_data_dir());
+    let memory = if args.sandbox_commands { None } else { crate::memory_tools::tools(&eva_data_dir()) };
     #[cfg(not(feature = "full"))]
     let memory: Option<(Vec<Box<dyn eva_harness::Tool>>, &'static str)> = None;
     let prompt: Vec<String> = args.system_prompt.iter().chain(&args.append_system_prompt).cloned().collect();
@@ -395,6 +400,12 @@ pub(crate) fn configure_harness(
             ..HarnessConfig::default()
         },
     );
+
+    if harness.workspace().commands_sandboxed() {
+        harness = harness.with_standing_note(
+            "Use the available shell or command tool to run project tests and check your changes. Commands run offline in this project with system tools and a fresh temporary home. No downloads or Git metadata. Report the actual results, including any checks you could not run.",
+        );
+    }
 
     // What is connected can be another thing when the chat goes on, so it is not saved with it.
     let memory_note = memory.as_ref().filter(|_| args.system_prompt.is_none()).map(|(_, note)| (*note).to_string());
@@ -428,8 +439,10 @@ pub(crate) fn configure_harness(
         }
     }
 
-    for dir in eva_harness::project_skill_dirs(harness.workspace().root()) {
-        harness.add_skill_dir_if_new(dir);
+    if !args.sandbox_commands {
+        for dir in eva_harness::project_skill_dirs(harness.workspace().root()) {
+            harness.add_skill_dir_if_new(dir);
+        }
     }
 
     if !args.no_kits {
@@ -639,6 +652,7 @@ const NOBODY_ANSWERS: &str = "Nobody answers questions during this run, so decid
 /// Everything for a run or a chat that prints and reads plain lines.
 struct PlainRun {
     mode: ApprovalMode,
+    plan_first: bool,
     args: HarnessCommonArgs,
     nobody: bool,
     extra_usage: Option<UsageObserver>,
@@ -674,6 +688,19 @@ impl PlainRun {
         let ResolvedStart { mut saved, workspace, moved_from_caller, same_session_folder } =
             resolve_start_in(eva_data_dir(), args, &caller, asking.opened().clone())
                 .map_err(|e| Failure::from(e.to_string()))?;
+        let workspace = if args.sandbox_commands {
+            if crate::own_programs::all().iter().any(|(_, program)| program.is_some()) {
+                return Err(Failure::new(run::EXIT_BAD_ARGUMENTS, "The command sandbox cannot run with custom step or status programs. Use a separate Eva home without them."));
+            }
+            let data = eva_data_dir();
+            let data = data.canonicalize().unwrap_or(data);
+            if workspace.root().starts_with(&data) || data.starts_with(workspace.root()) {
+                return Err(Failure::new(run::EXIT_BAD_ARGUMENTS, "Keep Eva's data folder separate from the sandbox project."));
+            }
+            workspace.with_command_sandbox().map_err(|e| Failure::new(run::EXIT_BAD_ARGUMENTS, e.to_string()))?
+        } else {
+            workspace
+        };
         let root = workspace.root().to_path_buf();
         if moved_from_caller && should_announce_opening_in(view, io::stdin().is_terminal(), io::stdout().is_terminal()) {
             let _ = crate::out_line(&crate::Style::detect_term().dim(&opening_in_line(&root)));
@@ -794,10 +821,13 @@ impl PlainRun {
         asking.expect_careful(crate::judge_cmd::judge(&eva_data_dir()).untested(&connection.working()));
         let drawn = meter.map(|meter| (meter, asking.now()));
         protect_eva(false);
-        let approval = build_approval_gate(args, plugins.0.clone(), mode, &root, Arc::clone(&asking), ask);
+        let approval = approval_for_project(
+            args, plugins.0.clone(), mode, &root, Arc::clone(&asking), ask, harness.workspace().commands_sandboxed(),
+        );
         let helpers = crate::front::helpers::FolderHelpers::new(None);
         Ok(Self {
             mode,
+            plan_first: false,
             args: args.clone(),
             nobody,
             extra_usage,
@@ -885,7 +915,11 @@ impl PlainRun {
         self.taken.asking(self.asking.now());
         self.asking.hears(crate::judge_cmd::talk(session, &message, self.connection.working()));
         self.harness.attach(eva_turns::sent_files(session));
-        let directives = eva_helpers::Directives::parse(prompt);
+        let mut directives = eva_helpers::Directives::parse(prompt);
+        if self.plan_first {
+            // Even a swarm directive or a later failed check cannot start another worker.
+            directives.workers = false;
+        }
         let limit = if self.args.no_workers { 0 } else { eva_helpers::MAX_WORKERS };
         if let Some(notice) = directives.notice(self.connection.deepest_level(), limit) {
             if !self.taken.note(&notice) {
@@ -915,7 +949,12 @@ impl PlainRun {
             Some(deep) => self.connection.with_files_for(deep.as_ref()),
             None => self.connection.with_files(),
         };
-        let use_helpers = self.mode == ApprovalMode::Chat || directives.workers || self.connection.preset_active;
+        let mut planner = None;
+        let use_helpers = if self.plan_first {
+            was_new
+        } else {
+            self.mode == ApprovalMode::Chat || directives.workers || self.connection.preset_active
+        };
         if use_helpers && !self.args.no_workers {
             self.helpers.set_sender(self.taken.sender());
             let cancel = self.ctrlc.cancel.clone();
@@ -925,10 +964,17 @@ impl PlainRun {
                 Arc::new(move || ask_on_plain_terminal(cancel.clone()).map(|ask| taken.ask(ask)))
                     as Arc<dyn Fn() -> Option<AskPerson> + Send + Sync>
             });
+            let lane = self.connection.helper_lane();
+            let plan = self.plan_first.then(|| planning::Planner::new(&lane));
+            let mut usage = self.extra_usage.clone();
+            if let Some(plan) = &plan {
+                usage = Some(plan.counting(usage));
+            }
             let task_tool = crate::front::helpers::build_turn_task_tool(crate::front::helpers::TurnTaskParams {
-                folder_tools: directives.workers || !self.connection.preset_active,
+                planner: self.plan_first,
+                folder_tools: !self.args.sandbox_commands && (directives.workers || !self.connection.preset_active),
                 plugins: self.plugins.0.clone(),
-                connection_lane: self.connection.helper_lane(),
+                connection_lane: lane,
                 helper_options: self.connection.helper_options(),
                 conversation_model: self.connection.model.clone(),
                 window_tokens: window.window().tokens,
@@ -939,16 +985,21 @@ impl PlainRun {
                 one_question: Arc::clone(&self.one_question),
                 helpers: Arc::clone(&self.helpers),
                 meter: meter.cloned(),
-                extra_usage: self.extra_usage.clone(),
+                extra_usage: usage,
                 ask_in_chat: self.taken.sender(),
                 ask_plain,
             });
-            self.harness.register_tool(Box::new(task_tool));
+            if let Some(plan) = plan {
+                planner = Some((plan, task_tool));
+                self.harness.remove_tool("task");
+            } else {
+                self.harness.register_tool(Box::new(task_tool));
+            }
         } else {
             self.harness.remove_tool("task");
         }
         let prev_note = self.harness.standing_note().map(str::to_string);
-        let extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active);
+        let extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active && !self.plan_first);
         if !extra.is_empty() {
             let combined = match &prev_note {
                 Some(base) if !base.is_empty() => format!("{base}\n\n{extra}"),
@@ -960,38 +1011,44 @@ impl PlainRun {
         let mut output_started = false;
         let programs = Programs::here(self.harness.workspace().root());
         self.ctrlc.begin_turn();
-        let mut result = self.harness.run_message(
+        let mut emit = |event: &HarnessEvent| {
+            if matches!(
+                event,
+                HarnessEvent::TextDelta { .. }
+                    | HarnessEvent::ToolStarted { .. }
+                    | HarnessEvent::QuestionsPending { .. }
+                    | HarnessEvent::QuestionsAnswered { .. }
+                    | HarnessEvent::TodoUpdated { .. }
+            ) {
+                output_started = true;
+            }
+            window.learn(event);
+            programs.hears(event);
+            if let Some(meter) = meter {
+                meter.hears_harness(event);
+            }
+            if unread.is_some() {
+                return;
+            }
+            if let Err(e) = show(event) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    unread = Some(e);
+                    self.ctrlc.cancel.stop();
+                }
+            }
+        };
+        let preparation = planner.map(|(plan, tool)| {
+            plan.run(tool, prompt, self.harness.workspace(), self.ctrlc.cancel.flag(), &mut emit)
+        });
+        let mut result = self.harness.run_prepared_message(
             &model,
             session,
             message.clone(),
             &mut self.approval,
             &self.ctrlc.cancel,
-            &mut |event| {
-                if matches!(
-                    event,
-                    HarnessEvent::TextDelta { .. }
-                        | HarnessEvent::ToolStarted { .. }
-                        | HarnessEvent::QuestionsPending { .. }
-                        | HarnessEvent::QuestionsAnswered { .. }
-                        | HarnessEvent::TodoUpdated { .. }
-                ) {
-                    output_started = true;
-                }
-                window.learn(event);
-                programs.hears(event);
-                if let Some(meter) = meter {
-                    meter.hears_harness(event);
-                }
-                if unread.is_some() {
-                    return;
-                }
-                if let Err(e) = show(event) {
-                    if e.kind() == io::ErrorKind::BrokenPipe {
-                        unread = Some(e);
-                        self.ctrlc.cancel.stop();
-                    }
-                }
-            },
+            &mut emit,
+            &mut |_| Ok(false),
+            preparation.as_ref().map(|(note, steps)| (note.as_str(), *steps)),
         );
         if let Err(error) = &result {
             if !output_started && unread.is_none() && !self.ctrlc.cancel.is_stopped() {
@@ -1645,7 +1702,19 @@ pub(crate) fn build_approval_gate(
     mode: ApprovalMode,
     folder: &Path,
     asking: Arc<LocalAsking>,
+    ask: Option<AskPerson>,
+) -> ApprovalGate {
+    approval_for_project(args, plugin_bridge, mode, folder, asking, ask, false)
+}
+
+fn approval_for_project(
+    args: &HarnessCommonArgs,
+    plugin_bridge: Option<Arc<PluginBridge>>,
+    mode: ApprovalMode,
+    folder: &Path,
+    asking: Arc<LocalAsking>,
     mut ask: Option<AskPerson>,
+    sandboxed: bool,
 ) -> ApprovalGate {
     let folder = folder.to_path_buf();
     let (allow, limit) = (args.allow, args.command_limit());
@@ -1669,6 +1738,10 @@ pub(crate) fn build_approval_gate(
     let gate = ApprovalGate::with_outcome(policy, move |req: &ApprovalRequest| {
         if let Some(why) = asking.plan_refuses(req.kind, || eva_approvals::judge_call(&req.tool_name, &req.arguments, &folder)) {
             return ApprovalOutcome::RefusedByRule(Some(why.into()));
+        }
+        // The workspace is already confined. Owner bans still run first via with_never.
+        if sandboxed && matches!(allow, Some(AllowArg::Files)) && req.kind == ToolKind::Command && req.tool_name == "run_command" {
+            return ApprovalOutcome::Allow;
         }
         if req.tool_name == CALL_PLUGIN_TOOL {
             if let Some(ref bridge) = plugin_bridge {

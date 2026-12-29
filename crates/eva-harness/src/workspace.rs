@@ -77,6 +77,7 @@ pub struct Workspace {
     attached: Arc<BTreeMap<String, PathBuf>>,
     opened: Opened,
     elsewhere: Elsewhere,
+    sandbox_commands: bool,
 }
 
 /// What the model is told when the whole computer is open.
@@ -100,7 +101,23 @@ impl Workspace {
                 canonical.display()
             )));
         }
-        Ok(Self { root: canonical, attached: Arc::default(), opened: Opened::default(), elsewhere: Elsewhere::default() })
+        Ok(Self { root: canonical, attached: Arc::default(), opened: Opened::default(), elsewhere: Elsewhere::default(), sandbox_commands: false })
+    }
+
+    /// Confine commands (including checks) to this disposable project and system tools.
+    /// The capability travels with the workspace, including copies passed to helpers.
+    pub fn with_command_sandbox(mut self) -> Result<Self, HarnessError> {
+        if self.opened.any() || self.elsewhere.0.is_some() {
+            return Err(HarnessError::Workspace("The command sandbox needs a single project folder.".into()));
+        }
+        crate::tools::command_sandbox::validate(&self.root)
+            .map_err(|e| HarnessError::Workspace(e.to_string()))?;
+        self.sandbox_commands = true;
+        Ok(self)
+    }
+
+    pub fn commands_sandboxed(&self) -> bool {
+        self.sandbox_commands
     }
 
     /// What the person opened outside of it.
@@ -150,7 +167,7 @@ impl Workspace {
     /// Where a path leads when it is in a place that was opened. `None` leaves it to the rules of
     /// the workspace, which also say what is wrong with it.
     pub(crate) fn opened_place(&self, raw: &str) -> Option<PathBuf> {
-        if !self.opened.any() && self.elsewhere.0.is_none() {
+        if self.sandbox_commands || !self.opened.any() && self.elsewhere.0.is_none() {
             return None;
         }
         let raw = raw.trim();
@@ -184,6 +201,18 @@ impl Workspace {
         &self.root
     }
 
+    // Keep the command backend's metadata masks in force for direct file tools too.
+    fn check_project_path(&self, path: &Path) -> Result<(), HarnessError> {
+        if self.sandbox_commands {
+            let rel = path.strip_prefix(&self.root)
+                .map_err(|_| HarnessError::Workspace("Stay inside the sandbox project.".into()))?;
+            if rel.components().any(|c| matches!(c.as_os_str().to_string_lossy().to_ascii_lowercase().as_str(), ".git" | ".eva")) {
+                return Err(HarnessError::Workspace("Project metadata is outside the command sandbox.".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve a path to an existing file or directory inside the workspace.
     ///
     /// Refuses absolute paths that lead elsewhere, `..` traversal outside the workspace, and symlinks whose
@@ -206,6 +235,7 @@ impl Workspace {
                 "path '{raw}' leaves the workspace"
             )));
         }
+        self.check_project_path(&canonical)?;
         Ok(canonical)
     }
 
@@ -298,6 +328,7 @@ impl Workspace {
                 "path '{raw}' leaves the workspace"
             )));
         }
+        self.check_project_path(&current)?;
         Ok(current)
     }
 

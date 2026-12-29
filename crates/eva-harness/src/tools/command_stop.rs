@@ -72,7 +72,9 @@ done"#;
     }
 
     fn start() -> Option<ChildStdin> {
-        let mut shell = Command::new("sh");
+        // The project can be writable and may be first on PATH. The guard runs on the host.
+        let mut shell = Command::new("/bin/sh");
+        shell.env_clear().env("PATH", "/usr/bin:/bin");
         shell.args(["-c", WAIT]).current_dir("/").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         // Whoever ends the group of Eva must not end this one.
         super::super::command::away_from_the_terminal(&mut shell);
@@ -443,6 +445,12 @@ fn program_in_pgrep(line: &str) -> Option<(u32, String)> {
 /// What a small program prints, or nothing when it cannot run.
 #[cfg(not(target_os = "linux"))]
 fn answer(program: &str, args: &[&str]) -> String {
+    #[cfg(target_os = "macos")]
+    let program = match program {
+        "ps" => "/bin/ps",
+        "pgrep" => "/usr/bin/pgrep",
+        _ => program,
+    };
     let answer = Command::new(program).args(args).env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null()).output();
     answer.map(|answer| String::from_utf8_lossy(&answer.stdout).into_owned()).unwrap_or_default()
 }
@@ -487,7 +495,8 @@ pub(super) fn signal_group(group: u32, signal: &str) -> bool {
 /// program for it. One by one, because some shells call it a failure when one of several has ended.
 fn kill(signal: &str, targets: impl Iterator<Item = String>) -> bool {
     const EACH: &str = "reached=1; for one; do kill -s \"$0\" -- \"$one\" && reached=0; done; exit $reached";
-    succeeds(Command::new("sh").args(["-c", EACH, signal]).args(targets))
+    let shell = if cfg!(unix) { "/bin/sh" } else { "sh" };
+    succeeds(Command::new(shell).env_clear().args(["-c", EACH, signal]).args(targets))
 }
 
 fn succeeds(command: &mut Command) -> bool {
@@ -517,7 +526,7 @@ pub(super) fn copy_of<P>(_: &Option<P>) -> Option<Pipe> {
 pub(super) fn read_on(pipes: [Option<Pipe>; 2]) {
     use std::os::unix::process::CommandExt;
     for pipe in pipes.into_iter().flatten() {
-        let mut reader = Command::new("cat");
+        let mut reader = Command::new("/bin/cat");
         reader.stdin(pipe).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
         if let Ok(mut reader) = reader.spawn() {
             std::thread::spawn(move || reader.wait());
