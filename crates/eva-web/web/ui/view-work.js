@@ -28,7 +28,7 @@ import { createHandover, leftCard, leftLines } from "./work-tidy.js";
 import { copiesButton } from "./work-copies.js";
 import {
   archivedSessions, changeReview, diffLines, endSession, renameSession, sendHeldMessage, sessionActions,
-  canSteerQueued, sessionPanels, waitingMessages, waitingWord,
+  canSteerQueued, currentQueueItem, sessionPanels, waitingMessages, waitingWord,
 } from "./work-session.js";
 import { sessionApps } from "./session-apps.js";
 import { saysRefused } from "./plugin-key.js";
@@ -6846,12 +6846,15 @@ function renderQueueChips() {
   }
   slots.queueBar.hidden = false;
   slots.canSteerQueue = canSteerWorkQueue();
+  const send = item => {
+    if (state.sessionSlots === slots) return handleSendHeld(item);
+  };
   slots.queueBar.append(...waitingMessages(state.queue, {
     folder: state.pendingApprovals.some((approval) => approval.trust),
     disabled: state.composerBusy,
-    onSteer: slots.canSteerQueue ? handleSendHeld : null,
+    onSteer: slots.canSteerQueue ? send : null,
     shortcut: queueShortcut(slots),
-    onSend: (item) => handleSendHeld(item),
+    onSend: send,
     onRemove: (item, index) => handleRemoveQueueItem(index, item.id),
   }));
 }
@@ -7882,9 +7885,10 @@ async function handleResumeSession(model = "") {
   }
 }
 
-async function handleSendHeld(item, fromReceipt = false) {
+async function handleSendHeld(shown, fromReceipt = false) {
   const slots = state.sessionSlots;
-  if (!slots || !state.session || state.composerBusy || (!fromReceipt && !state.queue.includes(item)) ||
+  const item = fromReceipt ? shown : currentQueueItem(state.queue, shown);
+  if (!slots || !state.session || state.composerBusy || !item ||
       (!item.held && !canSteerWorkQueue())) return;
   const before = state.lastSeq;
   const resuming = !isLiveSession(state.session);

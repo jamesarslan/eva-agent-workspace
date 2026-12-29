@@ -135,6 +135,15 @@ export const waitingWord = (item) => item.deliveryUnknown ? "Unconfirmed" : onHo
 export const canSteerQueued = item => item.id && !item.held && !item.goes_on && !item.sending &&
   ["next", "queue"].includes(item.mode) && !item.files?.length && item.message?.trim();
 
+// A snapshot can replace the rows before the next animation frame redraws
+// the buttons. Keep the click only for the same message and the same action.
+export function currentQueueItem(queue, shown) {
+  const row = queue.find(item => item === shown || (shown.id && item.id === shown.id));
+  if (!row || row.sending || row.message !== shown.message || row.mode !== shown.mode) return null;
+  if (onHold(shown)) return onHold(row) ? row : null;
+  return canSteerQueued(shown) && canSteerQueued(row) ? row : null;
+}
+
 /** Stop holds what was waiting. Each message then says so and waits for the person. */
 export function waitingMessages(queue, { onSend, onRemove, disabled, folder = false, onSteer, shortcut }) {
   const held = queue.filter(onHold).length;

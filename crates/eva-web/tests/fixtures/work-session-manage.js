@@ -32,6 +32,13 @@
     return Response.json({ entries: [{ name: "notes.py", folder: false, bytes: 12 }], more: false });
   };
   try {
+    const { currentQueueItem } = await import("/ui/work-session.js");
+    const visible = { id:"q1", message:"Follow up", held:true, mode:"queue" };
+    const refreshed = { ...visible };
+    check(currentQueueItem([refreshed], visible) === refreshed, "a refresh lost the Send now click");
+    for (const change of [{id:"q2"}, {held:false}, {sending:true}, {goes_on:true}, {message:"Changed"}]) {
+      check(!currentQueueItem([{...refreshed, ...change}], visible), "sent a stale queue item");
+    }
     location.hash = "#/work/s/ws_work1";
     await wait(() => $("#work-composer-input") && now().includes("Working"), "running session");
 
