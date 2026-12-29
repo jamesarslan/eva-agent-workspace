@@ -1615,6 +1615,8 @@ Start and control persistent daemon-owned interactive Work Sessions from your te
 ```sh
 eva preset list                                     # list OMP presets, FreeHand connections, and OS sandbox status
 eva preset add daily openrouter/vendor/model --thinking high
+eva preset add coding vendor/main --thinking medium --role plan=vendor/large:high --role task=vendor/fast
+eva work start demo-repo --harness omp --connection default --preset coding --attach
 eva preset export setup.json                         # create a new file
 eva preset import setup.json                         # preview without writing
 eva preset import setup.json --apply                 # add reviewed choices
@@ -1658,6 +1660,13 @@ The commands for one session were called `eva session` before. That name still w
 With `--wait`, `eva work start` and `eva work send` wait for the end of the turn and print the answer. `--json` prints one object: `session_id`, `status`, `answer`, and where they apply `refused`, `waits_for` and `error`. Exit code `0`: done. `5`: a step was not allowed. `7`: the session waits for a yes or an answer, see `eva work show`. `1`: it failed. Ctrl+C ends only the waiting (`130`).
 
 `eva work show` also tells the tokens of a session with Codex or Claude Code, and the cost when Claude Code names one. With a plan it is no bill.
+
+For an OMP preset, the first model is the default. Repeat `--role` once per
+additional role. Use model IDs available to OMP on the computer running the
+session. The names above are examples. In **Models → New preset**, choose
+**Add a role** for each assignment and review the list before saving.
+OMP resolves roles you leave out. Saving a preset leaves running sessions,
+sign-ins, tools and approval settings alone.
 
 In **Models**, search by preset, provider or model ID. Pick **Use in Chat** for a
 draft or set a default for new OMP projects. **Transfer setup** uses the same

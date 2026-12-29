@@ -243,10 +243,13 @@ const preset = () => top()?.classList.contains("library-dialog") && top().queryS
 type(preset()[0], "Daily coding");
 type(preset()[1], "demo/model-1");
 choose(q("select", top()), "high");
+choose(q('[aria-label="Add a model role"]', top()), "plan");
+type(preset()[2], "vendor/large:high");
 await go("machines");
 await back("New OMP preset");
 await wait(() => preset() && preset()[0].value === "Daily coding", "the preset");
 check(preset()[1].value === "demo/model-1" && q("select", top()).value === "high", "lost a preset choice");
+check(preset()[2].value === "vendor/large:high" && q(".library-role", top()).textContent.includes("(plan)"), "lost the planning model");
 press("Close");
 await wait(() => !top() && bar().startsWith("Draft kept: New OMP preset"), "Resume for a preset");
 q("#draft-discard").click();

@@ -203,24 +203,66 @@ export function transferSetup(onSaved, onPluginSetup, onAdd) {
   ui.show();
 }
 
-function createPreset(onSaved, selector = "", level = "", draft = null) {
+// Built-in OMP roles that the setup service can save. Omitted roles inherit
+// OMP's choices. Never copy account details or another program's selectors.
+const presetRoles = new Map([
+  ["plan", "Planning"], ["task", "Subtasks"], ["smol", "Fast tasks"], ["slow", "Thinking"],
+  ["advisor", "Advisor"], ["vision", "Vision"], ["commit", "Commit messages"], ["memory", "Memory"],
+  ["tiny", "Tiny tasks"], ["widget", "Job widgets"], ["image", "Images"], ["web", "Web search"], ["judge", "Judge"],
+]);
+
+function createPreset(onSaved, items, selector = "", level = "", draft = null) {
   const key = draft?.key || selector || "new";
   const kept = (draft || takeDraft("preset", key))?.data;
   const ui = modal("New OMP preset");
   const name = el("input", { type: "text", maxLength: 96, placeholder: "Daily coding", required: true, value: kept?.name || "" });
-  const model = el("input", { type: "text", value: kept?.model ?? selector, placeholder: "openrouter/provider/model", required: true });
-  const thinking = effort(["off", "minimal", "low", "medium", "high", "xhigh", "max"], kept?.thinking ?? level);
-  ui.body.append(field("Preset name", name), field("Model ID with provider", model), field("Thinking effort", thinking),
-    el("p", { class: "hint", text: "Uses OMP’s sign-in. For a new model ID, check that your provider supports it." }));
+  const choices = el("datalist", { id: "preset-models" }, items.filter(item => item.kind === "omp_model")
+    .map(item => el("option", { value: item.selector })));
+  const modelField = value => el("input", { type: "text", value, placeholder: "openrouter/provider/model",
+    required: true, attrs: { list: choices.id, pattern: ".*\\S.*", spellcheck: "false" } });
+  const model = modelField(kept?.model ?? selector);
+  const thinking = effort(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"], kept?.thinking ?? level);
+  const roles = new Map();
+  const fields = el("div", { class: "library-roles" });
+  const add = el("select", { attrs: { "aria-label": "Add a model role" } },
+    el("option", { value: "", text: "Add a role…" }),
+    [...presetRoles].map(([value, label]) => el("option", { value, text: label + " (" + value + ")" })));
+  function showRole(role, value) {
+    if (!presetRoles.has(role) || roles.has(role)) return;
+    const option = [...add.options].find(o => o.value === role);
+    const input = modelField(value);
+    roles.set(role, input);
+    option.disabled = true;
+    add.disabled = roles.size === presetRoles.size;
+    add.value = "";
+    const remove = button("Remove", () => {
+      roles.delete(role);
+      row.remove();
+      add.disabled = option.disabled = false;
+      add.focus();
+      add.dispatchEvent(new Event("input", { bubbles: true }));
+    }, "quiet");
+    remove.setAttribute("aria-label", "Remove " + option.text);
+    const row = el("div", { class: "library-role" }, field(option.text, input), remove);
+    fields.append(row);
+    return input;
+  }
+  for (const [role, value] of Object.entries(kept?.roles || {})) showRole(role, value);
+  add.addEventListener("change", () => showRole(add.value, "")?.focus());
+  const assignments = () => Object.fromEntries([...roles].map(([key, input]) => [key, input.value.trim()]));
+  ui.body.append(field("Preset name", name), field("Default model", model), field("Default thinking effort", thinking),
+    el("p", { class: "hint", text: "Uses OMP’s sign-in. Leave a role out to keep OMP’s choice, or add a model with its own effort, such as vendor/model:high." }),
+    fields, add, choices);
   ui.actions.append(button("Review preset", () => {
     if (!name.reportValidity() || !model.reportValidity()) return;
-    const entry = { name: name.value.trim(), model_roles: { default: model.value.trim() } };
+    for (const input of roles.values()) if (!input.reportValidity()) return;
+    const entry = { name: name.value.trim(), model_roles: { default: model.value.trim(), ...assignments() } };
     if (thinking.value) entry.thinking_level = thinking.value;
     review(ui, { format: "eva-setup-v1", omp_presets: [entry] }, onSaved, true);
   }, "primary"));
   ui.show();
   ui.draft = openDraft("preset", { key, label: "New OMP preset", root: ui.dialog, restored: Boolean(kept),
-    snapshot: () => ({ name: name.value, model: model.value, thinking: thinking.value }) });
+    snapshot: () => ({ name: name.value, model: model.value, thinking: thinking.value, roles: assignments() }) });
   name.focus();
 }
 
@@ -256,7 +298,7 @@ function subtitle(item) {
   }
 }
 
-function choose(item, { onChat, onRefresh, current }) {
+function choose(item, { onChat, onRefresh, current, items }) {
   const ui = modal(modelName(item));
   const live = item.kind === "omp_model";
   const cli = item.kind === "detected_cli";
@@ -276,7 +318,7 @@ function choose(item, { onChat, onRefresh, current }) {
     ui.body.append(field("Chat agent", engine));
   }
   if (levels.length) ui.body.append(field("Thinking effort", thinking));
-  if (live) ui.body.append(button("Save as preset", () => createPreset(onRefresh, item.selector, thinking.value)));
+  if (live) ui.body.append(button("Save as preset", () => createPreset(onRefresh, items, item.selector, thinking.value)));
   if (omp && item.can_use_in_work && typeof current === "string") {
     const work = button("Set for new OMP projects", () => ui.run(async () => {
       await saveOmpWorkPreset(current, selector());
@@ -340,7 +382,7 @@ export function modelLibrary({ catalog, connections, filters, onChat, onRefresh,
   const results = el("div", { class: "library-results" });
   const root = el("section", { class: "model-library", id: "models-detected-subscriptions", attrs: { "aria-label": "Model library" } },
     el("div", { class: "library-heading" }, el("h2", { text: "Model library" }), count,
-      button("New preset", () => createPreset(onRefresh))),
+      button("New preset", () => createPreset(onRefresh, items))),
     el("div", { class: "library-tools" }, el("div", { class: "library-search" }, icon("search"), search), source),
     results);
   // The catalog contains saved routes. Ask the same menu as Chat for unsaved Nitro routes.
@@ -393,7 +435,7 @@ export function modelLibrary({ catalog, connections, filters, onChat, onRefresh,
       const row = el("button", { type: "button", class: "library-item", disabled: unavailable,
         title: unavailable && preset ? detail : item.raw || (item.connection_id ? item.model_label : item.selector),
         attrs: { "data-kind": item.kind, "data-choice": [item.kind, item.engine, item.connection_id, item.selector].join("|") },
-        on: { click: () => choose(item, { onChat, onRefresh, current }) } },
+        on: { click: () => choose(item, { onChat, onRefresh, current, items }) } },
         icon(cli ? "computer" : preset ? "pin" : "models"),
         el("span", { class: "library-name" }, el("strong", { text: modelName(item) }), el("span", { text: detail })),
         unavailable || active ? el("small", { text: unavailable ? "Unavailable" : active }) : null,
@@ -423,6 +465,6 @@ export function modelLibrary({ catalog, connections, filters, onChat, onRefresh,
   source.addEventListener("change", reset);
   findOffers();
   paint();
-  setOpener("preset", (draft) => createPreset(onRefresh, "", "", draft), { owner: root });
+  setOpener("preset", (draft) => createPreset(onRefresh, items, "", "", draft), { owner: root });
   return root;
 }

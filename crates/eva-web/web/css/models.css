@@ -59,6 +59,10 @@
 .library-dialog .dialog-title { min-width: 0; }
 .library-dialog .dialog-body { display: grid; gap: var(--space-5); grid-template-columns: minmax(0, 1fr); }
 .library-dialog .dialog-body > button { justify-self: start; }
+.library-roles { display: grid; gap: var(--space-4); }
+.library-roles:empty { display: none; }
+.library-role { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--space-2); }
+.library-role .btn { min-height: 38px; }
 .library-dialog :is(p, .field) { margin: 0; }
 .library-dialog .library-model-id { font-size: var(--text-base); color: var(--text-muted); }
 .library-dialog .actions { justify-content: flex-end; flex-wrap: wrap; padding: var(--space-6); border-top: 1px solid var(--border); }
