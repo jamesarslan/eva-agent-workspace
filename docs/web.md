@@ -123,6 +123,14 @@ With the message, the model gets the title and the ID of what you mentioned. For
 
 A mentioned file is written as `@path` in the text. The coding agents read it from there. Eva Native can open it with its own file tools.
 
+### Create a local agent from a chat
+
+In **Chat** on the computer running Eva, open **…** beside a conversation and choose **New local agent…**. Name the agent, edit the task and choose a model on this computer or your local network. For example, ask it to turn meeting notes into a list of decisions and open questions.
+
+To use the conversation, check **Use … in the first draft** and choose **Create agent**. Check the chat name and model in the draft. Remove the mention with **×** or edit the request before you send. Only sending the mention gives the model the [short excerpt](#use-another-chat-in-a-message). The saved task includes no chat history.
+
+The new agent starts read-only with one model and no backup. Connected apps, web search, learning from replies, shared memory and chat recall start off. Open **Agents** to change the task or use it again. As with other chats, choosing a different model can send your message and the excerpt to that model.
+
 ### Images, PDFs, videos and text files
 
 Drag files from another window onto the page, paste them, or choose **Files** behind **+**. While you drag, the page says **Drop to add it to your message**. Press Escape to stop. On a phone, **Files** opens the phone's own picker for photos, camera and files. A pasted screenshot becomes a picture. Text copied from a table stays text.

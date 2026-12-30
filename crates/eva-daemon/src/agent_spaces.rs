@@ -9,6 +9,7 @@ pub(crate) mod guide;
 pub(crate) mod learning;
 pub(crate) mod own_skills;
 mod life;
+mod local_task;
 pub(crate) mod model_words;
 pub(crate) mod notes;
 pub(crate) mod readiness;
@@ -767,12 +768,15 @@ pub(super) async fn save(
         )
             .into_response();
     }
-    let Some(edit) = body.ok().and_then(|Json(raw)| edit_of(raw)) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"Check the agent details."})),
-        )
-            .into_response();
+    let raw = body.ok().map(|Json(raw)| raw).unwrap_or_default();
+    let edit = if raw.get("local_task_model").is_some() {
+        local_task::new_agent(&st.cfg, &st.db, raw)
+    } else {
+        edit_of(raw).ok_or("Check the agent details.")
+    };
+    let edit = match edit {
+        Ok(edit) => edit,
+        Err(message) => return (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response(),
     };
     match apply(&st.db, edit) {
         Ok(id) => {

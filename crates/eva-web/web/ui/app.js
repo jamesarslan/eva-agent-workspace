@@ -192,14 +192,14 @@ import { renderMarket, skillDrafts } from "./view-market.js";
 import { renderUsage } from "./view-usage.js";
 import { renderConnections } from "./view-connections.js";
 import { renderLibrary } from "./view-library.js";
-import { archiveAgent, pinAgent, renderAgents } from "./view-agents.js";
+import { archiveAgent, localTaskAgent, pinAgent, renderAgents } from "./view-agents.js";
 import { leaveAgentDock, openBrowser, showBeside, syncAgentDock } from "./agent-dock.js";
 import { screensHere } from "./agent-screen.js";
 import { browserMeans, waitsForBrowser } from "./browser-needed.js";
 import { wireCodeCopy } from "./chat-actions.js";
 import { wireChatMenus } from "./chat-menus.js";
 import { namesComputers, withComputers } from "./computer-names.js";
-import { chatHref, forgetMentions, onRefer, withLinks, withNames, withoutLinks } from "./chat-references.js";
+import { chatHref, draftMention, forgetMentions, onRefer, withLinks, withNames, withoutLinks } from "./chat-references.js";
 import { closeMenu, openMenuOf, wireMenus } from "./menu.js";
 import { flash } from "./studio.js";
 import { announceFiles, copiesOf, goodFiles, keepOut, prepareFiles, sameFiles, sendFiles, takeOut } from "./chat-attachments.js";
@@ -210,7 +210,7 @@ import { chatModes, lastChosenMode, modeLabel, rememberMode, usualMode } from ".
 import { createChatHistory } from "./chat-history.js";
 import { createAnswer } from "./chat-streams.js";
 import { chatModelName } from "./chat-model-name.js";
-import { ACP_ENGINE_LABELS, activeRoutes, catalogChoices, matchesModel, selectorOf } from "./agent-model.js";
+import { ACP_ENGINE_LABELS, activeRoutes, catalogChoices, localTaskModels, matchesModel, selectorOf } from "./agent-model.js";
 import { CLI_MODEL_AGENTS, hostSignIn } from "./chat-model-picker.js";
 import { findRow, loadMenu, menuView, nextName, ompChatDefault, othersAnswer, rowName, watchMenu } from "./model-store.js";
 import { installCompanion, activity as petActivity, waiting as petWaiting, workNews as petNews } from "./pet.js";
@@ -7230,6 +7230,26 @@ const chatMenuHost = {
     showBeside(chat);
   },
   newChat: listHost.newChat,
+  localTask: isLoopbackHost() && !elsewhere && (ref => localTaskAgent(ref, async (id, model, include, active) => {
+    await Promise.all([refreshAgents(true), loadChatAccounts()]);
+    if (!active() || !chatMenuHost.inChat() || chatMenuHost.busy() ||
+        !localTaskModels(state.chatAccounts).some(c => matchesModel(c.model, model))) return false;
+    const prefs = state.agentSettings[id], o = prefs?.options;
+    const dot = state.dots.find(d => d.id === id);
+    // Never seed a draft under the current chat default if the new pin failed to load.
+    if (!dot?.enabled || dot.capability !== "read_only" || prefs?.archived || prefs?.revision !== 1 ||
+        !matchesModel(o?.model, model) || o.fallbacks?.length || o.worker_model?.engine ||
+        state.needsSignIn) return false;
+    startNewChat("", id);
+    if (include) {
+      const target = chatDestination();
+      if (state.chatDotId !== id || !state.chatNewDraft || state.chatDraft || !target.local ||
+          target.agent !== model.engine || target.profile !== model.profile ||
+          (!model.profile && target.selector !== model.model)) return false;
+      addToDraft("Apply your instructions to " + draftMention(ref));
+    }
+    return true;
+  })),
   pinned: (id) => readPinnedChats().has(id),
   pin: (id) => {
     togglePinnedChat(readPinnedChats(), id);

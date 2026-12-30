@@ -104,7 +104,8 @@ export function mentionNodes(text) {
 let insert = null;
 /** The page tells how a text gets into the draft: insert(text, { fresh }). */
 export const onRefer = run => { insert = run; };
-export const referTo = (ref, { fresh = false } = {}) => insert?.("@" + nameOf(ref) + " ", { fresh });
+export const draftMention = ref => "@" + nameOf(ref) + " ";
+export const referTo = (ref, { fresh = false } = {}) => insert?.(draftMention(ref), { fresh });
 
 // ---------------------------------------------------------------------------
 // The message box: the row of chips, the list on "@", and pasted addresses

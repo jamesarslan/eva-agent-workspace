@@ -5,9 +5,9 @@ import { icon } from "./components.js";
 import { chatHref } from "./chat-references.js";
 import { exportAgent, loadTemplate, markdownActions, readNotes } from "./agent-transfer.js";
 import { reviewSuggestions, discardSuggestions, isNote, listSuggestions } from "./agent-suggestions.js";
-import { request, fetchProjects, fetchLocalPlugins, fetchModelConnections } from "./api.js";
+import { request, fetchProjects, fetchLocalPlugins, fetchModelConnections, currentSessionRevision } from "./api.js";
 import { avatar, avatars, colors, styles } from "./companions.js";
-import { agentModelFields, engineLabel } from "./agent-model.js";
+import { agentModelFields, engineLabel, localTaskModels } from "./agent-model.js";
 import { byAttention } from "./agent-life.js";
 import { screenPane, screensHere } from "./agent-screen.js";
 import { screenSetup } from "./screen-setup.js";
@@ -332,6 +332,92 @@ function access(edit, record, projects, custom, follow, chosen) {
   }
   draw();
   return panel;
+}
+
+// Only the saved task and the local model go into the profile. A reference is
+// inserted into a fresh draft after the new agent and its pin have been read back.
+export function localTaskAgent(ref, open) {
+  const ui = sheet("New local agent", { center: true });
+  ui.dialog.classList.add("local-task-agent");
+  const session = currentSessionRevision();
+  const active = () => ui.dialog.open && session === currentSessionRevision();
+  const name = el("input", { class:"studio-input", type:"text", attrs:{"aria-label":"Agent name"}, maxLength:100, placeholder:"Handoff writer" });
+  const task = el("textarea", { class:"studio-input", attrs:{"aria-label":"Agent task"}, rows:3, maxLength:16000,
+    value:"Summarize decisions and open questions. List the next steps and who agreed to take them." });
+  const route = stack(), status = stack();
+  let selected, saving = false, created = "", include = false;
+  const source = check("Use “" + ref.title + "” in the first draft", include, value => { include = value; },
+    "Share a short excerpt only when you send.");
+  const cancel = action("Cancel", ui.close, "quiet");
+  const create = action("Create agent", save, "primary");
+  const error = (text, control) => {
+    status.replaceChildren(note(text, "error"));
+    control?.focus();
+    status.scrollIntoView({block:"nearest"});
+  };
+
+  async function load() {
+    selected = null;
+    create.disabled = true;
+    route.replaceChildren(loading("Finding local models…"));
+    try {
+      const report = await fetchModelConnections();
+      if (!active()) return;
+      const models = localTaskModels(report);
+      if (!models.length) {
+        route.replaceChildren(sub("Connect a model on this computer or your local network first."),
+          row(link("Local models", "#/models?tab=local"), action("Check again", load)));
+        return;
+      }
+      const choices = models.map((c,i) => [String(i),models.length > 1 ? c.label : c.item.model_label || c.label]);
+      const pick = i => { selected = models[i]?.model; create.disabled = !selected; };
+      const first = models.length === 1 ? "0" : "";
+      if (!first) choices.unshift(["","Choose a model",true]);
+      pick(first);
+      route.replaceChildren(field("Local model",select("Local model",choices,first,pick),
+        "Computer or local network only. No backup model, web search or apps."));
+    } catch (e) {
+      if (active()) route.replaceChildren(note(failure(e),"error"),row(action("Try again",load)));
+    }
+  }
+
+  async function save() {
+    if (!active() || saving || !selected) return;
+    if (!name.value.trim()) return error("Give this agent a name.", name);
+    if (!task.value.trim()) return error("Describe the task for this agent.", task);
+    saving = create.disabled = cancel.disabled = ui.body.inert = true;
+    status.replaceChildren(loading(created ? "Opening chat…" : "Creating agent…"));
+    try {
+      if (!created) {
+        const result = await send("/api/agents", {name:name.value.trim(), instructions:task.value.trim(), local_task_model:selected});
+        if (!result?.id) throw new Error();
+        created = result.id;
+      }
+      if (!active()) return;
+      if (!await open(created, selected, include, active)) throw new Error();
+      ui.close();
+    } catch (e) {
+      if (!active()) return;
+      ui.body.inert = false;
+      if (created) {
+        create.textContent = "Open chat";
+        cancel.textContent = "Close";
+        name.disabled = task.disabled = source.querySelector("input").disabled = true;
+        route.querySelector("select").disabled = true;
+        error("Agent saved. Check the model in Agents or try opening the chat again.");
+      } else if (e.status) error(failure(e), e.status === 409 ? name : null);
+      else error("Couldn’t confirm the save. Check Agents before trying again.");
+    } finally {
+      saving = create.disabled = cancel.disabled = false;
+      ui.body.inert = false;
+    }
+  }
+
+  ui.body.append(field("Name",name),field("Task",task,"This read-only agent will use these instructions in every chat."),
+    route, source, status);
+  ui.foot.append(cancel,create);
+  name.focus();
+  void load();
 }
 
 // `draft` is an unfinished editor to continue. `parent` is the open form this one belongs to.

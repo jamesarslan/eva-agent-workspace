@@ -14,6 +14,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Choose a [Native preset](docs/models-and-lanes.md#native-presets) in Models or with `eva native`. Chat, Work, the terminal, bots and routines can share a main model and a read-only worker. Pinned models keep their own settings. Run `eva run --no-workers` to work alone.
 
+- From a chat menu, choose [New local agent](docs/web.md#create-a-local-agent-from-a-chat) to save a task with one local model. You can mention that chat in the first draft to share a short excerpt when you send.
+
 ### Fixed
 
 - If a model runs out of space while writing a file, Eva discards the cut-off call. In writable folders it can retry with smaller edits up to twice within the remaining step limit.

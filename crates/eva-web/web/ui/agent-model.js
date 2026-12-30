@@ -54,6 +54,11 @@ export function catalogChoices(report) {
   return choices;
 }
 
+export function localTaskModels(report) {
+  return catalogChoices(report).filter(c => c.ready && c.model.engine === "harness" &&
+    c.item.category === "local" && ["lane","shared_provider"].includes(c.item.kind));
+}
+
 // On your own server an empty level means the one Eva asks for, so there it stays empty.
 const usualLevel = c => c?.levels.includes("default") || !c?.levels.includes(c.item.default_thinking) ? "" : c.item.default_thinking;
 function levelRows(c, first) {
