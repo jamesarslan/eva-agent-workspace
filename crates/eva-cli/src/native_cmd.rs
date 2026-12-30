@@ -26,14 +26,65 @@ pub(crate) enum Action {
     Use { name: String },
     /// Return to automatic model selection without removing any presets.
     Clear,
+    /// Pin a complete preset to one agent's automatic Native chats and routines.
+    #[cfg(feature = "full")]
+    Pin { agent: String, name: String },
+    /// Return one agent to the shared default.
+    #[cfg(feature = "full")]
+    Unpin { agent: String },
     /// Remove an inactive preset.
     Remove { name: String },
+}
+
+// Use the running owner's catalog so a typo cannot create a pin for a future bot.
+#[cfg(feature = "full")]
+fn pin(agent: &str, name: Option<&str>, json: bool) -> io::Result<ExitCode> {
+    use crate::chat::{daemon, talk};
+    use serde_json::json;
+    let update = || -> Result<_, String> {
+        let api = daemon::connect().map_err(|e| e.user_message())?;
+        let agents = talk::agents(api.as_ref()).map_err(|e| e.message)?;
+        let path = "/api/local/native-presets";
+        let catalog = api.get(path).map_err(|e| e.message)?;
+        let wanted = agent.trim();
+        let id = if name.is_none() && catalog["pins"].get(wanted).is_some() {
+            wanted // An archived bot can still be unpinned by ID.
+        } else if let Some(a) = agents.iter().find(|a| a.id == wanted) {
+            &a.id
+        } else {
+            let mut matching = agents.iter().filter(|a| a.name.eq_ignore_ascii_case(wanted));
+            match (matching.next(), matching.next()) {
+                (Some(a), None) => &a.id,
+                _ => return Err("Choose an exact agent ID from eva agents list.".into()),
+            }
+        };
+        let change = match name {
+            Some(name) => json!({"action":"pin","agent":id,"name":name}),
+            None => json!({"action":"unpin","agent":id}),
+        };
+        let body = json!({"revision":catalog["revision"],"change":change});
+        let saved = api.post(path, &body).map_err(|e| e.message)?;
+        Ok(json!({"agent":id,"preset":saved["pins"][id],"default":saved["active"]}))
+    };
+    match update() {
+        Err(why) => emit_error(&why, json, 1),
+        Ok(value) if json => print_json(&value),
+        Ok(value) => {
+            out_line(&format!("Agent {}  ·  {}", value["agent"].as_str().unwrap_or_default(),
+                value["preset"].as_str().unwrap_or("Follow default")))?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 pub(crate) fn run(action: Option<Action>, json: bool) -> io::Result<ExitCode> {
     let data = eva_data_dir();
     let change = match action.unwrap_or(Action::List) {
         Action::List => None,
+        #[cfg(feature = "full")]
+        Action::Pin { agent, name } => return pin(&agent, Some(&name), json),
+        #[cfg(feature = "full")]
+        Action::Unpin { agent } => return pin(&agent, None, json),
         Action::Add {
             name,
             primary,
@@ -103,6 +154,9 @@ pub(crate) fn run(action: Option<Action>, json: bool) -> io::Result<ExitCode> {
                 for (route, id) in &item.routes {
                     out_line(&format!("  {route} · {id}"))?;
                 }
+            }
+            for (agent, name) in &catalog.pins {
+                out_line(&format!("Agent {agent}  ·  {name}"))?;
             }
             if catalog.presets.is_empty() {
                 out_line("Save one with eva native add NAME --primary LANE [--worker LANE].")?;

@@ -4271,7 +4271,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         }
         db.native_preset.clone()
     } else if matches!(crate::local::checked_provider_default(db, "eva"), Ok(None)) {
-        crate::agent_spaces::routes::apply_preset(cfg, db, &mut lanes)?
+        crate::agent_spaces::routes::apply_agent_preset(cfg, db, &mut lanes, dot_id)?
     } else {
         None
     };

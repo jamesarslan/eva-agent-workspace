@@ -176,7 +176,7 @@ pub(crate) fn routine_routes(
     let pinned = !model.is_empty()
         || prefs.is_some_and(|p| p.has_own_model())
         || !matches!(local::checked_provider_default(db, "eva"), Ok(None));
-    let preset = if pinned { None } else { apply_preset(cfg, db, &mut lanes)? };
+    let preset = if pinned { None } else { apply_agent_preset(cfg, db, &mut lanes, &dot.id)? };
     lent::check_accounts(db, &mut lanes)?;
     let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { crate::router::purpose_for_dot(&dot.id) };
     let cap = super::CapabilityLevel::from_str_lossy(&dot.capability);
@@ -201,7 +201,16 @@ pub(crate) fn apply_preset(
     db: &EvaDb,
     lanes: &mut Vec<Lane>,
 ) -> Result<Option<eva_helpers::presets::Preset>, String> {
-    let Some(preset) = eva_helpers::presets::selected(&db.data_dir(), None)? else {
+    apply_agent_preset(cfg, db, lanes, "")
+}
+
+pub(crate) fn apply_agent_preset(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    lanes: &mut Vec<Lane>,
+    agent: &str,
+) -> Result<Option<eva_helpers::presets::Preset>, String> {
+    let Some(preset) = eva_helpers::presets::for_agent(&db.data_dir(), agent)? else {
         return Ok(None);
     };
     *lanes = vec![preset_lane(cfg, db, &preset.primary)?];

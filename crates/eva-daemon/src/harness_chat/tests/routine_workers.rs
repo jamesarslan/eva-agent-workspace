@@ -16,6 +16,10 @@ fn routine_preset_workers_are_read_only_and_respect_private_and_pinned_runs() {
         sse_text("No workers requested."),
     ]);
     let (dir, cfg, db, dot) = with_preset(&url);
+    let data = &db.data_dir();
+    use eva_helpers::presets::{update, Change};
+    update(data, Change::Clear, |_| Ok(())).unwrap();
+    update(data, Change::Pin { agent: dot.id.clone(), name: "daily".into() }, |_| Ok(())).unwrap();
     let file = dir.join("ws/private.md");
     std::fs::write(&file, "DO_NOT_FORWARD").unwrap();
     eva_approvals::protect_secret_file(&file);

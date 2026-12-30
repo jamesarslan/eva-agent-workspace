@@ -1065,9 +1065,29 @@ tool and cannot use it if the session does not provide it. Ordinary workers keep
 their usual model. Direct calls stay with the main model. A planning pass in
 `eva run` uses the planner when assigned.
 
-Automatic Native bots and eligible routines follow the active preset. A pinned
-agent keeps its own models. Copying models into an agent copies only main and
-worker. Private and free-search routines do not use specialist workers.
+To keep a whole preset on one bot, open **Agents → Native preset** on its
+card, check the models and choose **Pin to agent**. Choose **Unpin** to return
+to the computer default. The terminal uses the same running Eva. Replace
+`demo-agent` with an exact agent ID or a unique name from `eva agents list`.
+
+```sh
+eva native pin demo-agent coding
+eva native list
+eva native unpin demo-agent
+```
+
+The pin applies to automatic Native chats and eligible routines. It stays in
+place when the shared default changes. Choose Automatic for the agent’s main
+model before pinning. An explicit model or account selection takes priority.
+Copy models in the editor still copies only the main and worker models.
+Private and free-search routines do not use specialist workers. Unpin a preset
+from its agents before removing it.
+
+Keep reviewer assignments under 2,400 bytes. A larger assignment returns a
+request for shorter evidence before any worker starts. Each reviewer gets up
+to three steps, three tool calls, 2,048 output tokens per model request and
+90 seconds. A timeout leaves the review incomplete. The lead can still
+verify the result or explain what it could not check.
 
 ![A saved Native preset assigns a reviewer and a file reader](images/native-role-preset.png)
 

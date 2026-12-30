@@ -1005,6 +1005,10 @@ impl Accounts {
             lane_reachability: None,
             freehand_turbo: turbo,
         });
+        let native = eva_helpers::presets::load(&self.db.data_dir()).unwrap_or_default();
+        let pinned: std::collections::BTreeMap<_, _> = native.pins.iter()
+            .filter_map(|(id, name)| Some((id, native.choose(Some(name)).ok()??)))
+            .collect();
         let mut out = json!({"model_connections":entries,"vendor_profiles":vendor_profiles,
         "agent_sign_in":sign_in_options,
         "vertex_adc_hint":eva_local::presets::cached_google_credentials(),
@@ -1014,7 +1018,8 @@ impl Accounts {
             "freehand":{"supported":fh,"detail":freehand_reason}
         },
         "active_summary": bundle.active_summary,
-        "active_native_preset": eva_helpers::presets::selected(&self.db.data_dir(), None).ok().flatten(),
+        "active_native_preset": native.choose(None).ok().flatten(),
+        "agent_native_presets": pinned,
         "native_first": bundle.native_first,
         "untested_models": [],
         "catalog": bundle.catalog});

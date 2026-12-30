@@ -164,7 +164,7 @@ function presetPicker(options, sources, main) {
         details.replaceChildren(sub("Main · " + describe(primary, first)),
           sub("Worker · " + (separate ? describe(worker, other) : "Same as main")));
         if (Object.keys(routes || {}).length) {
-          details.append(sub("Copy models pins only the main and worker. Leave this agent on Automatic to follow all roles and tools in the default preset."));
+          details.append(sub("Copy models pins only the main and worker. To keep all roles and tools, save Automatic and choose Native preset on the agent card."));
         }
         if (copy.disabled) return;
         const promoted = options.fallbacks.findIndex(m => matchesModel(m, first.model));

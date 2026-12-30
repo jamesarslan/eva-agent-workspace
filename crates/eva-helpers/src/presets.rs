@@ -95,6 +95,8 @@ impl Preset {
 pub struct Catalog {
     pub presets: Vec<Preset>,
     pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pins: std::collections::BTreeMap<String, String>,
 }
 
 impl Catalog {
@@ -127,11 +129,28 @@ pub fn load(data: &Path) -> Result<Catalog, String> {
         }
     }
     catalog.choose(None)?;
+    for (agent, name) in &catalog.pins {
+        validate_agent(agent)?;
+        catalog.choose(Some(name))?;
+    }
     Ok(catalog)
 }
 
 pub fn selected(data: &Path, name: Option<&str>) -> Result<Option<Preset>, String> {
     load(data)?.choose(name)
+}
+
+/// Resolve a bot's entire lineup using one snapshot of both pins and defaults.
+pub fn for_agent(data: &Path, agent: &str) -> Result<Option<Preset>, String> {
+    let list = load(data)?;
+    list.choose(list.pins.get(agent).map(String::as_str))
+}
+
+fn validate_agent(agent: &str) -> Result<(), String> {
+    if agent.is_empty() || agent.len() > 256 || agent.trim() != agent || agent.chars().any(char::is_control) {
+        return Err("Choose an existing agent.".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +159,8 @@ pub enum Change {
     Add { preset: Preset },
     Use { name: String },
     Clear,
+    Pin { agent: String, name: String },
+    Unpin { agent: String },
     Remove { name: String },
 }
 
@@ -204,7 +225,20 @@ pub fn update_reviewed(
             catalog.active = Some(name);
         }
         Change::Clear => catalog.active = None,
+        Change::Pin { agent, name } => {
+            validate_agent(&agent)?;
+            check(&catalog.choose(Some(&name))?.ok_or(MISSING)?)?;
+            catalog.pins.insert(agent, name);
+        }
+        Change::Unpin { agent } => {
+            if catalog.pins.remove(&agent).is_none() {
+                return Err("This agent has no pinned preset.".into());
+            }
+        }
         Change::Remove { name } => {
+            if catalog.pins.values().any(|pin| pin == &name) {
+                return Err("Unpin this preset from its agents before removing it.".into());
+            }
             if catalog.active.as_ref() == Some(&name) {
                 return Err("Choose another preset or clear the default first.".into());
             }
@@ -227,6 +261,28 @@ pub fn update_reviewed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agent_pins_keep_their_whole_lineup_when_the_default_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let mut pinned = sample();
+        pinned.routes.insert("reviewer".into(), "fast".into());
+        let other = Preset { name: "other".into(), primary: "other".into(), ..sample() };
+        let save = |op| update(data, op, |_| Ok(()));
+        save(Change::Add { preset: pinned.clone() }).unwrap();
+        save(Change::Add { preset: other.clone() }).unwrap();
+        save(Change::Pin { agent: "demo".into(), name: pinned.name.clone() }).unwrap();
+        assert_eq!(selected(data, None).unwrap(), None);
+        save(Change::Use { name: other.name.clone() }).unwrap();
+        assert_eq!(for_agent(data, "demo").unwrap(), Some(pinned.clone()));
+        assert_eq!(for_agent(data, "another").unwrap(), Some(other.clone()));
+        assert!(save(Change::Remove { name: pinned.name.clone() }).is_err());
+        assert!(save(Change::Pin { agent: "demo".into(), name: "missing".into() }).is_err());
+        save(Change::Unpin { agent: "demo".into() }).unwrap();
+        assert_eq!(for_agent(data, "demo").unwrap(), Some(other));
+        save(Change::Remove { name: pinned.name }).unwrap();
+    }
+
     fn sample() -> Preset {
         Preset {
             name: "coding".into(),

@@ -24,6 +24,18 @@ fn catalog(cfg: &EvaConfig, db: &EvaDb, body: Option<Bytes>) -> Result<Value, St
         Some(body) => {
             let request: ReviewedChange = serde_json::from_slice(&body)
                 .map_err(|_| "Check the Native preset request and try again.")?;
+            if let Change::Pin { agent, .. } = &request.change {
+                let prefs = crate::agent_spaces::load(db, agent)?;
+                if db.get_dot(agent)?.is_none() || prefs.as_ref().is_some_and(|p| p.archived) {
+                    return Err("Choose an existing, unarchived agent.".into());
+                }
+                if prefs.as_ref().is_some_and(|p| p.has_own_model()) {
+                    return Err("Set this agent’s main model to Automatic before pinning a preset.".into());
+                }
+                if !matches!(crate::local::checked_provider_default(db, "eva"), Ok(None)) {
+                    return Err("A provider account is pinned for Native. Review that selection in Models first.".into());
+                }
+            }
             presets::update_reviewed(
                 &dir,
                 request.change,
@@ -46,7 +58,7 @@ fn catalog(cfg: &EvaConfig, db: &EvaDb, body: Option<Bytes>) -> Result<Value, St
         .map(|l| json!({"id": l.id, "label": l.display_label(&l.id)}))
         .collect();
     Ok(json!({
-        "revision":revision(&list), "active":list.active, "presets":list.presets, "lanes":choices, "roles":presets::ROLES, "tools":presets::TOOLS
+        "revision":revision(&list), "pins":list.pins, "active":list.active, "presets":list.presets, "lanes":choices, "roles":presets::ROLES, "tools":presets::TOOLS
     }))
 }
 
