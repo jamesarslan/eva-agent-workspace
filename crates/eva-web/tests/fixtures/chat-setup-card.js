@@ -137,6 +137,13 @@
     };
     await wait(() => $('.chat-thread-item[aria-current="true"]') && $("#chat-input"), "a saved conversation");
     await say("Write me a brief every weekday");
+    // This request opens the local schedule editor first. The assistant's
+    // setup card still needs to work when the person chooses a normal reply.
+    const chat = () => [...document.querySelectorAll("#chat-schedule[open] button")]
+      .find(b => b.textContent === "Send as chat");
+    await wait(chat, "send a scheduling request as chat");
+    check(!saved.length && !calls.length, "sent before choosing chat");
+    chat().click();
     await wait(() => card()?.innerText.includes("Morning desk"), "setup card");
     await wait(() => reachable("Set it up"), "Set it up is not where a person can press it");
     const text = card().innerText;
