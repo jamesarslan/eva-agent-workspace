@@ -127,7 +127,7 @@ A mentioned file is written as `@path` in the text. The coding agents read it fr
 
 In **Agents**, open **Edit → Models → Copy a Native preset**. Choose a [saved preset](models-and-lanes.md#native-presets) and review both models. **Copy models** puts the choices in the editor. Adjust the main model, worker or reasoning level and choose **Save changes**. The saved preset and other agents stay as they were. Later edits to the preset do not change these copies.
 
-The worker handles read-only tasks when the agent can delegate. Copying a preset grants no new access. If either model is unavailable, choose another preset or check **Models**. Agents pinned to a single local model keep their own picker.
+Enable **Let Eva decide when to ask this worker** to offer the worker in eligible Native chats and routines. Otherwise you can still ask for helpers explicitly. Choosing a different main or worker model resets the option. The worker handles read-only tasks when the agent can delegate. Copying a preset grants no new access. If either model is unavailable, choose another preset or check **Models**. Agents pinned to a single local model keep their own picker.
 
 ### Create a local agent from a chat
 
@@ -361,7 +361,7 @@ Choose an existing agent or name a new read-only one. Check the instructions, ti
 
 ![Choosing a new agent, time and model for a morning briefing](images/schedule-from-chat.png)
 
-**Use free web search only** limits the routine to public search sources that need no API key and direct page reads. It cannot use connected apps, a signed-in browser or other agents. The model itself may cost money. A new agent created with this option has internet access in its own chats, which use your usual web settings. If the run finds no public sources, Eva reports a failure instead of publishing an unsupported briefing.
+**Use free web search only** limits the routine to public search sources that need no API key and direct page reads. It can only search the web and read public pages. It receives the task and agent instructions without shared memory, files, apps or the previous answer. Leave private details out of the instructions. The model itself may cost money. A new agent created with this option has internet access in its own chats, which use your usual web settings. Eva checks for public results and checks any links in the answer against this run’s sources. If the check still fails after a reminder, Eva reports the failure in Routines. A matching link does not prove a claim is true.
 
 Review the next date and confirm. Eva saves the agent and schedule together. Keep Eva running and open **Routines** to see results, pause or run it now.
 

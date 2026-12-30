@@ -84,6 +84,46 @@ fn routine_preset_workers_are_read_only_and_respect_private_and_pinned_runs() {
 }
 
 #[test]
+fn an_assigned_worker_needs_an_opt_in_and_respects_the_routine_scope() {
+    let (url, requests) = spawn_scripted_openai(vec![
+        sse_text("Solo."),
+        sse_tool_call("a", "task", r#"{"tasks":["Look for open items"]}"#),
+        sse_text("One open item."),
+        sse_text("Check delivery."),
+        sse_text("Pinned."),
+        sse_text("Private."),
+        sse_text("Missing."),
+    ]);
+    let (dir, cfg, db, dot) = with_preset(&url);
+    let run = |id: &str, offer: bool, worker: &str, model: &str, given| {
+        let options = json!({
+            "model": {"engine":"harness", "model":"lane:lead"},
+            "worker_model": {"engine":"harness", "model":worker},
+        });
+        db.open_conn().unwrap().execute(
+            "INSERT OR REPLACE INTO agent_settings(dot_id,revision,profile_id,custom,archived,options,offer_worker)
+             VALUES('eva',1,'',0,0,?1,?2)",
+            rusqlite::params![options.to_string(), offer],
+        ).unwrap();
+        run_routine_harness_turn_with_env(
+            &cfg, &db, &dot, "", id, "Check the open items", model, &[],
+            Reading { given, ..Reading::default() }, 20, &AtomicBool::new(false), None, &BinEnv::default(),
+        ).unwrap().answer
+    };
+    assert_eq!(run("off", false, "lane:first", "", Given::Nothing), "Solo.");
+    assert_eq!(run("on", true, "lane:first", "", Given::Nothing), "Check delivery.");
+    assert_eq!(run("pin", true, "lane:first", "lane:lead", Given::Nothing), "Pinned.");
+    assert_eq!(run("private", true, "lane:first", "", Given::Private), "Private.");
+    assert_eq!(run("gone", true, "lane:missing", "", Given::Nothing), "Missing.");
+    let log = requests.lock().unwrap();
+    assert_eq!(log[2]["model"], "first");
+    for (i, request) in log.iter().enumerate() {
+        assert_eq!(tool_names_in_request(request).contains("task"), matches!(i, 1 | 3));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn routine_preset_workers_never_replace_an_agents_own_choices_even_for_the_same_primary() {
     let task = || sse_tool_call("a", "task", r#"{"tasks":["Look for notes"]}"#);
     let (url, requests) = spawn_scripted_openai(vec![
@@ -149,12 +189,17 @@ fn free_search_routine_has_public_web_tools_without_other_agents_or_apps() {
     let (dir, mut cfg, db, dot) = with_preset(&url);
     cfg.web.enabled = true;
     cfg.web.reader_url = "https://reader.example.com".into();
+    db.patch_core_state("demo", "Private reminder", "preference").unwrap();
+    let thread = db.create_thread(&dot.id, "Briefing").unwrap();
+    db.append_message_in_thread(&dot.id, &thread.id, "assistant", "lead", "Private summary from yesterday").unwrap();
+    assert!(db.render_core_memory_yaml().contains("Private reminder"));
+    assert!(previous_answer(&db, &dot.id, &thread.id).contains("Private summary from yesterday"));
     let run = |given, plugins: &[String], sites: &[String]| {
         run_routine_harness_turn_with_env(
             &cfg,
             &db,
             &dot,
-            "",
+            &thread.id,
             "brief",
             "Find today's news",
             "",
@@ -181,10 +226,13 @@ fn free_search_routine_has_public_web_tools_without_other_agents_or_apps() {
     let log = requests.lock().unwrap();
     assert_eq!(log.len(), 2);
     assert!(log[1].to_string().contains("Use search_web"));
-    let tools = tool_names_in_request(&log[0]);
-    assert!(tools.contains("search_web") && tools.contains("read_page"));
-    for denied in ["live_lookup", "use_plugin_tool", "load_plugin_tools", "task", "start_workbench_run"] {
-        assert!(!tools.contains(denied), "{denied}");
+    for request in log.iter() {
+        let tools = tool_names_in_request(request);
+        assert_eq!(tools, BTreeSet::from(["search_web".to_owned(), "read_page".to_owned()]));
+        let sent = request.to_string();
+        for private in ["Private reminder", "Private summary from yesterday", "<workbench_live>"] {
+            assert!(!sent.contains(private), "{private}");
+        }
     }
     let _ = std::fs::remove_dir_all(dir);
 }

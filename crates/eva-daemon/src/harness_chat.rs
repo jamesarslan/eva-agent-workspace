@@ -4615,7 +4615,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     };
     // A project opened just to read and a read-only lane keep their
     // existing tools unless the person explicitly asks for a team.
-    let automatic = preset.is_some() && (project.is_none() || role == ToolRole::FullAccess)
+    // Only the route bound to the reviewed agent revision may opt in.
+    // A different model selected in Chat pauses the agent's routing.
+    let offer = agent_worker.is_some() && db.agent.as_ref().is_some_and(|p| p.options.offer_worker);
+    let automatic = (preset.is_some() || offer) && (project.is_none() || role == ToolRole::FullAccess)
         && !lanes.iter().any(|lane| lane.enabled && lane.read_only);
     let team_enabled = (automatic || directives.workers) && !desktop && !reference && outside.agents
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
@@ -5927,7 +5930,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
     let prefs = crate::agent_spaces::routine_profile(db, dot_id, plugins)?;
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     let work = eva_worklevel::current_level(&db.data_dir());
-    let (role, _) = harness_policy_at_work_level(cap, work);
+    let role = if reading.free_search { ToolRole::PublicSearch } else { harness_policy_at_work_level(cap, work).0 };
     let eva_tool_policy = eva_tool_policy_at_work_level(cap, work);
 
     let data_dir = db.data_dir();
@@ -5974,8 +5977,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
         cfg, db, dot, prefs.as_ref(), model, outside.agents, reading.workers_requested,
     )?;
 
-    // Private agent notebooks and chat recall are only for direct chats.
-    let core_memory_yaml = if prefs.as_ref().is_some_and(|p| !p.options.shared_memory) {
+    // Do not give a public search the agent's notes, recent work or a
+    // previous answer that might have come from a private source.
+    let core_memory_yaml = if reading.free_search || prefs.as_ref().is_some_and(|p| !p.options.shared_memory) {
         String::new()
     } else {
         db.render_core_memory_yaml()
@@ -6014,7 +6018,11 @@ pub(crate) fn run_routine_harness_turn_with_env(
         .map(|s| s.system_prompt_block())
         .unwrap_or_default();
 
-    let workbench_block = build_workbench_state_block(cfg, db, eva_tool_policy);
+    let (previous, workbench_block) = if reading.free_search {
+        (String::new(), String::new())
+    } else {
+        (previous_answer(db, dot_id, thread_id), build_workbench_state_block(cfg, db, eva_tool_policy))
+    };
 
     let sys_prompt = format!(
         "You are {} ({}). Capability: {}.\n{}\n{}\n{}\n{} {}{}\nThis is a scheduled routine running with nobody watching. You cannot run commands, write or edit files, or use actions that need approval; if a step is refused, go on without it and answer with what you can read.{}{}\n\n{}{}{}",
@@ -6027,7 +6035,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         ROUTINE_SCHEDULE_INSTRUCTION,
         ROUTINE_UNATTENDED_ANSWER_INSTRUCTION,
         if team_enabled { eva_helpers::presets::WORKER_GUIDANCE } else { "" },
-        previous_answer(db, dot_id, thread_id),
+        previous,
         if sites.is_empty() { String::new() } else { screen::SiteReader::prompt(sites, place) },
         core_memory_yaml,
         workbench_block,
@@ -6099,44 +6107,48 @@ pub(crate) fn run_routine_harness_turn_with_env(
             session: Arc::clone(ps),
         }));
     }
-    extra_tools.push(Box::new(AskUserTool::new(Arc::new(
-        AutoDeclineQuestionGate::new(),
-    ))));
-    extra_tools.push(Box::new(UpdateTodoTool::new()));
     let outside_content = Arc::new(AtomicBool::new(reading.given != Given::Nothing));
-    extra_tools.extend(build_eva_tools(
-        cfg,
-        db,
-        dot_id,
-        thread_id,
-        "routine",
-        cap,
-        prompt,
-        &core_memory_yaml,
-        Arc::clone(&notices_shared),
-        PluginApprovalMode::Unattended {
-            refused: Arc::clone(&refused_shared),
-        },
-        Arc::clone(&lane_read_only),
-        Arc::new(Mutex::new(Vec::new())),
-        bin_env,
-        eva_actions::NoteGuard {
-            separate: prefs.as_ref().is_some_and(|p| !p.options.shared_memory),
-            outside: Arc::clone(&outside_content),
-            drafts: None,
-        },
-        // A Work run would not inherit this routine’s search restriction.
-        Outside { web: outside.web && !reading.free_search, ..outside },
-        lanes.clone(),
-    ));
-    let proposal = crate::agent_spaces::suggestions::proposed::Proposal::of(db, run_id);
-    extra_tools.extend(proposal.as_ref().map(|p| p.tool()));
-    let limit = prefs.as_ref().and_then(|p| p.options.tools.as_ref()).map(|scope| scope.skills.as_slice());
-    let mut extra_skills = crate::market::available_skills(
-        cfg, db, dot_id, cap, &ws_path, limit, prefs.as_ref(), None, false,
-    );
-    crate::agent_spaces::own_skills::offer(db, dot_id, prefs.as_ref(), limit, &mut extra_skills);
-    meter.track(&mut extra_skills);
+    let (proposal, extra_skills) = if reading.free_search {
+        (None, Vec::new())
+    } else {
+        extra_tools.push(Box::new(AskUserTool::new(Arc::new(
+            AutoDeclineQuestionGate::new(),
+        ))));
+        extra_tools.push(Box::new(UpdateTodoTool::new()));
+        extra_tools.extend(build_eva_tools(
+            cfg,
+            db,
+            dot_id,
+            thread_id,
+            "routine",
+            cap,
+            prompt,
+            &core_memory_yaml,
+            Arc::clone(&notices_shared),
+            PluginApprovalMode::Unattended {
+                refused: Arc::clone(&refused_shared),
+            },
+            Arc::clone(&lane_read_only),
+            Arc::new(Mutex::new(Vec::new())),
+            bin_env,
+            eva_actions::NoteGuard {
+                separate: prefs.as_ref().is_some_and(|p| !p.options.shared_memory),
+                outside: Arc::clone(&outside_content),
+                drafts: None,
+            },
+            outside,
+            lanes.clone(),
+        ));
+        let proposal = crate::agent_spaces::suggestions::proposed::Proposal::of(db, run_id);
+        extra_tools.extend(proposal.as_ref().map(|p| p.tool()));
+        let limit = prefs.as_ref().and_then(|p| p.options.tools.as_ref()).map(|scope| scope.skills.as_slice());
+        let mut extra_skills = crate::market::available_skills(
+            cfg, db, dot_id, cap, &ws_path, limit, prefs.as_ref(), None, false,
+        );
+        crate::agent_spaces::own_skills::offer(db, dot_id, prefs.as_ref(), limit, &mut extra_skills);
+        meter.track(&mut extra_skills);
+        (proposal, extra_skills)
+    };
 
     let mut lane_options = LaneModelOptions {
         context_window: prefs.as_ref().and_then(|p| p.context_window()),

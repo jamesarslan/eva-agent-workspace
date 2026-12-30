@@ -2757,10 +2757,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         : (question) => sendChatMessage(question.content, undefined, true, question),
       onStopToChoose: stopToChooseModel,
       // Said before it happens, also when nobody has to be asked.
-      switchNote: destination.outsideWorker && !destination.issue
-        ? "Eva may send independent tasks and the files they need to " + destination.outsideWorker + "."
-        : destination.standIn && !destination.issue
-        ? "If this model does not answer, " + destination.standIn.name + " reads this chat and answers." : destination.review && !destination.ask && !destination.local && !destination.sameModel
+      switchNote: (destination.outsideWorker || destination.standIn) && !destination.issue
+        ? [workerNotice(destination), destination.standIn && "If this model does not answer, " + destination.standIn.name + " reads this chat and answers."].filter(Boolean).join(" ")
+        : destination.review && !destination.ask && !destination.local && !destination.sameModel
         ? "Your next message and this chat’s history go to " + (modelName(destination.target) || destination.label) + "." : "",
       chatQueue: state.chatQueue,
       onSteerQueue: steerChat,
@@ -9398,6 +9397,10 @@ function nearModel(agent, profile, target, row, space) {
   return findRow({ engine: "harness", profile: "", model: lane })?.account?.local === true;
 }
 
+function workerNotice(destination) {
+  return destination.outsideWorker ? "Eva may send independent tasks and the files they need to " + destination.outsideWorker + "." : "";
+}
+
 function chatDestination() {
   const rows = state.chatNewDraft ? [] : state.chatMessages;
   const prevUser = rows.findLast(m => m.sender === "user");
@@ -9493,9 +9496,20 @@ function chatDestination() {
     (localTaskModels(state.chatAccounts).some(c => matchesModel(c.model, space.options.model)) &&
       findRow({engine:agent,profile,model:target})?.account?.local !== false));
   const standIn = near ? outsideStandIn(agent, profile, target, selector, space) : null;
-  const outsideWorker = near && preset?.worker && preset.worker !== preset.primary &&
-    !nearModel(agent, "", "lane:" + preset.worker, null, space) && !screenQuestion &&
-    (!project || projectTools) ? preset.worker : "";
+  const routes = !state.chatConnection && space && healthHasFeature("native_agent_routes") &&
+    (!project || state.projects?.some(p=>p.id===project && !p.sandbox_enabled))
+    ? activeRoutes(space.options,agent,profile,state.chatNativeModel,state.chatAccounts) : null;
+  if (routes) routes.paused = state.pausedAgentRoutes.has(state.chatDotId);
+  const agentRouting = Boolean(routes && !routes.paused);
+  const assigned = agentRouting && space.options.offer_worker && routes.worker && space.options.worker_model;
+  let outsideWorker = "";
+  if (near && !screenQuestion && (!project || projectTools)) {
+    if (assigned && !nearModel(agent, assigned.profile, assigned.model, null, space)) {
+      outsideWorker = routes.worker;
+    } else if (preset?.worker && preset.worker !== preset.primary && !nearModel(agent, "", "lane:" + preset.worker, null, space)) {
+      outsideWorker = preset.worker;
+    }
+  }
   const local = near && !standIn && !outsideWorker;
   const effectiveTarget = !profile ? effectiveModelTarget(agent, selector, space) : "";
   const sameWriter = m => Boolean(m && sameAccount(m) && (profile ||
@@ -9605,11 +9619,6 @@ function chatDestination() {
     id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
     description: "Hosted Chat checks changes and commands. You can allow similar reads in this chat when offered.",
   }] : choices;
-  const routes = !state.chatConnection && space && healthHasFeature("native_agent_routes") &&
-    (!project || state.projects?.some(p=>p.id===project && !p.sandbox_enabled))
-    ? activeRoutes(space.options,agent,profile,state.chatNativeModel,state.chatAccounts) : null;
-  if (routes) routes.paused = state.pausedAgentRoutes.has(state.chatDotId);
-  const agentRouting=Boolean(routes && !routes.paused);
   return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview };
 }
@@ -9683,6 +9692,7 @@ function confirmChatHandoff(destination, { send: sendsNow = true } = {}) {
             : destination.agent === "classic" ? "Classic uses the six most recent messages."
             : "This agent will read the saved questions and replies in this chat again.") +
           (destination.standIn ? " If it does not answer, " + destination.standIn.name + " reads them instead." : "") +
+          (destination.outsideWorker ? " " + workerNotice(destination) : "") +
           " The provider may count them toward usage. Start a new chat to leave this history here." }),
         el("label", { class: "check-row" }, always, el("span", { text: "Don’t ask again for this chat" })),
         el("div", { class: "chat-handoff-actions" }, cancel, send)),

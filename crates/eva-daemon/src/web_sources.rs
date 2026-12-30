@@ -153,8 +153,8 @@ impl Pages {
             return Err("The agent found no public sources for this run. Check web search or try another model.");
         }
         let cited = links(answer);
-        if !cited.is_empty() && !cited.iter().any(|url| seen.known.contains(&key(url))) {
-            return Err("None of the links in the answer came from this run’s web results.");
+        if cited.iter().any(|url| !seen.known.contains(&key(url))) {
+            return Err("A link in this answer did not come from this run’s web results.");
         }
         Ok(())
     }

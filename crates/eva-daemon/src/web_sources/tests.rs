@@ -138,6 +138,9 @@ fn a_scheduled_brief_checks_current_results_before_publishing() {
     assert!(pages.check_brief(answer).is_err());
     pages.observer()(seen("https://example.com/news", "News", false));
     assert!(pages.check_brief("See https://example.com/unseen").is_err());
+    let mixed = "See https://example.com/news and https://example.com/unseen";
+    assert!(reminder(mixed).is_some());
+    assert!(pages.check_brief(mixed).is_err());
     assert!(reminder("A report without a link").is_some());
     assert!(reminder(answer).is_none());
     assert!(pages.check_brief(answer).is_ok());

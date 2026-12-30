@@ -121,6 +121,9 @@ pub(crate) struct Options {
     local_model_only: bool,
     fallbacks: Vec<Model>,
     worker_model: Model,
+    /// An owner may offer this agent's chosen worker without asking in each message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) offer_worker: bool,
     context_window: usize,
     pub screen: Screen,
     pub machine: String,
@@ -188,6 +191,7 @@ impl Default for Options {
             local_model_only: false,
             fallbacks: Vec::new(),
             worker_model: Model::default(),
+            offer_worker: false,
             context_window: 0,
             screen: Screen::Off,
             machine: String::new(),

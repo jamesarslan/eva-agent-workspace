@@ -195,12 +195,15 @@
       field("Worker model").selectedOptions[0].textContent.includes("Model four") &&
       field("Backup 1").selectedOptions[0].textContent.includes("Model three") && !field("Backup 2") &&
       !field("Working context in tokens").value, "incorrect copy or early save");
+    const offer = Array.from(editor().querySelectorAll("label")).find(l => l.textContent.includes("Let Eva decide"))?.querySelector("input");
+    check(offer && !offer.checked, "copying models granted automatic handoffs");
+    offer.click();
     select("Worker model reasoning","high");
     button("Create agent").click();
     await wait(() => calls.length === 2, "save copied preset");
     const saved = calls[1].payload.options;
     check(saved.model.engine === "harness" && saved.model.model === "lane:two" && saved.model.effort === "medium" &&
-      saved.worker_model.model === "lane:four" && saved.worker_model.effort === "high" &&
+      saved.offer_worker && saved.worker_model.model === "lane:four" && saved.worker_model.effort === "high" &&
       saved.fallbacks.map(m => m.model).join() === "lane:three" && !saved.full &&
       saved.tools.skills.includes("parallel-review"), "wrong saved roles or unrelated changes");
     const {agentModelFields} = await import("/ui/agent-model.js");

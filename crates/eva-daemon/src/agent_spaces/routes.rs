@@ -180,10 +180,16 @@ pub(crate) fn routine_routes(
     lent::check_accounts(db, &mut lanes)?;
     let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { crate::router::purpose_for_dot(&dot.id) };
     let cap = super::CapabilityLevel::from_str_lossy(&dot.capability);
-    let team_enabled = (preset.is_some() || workers_requested) && allow_agents
-        && matches!(cap, super::CapabilityLevel::Orchestrator | super::CapabilityLevel::WorktreeWrite);
-    // A routine pinned to one model may only send its task to that same model.
-    let agent_worker = if team_enabled && model.is_empty() { work_helper(cfg, db, prefs) } else { None };
+    let eligible = allow_agents && matches!(cap, super::CapabilityLevel::Orchestrator | super::CapabilityLevel::WorktreeWrite);
+    // A pinned routine cannot send a task elsewhere. An unavailable worker
+    // must not silently turn an automatic handoff into a second main call.
+    let offer = prefs.is_some_and(|p| p.options.offer_worker && !p.options.local_model_only);
+    let agent_worker = if eligible && model.is_empty() && (workers_requested || offer) {
+        work_helper(cfg, db, prefs)
+    } else {
+        None
+    };
+    let team_enabled = eligible && (preset.is_some() || workers_requested || agent_worker.is_some());
     let helper = Helper::for_turn(cfg, db, agent_worker, preset.as_ref().filter(|_| team_enabled))?;
     Ok((lanes, purpose, team_enabled, helper))
 }
@@ -264,6 +270,9 @@ pub(super) fn validate(db: &EvaDb, opt: &Options) -> Result<(), String> {
     super::validate_model(db, &opt.model)?;
     if opt.fallbacks.len() > 3 {
         return Err("Use up to three backup models.".into());
+    }
+    if opt.offer_worker && (opt.local_model_only || opt.worker_model == Model::default()) {
+        return Err("Choose a worker model before enabling automatic handoffs.".into());
     }
     if opt.fallbacks.is_empty() && opt.worker_model == Model::default() {
         return Ok(());

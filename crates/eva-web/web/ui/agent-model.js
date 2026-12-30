@@ -2,7 +2,7 @@
 // independent. Never substitute a similar model or the first available account.
 import { el } from "./dom.js";
 import { request } from "./api.js";
-import { action, failure, field, head, link, note, row, select, stack, sub } from "./studio.js";
+import { action, check, failure, field, head, link, note, row, select, stack, sub } from "./studio.js";
 import { directChatAccounts } from "./model-connections.js";
 import { ACP_ENGINE_LABELS, effortLabel } from "./chat-model-picker.js";
 import { modelMenu } from "./model-menu.js";
@@ -179,6 +179,7 @@ function presetPicker(options, sources, main) {
         const {first,other,promoted} = roles;
         const choose = (c, current) => matchesModel(c.model, current) ? current : {...c.model, effort:usualLevel(c)};
         const primary = promoted >= 0 ? options.fallbacks.splice(promoted,1)[0] : choose(first, options.model);
+        if (!other || !matchesModel(other.model, options.worker_model)) options.offer_worker = false;
         options.worker_model = other ? choose(other, options.worker_model) : {};
         main.set(primary);
         main.trigger.focus();
@@ -239,7 +240,7 @@ export function agentModelFields(options,report) {
     if (!explicitNative(options.model)) {
       alternatives.append(sub("Select a specific Eva Native model to choose backups or use a different model for workers."));
       if (configured) alternatives.append(row(action("Clear alternate models",()=>{
-        options.fallbacks=[];options.worker_model={};render();
+        options.fallbacks=[];options.worker_model={};options.offer_worker=false;render();
       },"quiet")));
       return;
     }
@@ -278,11 +279,16 @@ export function agentModelFields(options,report) {
       } else alternatives.append(row(sub("No more models available."),link("Add a model","#/models","quiet")));
     }
     alternatives.append(head("Delegation"),
-      choice("Worker model",options.worker_model,"Use the coordinator’s current model",v=>options.worker_model=v),
+      choice("Worker model",options.worker_model,"Use the coordinator’s current model",v=>{options.worker_model=v;options.offer_worker=false;}),
       sub("Workers receive their assignments and can read files in the project. Only the coordinator can make changes."));
+    if (options.worker_model.engine) {
+      alternatives.append(check("Let Eva decide when to ask this worker", !!options.offer_worker,
+        v=>options.offer_worker=v,
+        "Applies to Native Chat and routines that allow delegation. A worker can use credits. Leave off to ask for helpers yourself."));
+    }
     if (configured) alternatives.append(note("Backups can receive the chat history, agent notes and project context. Each model uses its own account and may use credits. Changing the chat model or reasoning pauses these routes."));
   }
-  const main=mainModel(options,{onChange:changed=>{if(changed) options.context_window=0;render();}});
+  const main=mainModel(options,{onChange:changed=>{if(changed) {options.context_window=0;options.offer_worker=false;}render();}});
   render();
   return stack(main.node,alternatives);
 }

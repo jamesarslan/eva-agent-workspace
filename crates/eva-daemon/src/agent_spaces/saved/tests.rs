@@ -91,6 +91,7 @@ fn every_choice(style: Style, screen: Screen, computers: OtherComputers) -> Opti
         local_model_only: true,
         fallbacks: vec![model()],
         worker_model: model(),
+        offer_worker: true,
         context_window: 32_000,
         screen,
         machine: "gpu-box".into(),
