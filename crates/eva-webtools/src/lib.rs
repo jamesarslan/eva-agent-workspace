@@ -9,6 +9,8 @@ pub mod error;
 pub mod fallback;
 pub mod firecrawl;
 pub mod html;
+mod kitesurf;
+pub use kitesurf::KITESURF_KEYS;
 pub mod net;
 pub mod pages;
 pub mod paging;

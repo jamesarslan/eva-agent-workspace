@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Choose when Eva asks with `eva --ask edits` or `eva -p --ask changes`. The choice takes precedence over saved full access for this start.
 
+- Use hosted Kitesurf for public page reads with Browser Run or an Access-protected Worker. Local browser checks and signed-in sessions stay local.
+
 - Use `eva run --preset coding --auto-plan` to have the primary choose solo work or a read-only plan before it can edit. The decision uses one step and appears as `planning_decision` in JSON. At the investigation limit, a planner can finish with a proposed edit and a check tied to code it saw. JSON usage includes the OpenRouter cost when every reply reports it.
 
 - Ask a second model to [write an independent test](docs/commands.md#check-behavior-independently) with `eva run --verify-with`. Eva checks the same behavior on fresh offline copies before and after editing. With `--auto-plan`, the primary can ask one worker to check a contract or trace affected callers.

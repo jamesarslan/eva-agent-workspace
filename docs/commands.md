@@ -336,6 +336,35 @@ eva voice measure <LIST.tsv> [--languages <CODES>]
 - `eva voice measure`: the same for many files. Each line of the list has a file (relative to the list), a tab, its language, a tab and the spoken text. It prints, for each language, the usual (middle) and the worst time to the first words and to the text, the wrong, missing and extra words of 100 spoken ones, and how many recordings were taken for another language. A number written as a digit counts as wrong when the list spells it out. `--languages en,sv` lets Eva choose between several languages for every recording.
 - `--json`: one JSON document. For `measure` it also has every recording with what was heard.
 
+### Hosted Kitesurf for public pages
+
+Native Chat, bots, ordinary routines, Work, the CLI and Eva’s web MCP tools
+use the same `read_page` reader. To render public pages with Cloudflare’s
+[Kitesurf](https://developers.cloudflare.com/browser-run/kitesurf/), choose one
+of these options on the computer running Eva.
+
+- For Browser Run, set `EVA_KITESURF_ACCOUNT_ID` and `EVA_KITESURF_API_TOKEN`
+  in the service environment or together in the owner-only `secrets.env` in
+  Eva’s data folder (mode 0600 on Unix). Give the token only Browser Run
+  Edit on the selected account. The hosted Markdown request uses
+  `browser=kitesurf`. It keeps the original address as the source.
+- For your own hosted Worker, set `EVA_KITESURF_URL` to its HTTPS origin
+  and set `EVA_KITESURF_CLIENT_ID` and `EVA_KITESURF_CLIENT_SECRET` in the
+  service environment. Protect the Worker with Cloudflare Access. Eva opens
+  a fresh page through `/devtools/page/kitesurf` and reads its rendered text.
+  Keep private network access disabled at the Worker.
+
+Restart the service after environment changes. Settings → Web search shows
+when hosted reading is configured. To turn it off, remove the chosen settings.
+Cloudflare receives the public address, including any query string, and usage
+may incur charges. Keep private links and signed-in work in the local browser.
+The hosted reader takes precedence over Firecrawl for public page reads and
+reports failures without retrying through another provider. Search sources,
+local browser checks and Chrome profiles are unchanged. Free-search routines
+do not contact Kitesurf.
+
+![Web search settings identify the hosted page reader](images/kitesurf-search.png)
+
 ### `eva settings`
 
 Show, set, or unset Eva's chat engine (`eva.toml`) and CLI harness model, provider, and web-reading settings (`settings.toml`).

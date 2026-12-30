@@ -90,6 +90,8 @@ impl FirecrawlConfig {
 /// Top-level configuration for `eva-webtools`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebConfig {
+    /// Optional hosted browser. Never set by a page or a tool call.
+    pub kitesurf: Option<crate::kitesurf::Hosted>,
     /// Optional Firecrawl-compatible service. When `None`, `read_page` uses the
     /// built-in HTML fallback and `search_web` asks the other sources.
     pub firecrawl: Option<FirecrawlConfig>,
@@ -119,6 +121,7 @@ pub struct WebConfig {
 impl Default for WebConfig {
     fn default() -> Self {
         Self {
+            kitesurf: None,
             firecrawl: None,
             search: SearchChoice::default(),
             allowed_hosts: Vec::new(),
