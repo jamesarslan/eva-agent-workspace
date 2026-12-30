@@ -16,6 +16,8 @@ pub enum ToolRole {
     /// A single supplied reference. Only the web reader and enabled
     /// reading instructions. No local files or action tools.
     Reference,
+    /// A public briefing. The caller supplies keyless search and public page reads.
+    PublicSearch,
     /// Only read-only tools (reading files, listing, searching, reading skills).
     ReadOnly,
     /// Read-only tools plus writing and editing files inside the workspace.
@@ -28,7 +30,7 @@ impl ToolRole {
     /// Returns `true` if this role permits advertising a tool of `kind`.
     pub fn allows(self, kind: ToolKind) -> bool {
         match self {
-            ToolRole::Reference | ToolRole::ReadOnly => matches!(kind, ToolKind::ReadOnly),
+            ToolRole::Reference | ToolRole::PublicSearch | ToolRole::ReadOnly => matches!(kind, ToolKind::ReadOnly),
             ToolRole::WorkspaceWrite => matches!(kind, ToolKind::ReadOnly | ToolKind::FileWrite),
             ToolRole::FullAccess => true,
         }
@@ -37,9 +39,9 @@ impl ToolRole {
 
 /// Effective role after applying a lane's `read_only` restriction.
 ///
-/// A read-only lane cannot expand a reference request into local file access.
+/// A read-only lane cannot expand a web-only request into local file access.
 pub fn effective_role(requested: ToolRole, lane_read_only: bool) -> ToolRole {
-    if lane_read_only && requested != ToolRole::Reference {
+    if lane_read_only && matches!(requested, ToolRole::WorkspaceWrite | ToolRole::FullAccess) {
         ToolRole::ReadOnly
     } else {
         requested
@@ -48,8 +50,11 @@ pub fn effective_role(requested: ToolRole, lane_read_only: bool) -> ToolRole {
 
 /// Filter an explicit list of tools to only those permitted by `role`.
 pub fn filter_tools_for_role(tools: Vec<Box<dyn Tool>>, role: ToolRole) -> Vec<Box<dyn Tool>> {
-    tools.into_iter().filter(|t| role.allows(t.kind())
-        && (role != ToolRole::Reference || matches!(t.name(),"read_page"|"read_skill"))).collect()
+    tools.into_iter().filter(|t| role.allows(t.kind()) && match role {
+        ToolRole::Reference => matches!(t.name(), "read_page" | "read_skill"),
+        ToolRole::PublicSearch => matches!(t.name(), "read_page" | "search_web"),
+        _ => true,
+    }).collect()
 }
 
 /// Build the default harness tool set filtered to `role`.
@@ -61,6 +66,15 @@ pub fn tools_for_role(role: ToolRole) -> Vec<Box<dyn Tool>> {
 fn read_only_lane_never_expands_a_reference() {
     for restricted in [false,true] {
         let role=effective_role(ToolRole::Reference,restricted);
+        assert!(tools_for_role(role).is_empty());
+    }
+}
+
+#[test]
+fn public_search_never_inherits_local_tools() {
+    for restricted in [false, true] {
+        let role = effective_role(ToolRole::PublicSearch, restricted);
+        assert_eq!(role, ToolRole::PublicSearch);
         assert!(tools_for_role(role).is_empty());
     }
 }

@@ -4,6 +4,7 @@ import { pickKind } from "./schedule-when.js";
 import { chosenBrowser } from "./routine-browser.js";
 import { refreshSetups, setups } from "./setup-steps.js";
 import { startsItself } from "./routine-start.js";
+import { openSchedule, scheduleIntent } from "./chat-schedule.js";
 import { reviewWorkPlan } from "./work-plan.js";
 import { remoteSessions } from "./remote-watch.js";
 import { askToOpen } from "./open-computer.js";
@@ -192,14 +193,14 @@ import { renderMarket, skillDrafts } from "./view-market.js";
 import { renderUsage } from "./view-usage.js";
 import { renderConnections } from "./view-connections.js";
 import { renderLibrary } from "./view-library.js";
-import { archiveAgent, pinAgent, renderAgents } from "./view-agents.js";
+import { archiveAgent, localTaskAgent, pinAgent, renderAgents } from "./view-agents.js";
 import { leaveAgentDock, openBrowser, showBeside, syncAgentDock } from "./agent-dock.js";
 import { screensHere } from "./agent-screen.js";
 import { browserMeans, waitsForBrowser } from "./browser-needed.js";
 import { wireCodeCopy } from "./chat-actions.js";
 import { wireChatMenus } from "./chat-menus.js";
 import { namesComputers, withComputers } from "./computer-names.js";
-import { chatHref, forgetMentions, onRefer, withLinks, withNames, withoutLinks } from "./chat-references.js";
+import { chatHref, draftMention, forgetMentions, onRefer, withLinks, withNames, withoutLinks } from "./chat-references.js";
 import { closeMenu, openMenuOf, wireMenus } from "./menu.js";
 import { flash } from "./studio.js";
 import { announceFiles, copiesOf, goodFiles, keepOut, prepareFiles, sameFiles, sendFiles, takeOut } from "./chat-attachments.js";
@@ -210,7 +211,7 @@ import { chatModes, lastChosenMode, modeLabel, rememberMode, usualMode } from ".
 import { createChatHistory } from "./chat-history.js";
 import { createAnswer } from "./chat-streams.js";
 import { chatModelName } from "./chat-model-name.js";
-import { ACP_ENGINE_LABELS, activeRoutes, catalogChoices, matchesModel, selectorOf } from "./agent-model.js";
+import { ACP_ENGINE_LABELS, activeRoutes, catalogChoices, localTaskModels, matchesModel, selectorOf } from "./agent-model.js";
 import { CLI_MODEL_AGENTS, hostSignIn } from "./chat-model-picker.js";
 import { findRow, loadMenu, menuView, nextName, ompChatDefault, othersAnswer, rowName, watchMenu } from "./model-store.js";
 import { installCompanion, activity as petActivity, waiting as petWaiting, workNews as petNews } from "./pet.js";
@@ -2756,10 +2757,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         : (question) => sendChatMessage(question.content, undefined, true, question),
       onStopToChoose: stopToChooseModel,
       // Said before it happens, also when nobody has to be asked.
-      switchNote: destination.outsideWorker && !destination.issue
-        ? "Eva may send independent tasks and the files they need to " + destination.outsideWorker + "."
-        : destination.standIn && !destination.issue
-        ? "If this model does not answer, " + destination.standIn.name + " reads this chat and answers." : destination.review && !destination.ask && !destination.local && !destination.sameModel
+      switchNote: (destination.outsideWorker || destination.standIn) && !destination.issue
+        ? [workerNotice(destination), destination.standIn && "If this model does not answer, " + destination.standIn.name + " reads this chat and answers."].filter(Boolean).join(" ")
+        : destination.review && !destination.ask && !destination.local && !destination.sameModel
         ? "Your next message and this chat’s history go to " + (modelName(destination.target) || destination.label) + "." : "",
       chatQueue: state.chatQueue,
       onSteerQueue: steerChat,
@@ -2798,6 +2798,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
         if (val.trim()) state.firstStepsChecked = true;
       },
+      onSchedule: canSchedule() ? (text) => planSchedule(text, activeChatProjectId(), true) : null,
       onSend: sendTypedMessage,
       onEarlySend: sendWhenKnown,
       onJumpLatest: scrollViewToBottom,
@@ -6187,8 +6188,39 @@ function planChatWork(rawText, project) {
   }});
 }
 
+// Only a direct draft can open the schedule editor. Never turn a queued reply,
+// a request for a plan or the contents of an attachment into a recurring task.
+function canSchedule() {
+  return healthHasFeature("chat_schedule") && askingOff.state?.chat_mode_here !== false && !state.needsSignIn && !isThere() && state.route.name === "chat"
+    && !state.chatEdit && !state.chatRetry && !state.chatReview && !state.chatConnection
+    && !state.chatStreaming && !state.chatCreatingThread && !state.chatQueue.length
+    && activeChatMode() === "chat" && !movingChat() && ["harness", "classic"].includes(chatDestination().agent);
+}
+
+function planSchedule(raw, project, manual = false) {
+  if (!canSchedule() || state.chatFiles.length || $("chat-input")?.value !== raw) return false;
+  const text = protectedDraftText(raw).trim();
+  if (!manual && !scheduleIntent(text)) return false;
+  const key = composerKey(), revision = currentSessionRevision();
+  const here = () => state.route.name === "chat" && !state.needsSignIn && revision === currentSessionRevision()
+    && key === composerKey() && $("chat-input")?.value === raw;
+  openSchedule({
+    text, source: state.chatDotId, thread: state.chatNewDraft ? "" : state.chatThreadId || "",
+    agents: state.dots.filter(d => d.enabled !== false && !state.agentSettings[d.id]?.archived),
+    current: here,
+    sendOnce: manual ? null : () => {
+      if (here()) sendTypedMessage(raw, project, true);
+    },
+    created: () => {
+      if (here()) clearChatDraftBox();
+      if (revision === currentSessionRevision()) refreshAgents(true);
+    },
+  });
+  return true;
+}
+
 // The host holds a key from the message before the message goes, so the card that connects an app can use it.
-async function sendTypedMessage(text, project) {
+async function sendTypedMessage(text, project, skipSchedule = false) {
   let kept = text;
   const keeping = keepDraftSecrets(protectedDraftText(text));
   if (keeping) {
@@ -6224,6 +6256,7 @@ async function sendTypedMessage(text, project) {
     renderKeepingFocus();
     return sendQueuedChatItem(first);
   }
+  if (!skipSchedule && !keeping && planSchedule(kept, project)) return;
   return sendChatMessage(kept, project);
 }
 
@@ -6341,12 +6374,19 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
 
   if ((unread() || !state.agentsKnown || unsettled() || chatDestination().checking) && !(await readsDone())) return;
   // Another window may have let an outside model take over since this page read the menu.
-  if (chatDestination().local) {
+  const before = chatDestination();
+  if (before.local) {
     const place = composerKey(), revision = currentSessionRevision();
-    await loadMenu({ force: true });
+    await Promise.all([loadMenu({ force: true }), before.localPin && loadChatAccounts()]);
     if (state.route.name !== "chat" || place !== composerKey() || revision !== currentSessionRevision() ||
         (!continuing && state.chatDraft.trim() !== original)) return sayUnsent("The draft or destination changed. Review it before sending.");
-    if (!chatDestination().local) renderKeepingFocus();
+    const now = chatDestination();
+    if (!now.local || (before.localPin && !now.localPin)) {
+      renderKeepingFocus();
+      if (now.issue) return announce(now.issue);
+      // A regular chat can still show its existing confirmation below.
+      if (before.localPin || !now.ask) return sayUnsent("The model destination changed. Review it before sending.");
+    }
   }
   if (!continuing && (!sameFiles(files, goodFiles(state.chatFiles)) || edit !== state.chatEdit || retry !== state.chatRetry)) {
     return sayUnsent("The draft or destination changed. Review it before sending.");
@@ -7230,6 +7270,26 @@ const chatMenuHost = {
     showBeside(chat);
   },
   newChat: listHost.newChat,
+  localTask: isLoopbackHost() && !elsewhere && (ref => localTaskAgent(ref, async (id, model, include, active) => {
+    await Promise.all([refreshAgents(true), loadChatAccounts()]);
+    if (!active() || !chatMenuHost.inChat() || chatMenuHost.busy() ||
+        !localTaskModels(state.chatAccounts).some(c => matchesModel(c.model, model))) return false;
+    const prefs = state.agentSettings[id], o = prefs?.options;
+    const dot = state.dots.find(d => d.id === id);
+    // Never seed a draft under the current chat default if the new pin failed to load.
+    if (!dot?.enabled || dot.capability !== "read_only" || prefs?.archived || prefs?.revision !== 1 ||
+        !o?.local_model_only || !matchesModel(o?.model, model) || o.fallbacks?.length || o.worker_model?.engine ||
+        state.needsSignIn) return false;
+    startNewChat("", id);
+    if (include) {
+      const target = chatDestination();
+      if (state.chatDotId !== id || !state.chatNewDraft || state.chatDraft || !target.local ||
+          target.agent !== model.engine || target.profile !== model.profile ||
+          (!model.profile && target.selector !== model.model)) return false;
+      addToDraft("Apply your instructions to " + draftMention(ref));
+    }
+    return true;
+  })),
   pinned: (id) => readPinnedChats().has(id),
   pin: (id) => {
     togglePinnedChat(readPinnedChats(), id);
@@ -7557,6 +7617,7 @@ const routineFields = (routine) => ({
   model: routine.model || "",
   browser: routine.sites?.length ? routine.browser || "own" : "",
   send_result: Boolean(routine.send_result),
+  free_search: Boolean(routine.free_search),
 });
 
 // The saved routine, when it is no longer the one this edit started from. The list loads after an
@@ -9321,7 +9382,8 @@ let menuCame = false;
 watchMenu(() => {
   const came = Boolean(menuView()) && !menuCame;
   menuCame = Boolean(menuView());
-  if (came && state.route.name === "chat" && !state.chatStreaming) renderKeepingFocus();
+  if ((came || state.agentSettings[state.chatDotId]?.options?.local_model_only) &&
+      state.route.name === "chat" && !state.chatStreaming) renderKeepingFocus();
 });
 
 // Whether the chosen model runs on this computer or in its network. OMP does not say where its
@@ -9333,6 +9395,10 @@ function nearModel(agent, profile, target, row, space) {
   const item = (state.chatAccounts?.catalog || []).find(c => c.kind === "lane" && c.selector === lane);
   if (item) return item.category === "local";
   return findRow({ engine: "harness", profile: "", model: lane })?.account?.local === true;
+}
+
+function workerNotice(destination) {
+  return destination.outsideWorker ? "Eva may send independent tasks and the files they need to " + destination.outsideWorker + "." : "";
 }
 
 function chatDestination() {
@@ -9424,11 +9490,26 @@ function chatDestination() {
     ? directChatAccounts(state.chatAccounts, agent).find((item) => item.id === profile)
     : signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile)));
   // No review when nothing leaves this computer or when the same model answers again.
-  const near = nearModel(agent, profile, target, row, space);
+  const localPin = space?.options?.local_model_only &&
+    matchesModel(space.options.model, {engine:agent,profile,model:target});
+  const near = nearModel(agent, profile, target, row, space) && (!localPin ||
+    (localTaskModels(state.chatAccounts).some(c => matchesModel(c.model, space.options.model)) &&
+      findRow({engine:agent,profile,model:target})?.account?.local !== false));
   const standIn = near ? outsideStandIn(agent, profile, target, selector, space) : null;
-  const outsideWorker = near && preset?.worker && preset.worker !== preset.primary &&
-    !nearModel(agent, "", "lane:" + preset.worker, null, space) && !screenQuestion &&
-    (!project || projectTools) ? preset.worker : "";
+  const routes = !state.chatConnection && space && healthHasFeature("native_agent_routes") &&
+    (!project || state.projects?.some(p=>p.id===project && !p.sandbox_enabled))
+    ? activeRoutes(space.options,agent,profile,state.chatNativeModel,state.chatAccounts) : null;
+  if (routes) routes.paused = state.pausedAgentRoutes.has(state.chatDotId);
+  const agentRouting = Boolean(routes && !routes.paused);
+  const assigned = agentRouting && space.options.offer_worker && routes.worker && space.options.worker_model;
+  let outsideWorker = "";
+  if (near && !screenQuestion && (!project || projectTools)) {
+    if (assigned && !nearModel(agent, assigned.profile, assigned.model, null, space)) {
+      outsideWorker = routes.worker;
+    } else if (preset?.worker && preset.worker !== preset.primary && !nearModel(agent, "", "lane:" + preset.worker, null, space)) {
+      outsideWorker = preset.worker;
+    }
+  }
   const local = near && !standIn && !outsideWorker;
   const effectiveTarget = !profile ? effectiveModelTarget(agent, selector, space) : "";
   const sameWriter = m => Boolean(m && sameAccount(m) && (profile ||
@@ -9470,6 +9551,8 @@ function chatDestination() {
     issue = "Could not check OMP models. Refresh or choose another agent.";
   } else if (checking) {
     issue = pendingDefault ? "Checking the default agent and account…" : "Checking this sign-in…";
+  } else if (localPin && !local) {
+    issue = "Couldn’t verify this model is local. Check its address or choose another model.";
   } else if (fresh && (state.harnessData?.assistant_engines || healthHasFeature("agent_profiles")) &&
       (!state.chatAccounts || (!state.harnessData && state.harnessError))) {
     // A failed lookup is not permission to use a host account instead.
@@ -9536,12 +9619,7 @@ function chatDestination() {
     id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
     description: "Hosted Chat checks changes and commands. You can allow similar reads in this chat when offered.",
   }] : choices;
-  const routes = !state.chatConnection && space && healthHasFeature("native_agent_routes") &&
-    (!project || state.projects?.some(p=>p.id===project && !p.sandbox_enabled))
-    ? activeRoutes(space.options,agent,profile,state.chatNativeModel,state.chatAccounts) : null;
-  if (routes) routes.paused = state.pausedAgentRoutes.has(state.chatDotId);
-  const agentRouting=Boolean(routes && !routes.paused);
-  return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
+  return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview };
 }
 
@@ -9614,6 +9692,7 @@ function confirmChatHandoff(destination, { send: sendsNow = true } = {}) {
             : destination.agent === "classic" ? "Classic uses the six most recent messages."
             : "This agent will read the saved questions and replies in this chat again.") +
           (destination.standIn ? " If it does not answer, " + destination.standIn.name + " reads them instead." : "") +
+          (destination.outsideWorker ? " " + workerNotice(destination) : "") +
           " The provider may count them toward usage. Start a new chat to leave this history here." }),
         el("label", { class: "check-row" }, always, el("span", { text: "Don’t ask again for this chat" })),
         el("div", { class: "chat-handoff-actions" }, cancel, send)),

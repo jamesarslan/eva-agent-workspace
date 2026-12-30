@@ -1,7 +1,8 @@
 // A named agent can pin a route for new chats. The selector and account are
 // independent. Never substitute a similar model or the first available account.
 import { el } from "./dom.js";
-import { action, field, head, link, note, row, select, stack, sub } from "./studio.js";
+import { request } from "./api.js";
+import { action, check, failure, field, head, link, note, row, select, stack, sub } from "./studio.js";
 import { directChatAccounts } from "./model-connections.js";
 import { ACP_ENGINE_LABELS, effortLabel } from "./chat-model-picker.js";
 import { modelMenu } from "./model-menu.js";
@@ -54,6 +55,11 @@ export function catalogChoices(report) {
   return choices;
 }
 
+export function localTaskModels(report) {
+  return catalogChoices(report).filter(c => c.ready && c.model.engine === "harness" &&
+    c.item.category === "local" && ["lane","shared_provider"].includes(c.item.kind));
+}
+
 // On your own server an empty level means the one Eva asks for, so there it stays empty.
 const usualLevel = c => c?.levels.includes("default") || !c?.levels.includes(c.item.default_thinking) ? "" : c.item.default_thinking;
 function levelRows(c, first) {
@@ -80,7 +86,7 @@ function mainModel(options, { onChange }) {
     trigger.update(values());
     render();
     // Another level is still the same model.
-    if (engine!==(model.engine||"")||profile!==(model.profile||"")||name!==(model.model||"")) onChange();
+    onChange(engine!==(model.engine||"") || profile!==(model.profile||"") || name!==(model.model||""));
   };
   const trigger=modelMenu({id:"agent-model-pick",place:"chat",wide:true,label:"Model for new chats",...values(),
     onPick:({chat,effort})=>{
@@ -100,7 +106,7 @@ function mainModel(options, { onChange }) {
     if (shown&&!hint.isConnected) return stop();
     render();
   });
-  return stack(field("Model for new chats",trigger),hint);
+  return {node:stack(field("Model for new chats",trigger),hint),set,trigger};
 }
 
 // The active composer and the editor deliberately share this exact check.
@@ -122,9 +128,78 @@ export function activeRoutes(o,agent,profile,selector,report) {
   return { backups:(o.fallbacks||[]).map(name), worker:o.worker_model?.engine ? name(o.worker_model) : "" };
 }
 
+// Copy a snapshot into the editor. Only the normal agent save can persist it.
+// A preset names file lanes, never a provider account with a similar label.
+function presetPicker(options, sources, main) {
+  const panel = stack();
+  const open = action("Copy a Native preset", load);
+  const close = action("Close preview", () => { panel.replaceChildren(row(open)); open.focus(); }, "quiet");
+  panel.append(row(open));
+  async function load() {
+    open.disabled = true;
+    panel.replaceChildren(row(open, sub("Loading presets…")));
+    try {
+      const { presets, lanes, active } = await request("/api/local/native-presets", { redirect:"error" });
+      if (!presets.length) {
+        panel.replaceChildren(row(open, sub("No saved presets. Create one in Models.")));
+        return;
+      }
+      const lane = id => lanes.filter(l => l.id === id).length === 1 && sources.find(c =>
+        c.ready && c.item.kind === "lane" && c.model.model === "lane:" + id);
+      const describe = (id, c) => {
+        if (!c) return id + " · Unavailable";
+        const name = c.item.model_label;
+        return name && name !== id ? name + " · " + id : id;
+      };
+      const names = presets.map(p => [p.name, p.name + (p.name === active ? " · Default" : "")]);
+      const picker = select("Native preset", names, active || presets[0].name, preview);
+      const details = el("div", {role:"status"});
+      const copy = action("Copy models", apply, "primary");
+      function preview() {
+        const { primary, worker } = presets.find(p => p.name === picker.value);
+        const first = lane(primary);
+        const separate = !!worker && worker !== primary;
+        const other = separate && lane(worker);
+        copy.disabled = !first || (separate && !other);
+        details.replaceChildren(sub("Main · " + describe(primary, first)),
+          sub("Worker · " + (separate ? describe(worker, other) : "Same as main")));
+        if (copy.disabled) return;
+        const promoted = options.fallbacks.findIndex(m => matchesModel(m, first.model));
+        if (promoted >= 0) {
+          details.append(sub("Backup " + (promoted + 1) + " becomes the main model. Other backups stay in order."));
+        } else if (options.fallbacks.length) details.append(sub("Your backup models stay in order."));
+        if (options.context_window && !matchesModel(options.model, first.model)) {
+          details.append(sub("Working context resets to Auto for the new main model."));
+        }
+        return {first,other,promoted};
+      }
+      function apply() {
+        const roles = preview();
+        if (!roles) return;
+        const {first,other,promoted} = roles;
+        const choose = (c, current) => matchesModel(c.model, current) ? current : {...c.model, effort:usualLevel(c)};
+        const primary = promoted >= 0 ? options.fallbacks.splice(promoted,1)[0] : choose(first, options.model);
+        if (!other || !matchesModel(other.model, options.worker_model)) options.offer_worker = false;
+        options.worker_model = other ? choose(other, options.worker_model) : {};
+        main.set(primary);
+        main.trigger.focus();
+      }
+      preview();
+      const focused = document.activeElement === open || document.activeElement === document.body;
+      panel.replaceChildren(field("Native preset", picker), details, row(copy, close),
+        sub("You can edit these models before saving. The shared preset stays unchanged."));
+      if (focused && picker.isConnected) picker.focus();
+    } catch (error) {
+      panel.replaceChildren(row(open), note(failure(error), "error"));
+    } finally { open.disabled = false; }
+  }
+  return panel;
+}
+
 export function agentModelFields(options,report) {
   const sources = catalogChoices(report).filter(c=>explicitNative(c.model));
   const alternatives = stack();
+  const localPin = options.local_model_only && options.model;
   options.fallbacks ||= [];
   options.worker_model ||= {};
   const picked = m=>sources.findIndex(c=>matchesModel(m,c.model));
@@ -161,10 +236,11 @@ export function agentModelFields(options,report) {
     const backups=options.fallbacks;
     const configured=backups.length || options.worker_model?.engine;
     alternatives.replaceChildren();
+    if (!options.local_model_only) alternatives.append(presetPicker(options,sources,main));
     if (!explicitNative(options.model)) {
       alternatives.append(sub("Select a specific Eva Native model to choose backups or use a different model for workers."));
       if (configured) alternatives.append(row(action("Clear alternate models",()=>{
-        options.fallbacks=[];options.worker_model={};render();
+        options.fallbacks=[];options.worker_model={};options.offer_worker=false;render();
       },"quiet")));
       return;
     }
@@ -176,6 +252,10 @@ export function agentModelFields(options,report) {
     });
     alternatives.append(field("Working context in tokens",context,
       "Leave blank for Eva to find the size. For your own server, Eva starts with 32,768 tokens if the size is unknown. If your server quietly cuts off long requests, enter the size you loaded. A smaller limit that Eva finds takes priority."));
+    if (localPin && matchesModel(localPin, options.model)) {
+      alternatives.append(sub("Eva will use this model only while it stays local. Choose a different main model to add backups or a separate worker."));
+      return;
+    }
     alternatives.append(head("Backup models"),sub("For direct chats on this computer. If a model fails before answering or using a tool, Eva tries the next one in order."));
     const used=[options.model,...backups];
     for (const [i,entry] of backups.entries()) {
@@ -199,11 +279,16 @@ export function agentModelFields(options,report) {
       } else alternatives.append(row(sub("No more models available."),link("Add a model","#/models","quiet")));
     }
     alternatives.append(head("Delegation"),
-      choice("Worker model",options.worker_model,"Use the coordinator’s current model",v=>options.worker_model=v),
+      choice("Worker model",options.worker_model,"Use the coordinator’s current model",v=>{options.worker_model=v;options.offer_worker=false;}),
       sub("Workers receive their assignments and can read files in the project. Only the coordinator can make changes."));
+    if (options.worker_model.engine) {
+      alternatives.append(check("Let Eva decide when to ask this worker", !!options.offer_worker,
+        v=>options.offer_worker=v,
+        "Applies to Native Chat and routines that allow delegation. A worker can use credits. Leave off to ask for helpers yourself."));
+    }
     if (configured) alternatives.append(note("Backups can receive the chat history, agent notes and project context. Each model uses its own account and may use credits. Changing the chat model or reasoning pauses these routes."));
   }
-  const main=mainModel(options,{onChange:()=>{options.context_window=0;render();}});
+  const main=mainModel(options,{onChange:changed=>{if(changed) {options.context_window=0;options.offer_worker=false;}render();}});
   render();
-  return stack(main,alternatives);
+  return stack(main.node,alternatives);
 }

@@ -1506,6 +1506,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("computers");
         features.push("chat_plugin_scope");
         features.push("native_tool_scope");
+        features.push("chat_schedule");
+        features.push("native_agent_routes");
         features.push("native_project_tools");
         features.push("native_task_keywords");
         features.push("vendor_chat_plugins");

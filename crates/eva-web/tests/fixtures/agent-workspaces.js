@@ -27,7 +27,7 @@
     check(item, label + " missing " + text);
     select(label,item.value);
   }
-  const real = window.fetch, calls = [], notes = [];
+  const real = window.fetch, calls = [], notes = [], presets = [];
   const catalog = ["one", "two", "three", "four"].map(name => ({
     kind:"lane",engine:"harness",provider_label:"Example",model_label:"Model " + name,
     selector:"lane:" + name,can_use_in_chat:true,ready:true,thinking_levels:["medium","high"],
@@ -46,6 +46,17 @@
     const listed = menuKit.answer(menu, u, opts);
     if (listed) return listed;
     if (u.pathname === "/api/local/model-connections") return Response.json({ catalog });
+    if (u.pathname === "/api/local/native-presets") {
+      presets.push(opts.method || "GET");
+      return Response.json({
+        active:"daily", lanes:["one","two","three","four"].map(id=>({id,label:"Example"})),
+        presets:[
+          {name:"daily",primary:"two",worker:"four"},
+          {name:"solo",primary:"one"},
+          {name:"old",primary:"two",worker:"gone"},
+        ],
+      });
+    }
     if (u.pathname === "/api/agents/eva/memory") {
       check(new Headers(opts.headers).get("X-Eva-Agent") === "active", "missing agent guard");
       if (opts.method === "PUT") {
@@ -146,6 +157,58 @@
     check(calls.length === 1 && Object.keys(notes[0]).sort().join() === "facts,preferences,revision" &&
       notes[0].revision === 0 && notes[0].preferences === "Use bullet points" &&
       notes[0].facts === "Existing fact", "hub save changed more than the notebook");
+    check(!presets.length, "fetched presets before opening the picker");
+    button("New agent").click();
+    await wait(editor,"second agent");
+    select("Start from a template","1");
+    button("Models").click();
+    await wait(() => button("Copy a Native preset"), "preset picker");
+    await menuKit.level("agent-model-pick", "Model one", "High");
+    budget("8192");
+    model("Add a backup","Model two");
+    model("Add a backup","Model three");
+    select("Backup 1 reasoning","medium");
+    model("Worker model","Model one");
+    const preview = async () => {
+      button("Copy a Native preset").focus();
+      button("Copy a Native preset").click();
+      await wait(() => field("Native preset"), "saved presets");
+    };
+    await preview();
+    select("Native preset","old");
+    check(button("Copy models").disabled && editor().textContent.includes("gone · Unavailable"), "unavailable worker offered");
+    button("Close preview").click();
+    check(!field("Native preset") && field("Worker model").selectedOptions[0].textContent.includes("Model one"), "cancel edited the draft");
+    await preview();
+    select("Native preset","solo");
+    check(editor().textContent.includes("Worker · Same as main"), "implicit worker missing");
+    button("Copy models").click();
+    check(menuKit.shown("agent-model-pick") === "Model one · High" && field("Backup 2") &&
+      field("Working context in tokens").value === "8192" && !field("Worker model").value, "lost same-model overrides");
+    await preview();
+    check(editor().textContent.includes("Main · Model two") && editor().textContent.includes("Worker · Model four") &&
+      editor().textContent.includes("Backup 1 becomes the main model") && editor().textContent.includes("resets to Auto"),
+      "missing roles or effects of the copy");
+    check(editor().scrollWidth <= editor().clientWidth + 1, "preset editor overflow");
+    button("Copy models").click();
+    check(calls.length === 1 && menuKit.shown("agent-model-pick") === "Model two · Medium" &&
+      field("Worker model").selectedOptions[0].textContent.includes("Model four") &&
+      field("Backup 1").selectedOptions[0].textContent.includes("Model three") && !field("Backup 2") &&
+      !field("Working context in tokens").value, "incorrect copy or early save");
+    const offer = Array.from(editor().querySelectorAll("label")).find(l => l.textContent.includes("Let Eva decide"))?.querySelector("input");
+    check(offer && !offer.checked, "copying models granted automatic handoffs");
+    offer.click();
+    select("Worker model reasoning","high");
+    button("Create agent").click();
+    await wait(() => calls.length === 2, "save copied preset");
+    const saved = calls[1].payload.options;
+    check(saved.model.engine === "harness" && saved.model.model === "lane:two" && saved.model.effort === "medium" &&
+      saved.offer_worker && saved.worker_model.model === "lane:four" && saved.worker_model.effort === "high" &&
+      saved.fallbacks.map(m => m.model).join() === "lane:three" && !saved.full &&
+      saved.tools.skills.includes("parallel-review"), "wrong saved roles or unrelated changes");
+    const {agentModelFields} = await import("/ui/agent-model.js");
+    const pinned = agentModelFields({local_model_only:true,model:saved.model}, {catalog});
+    check(!button("Copy a Native preset",pinned) && presets.join() === "GET,GET,GET", "offered to change a local pin or edited shared defaults");
     return "ok";
   } finally { window.fetch = real; }
 })()

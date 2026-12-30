@@ -36,6 +36,31 @@ pub(crate) fn tools(cfg: &EvaConfig, db: &EvaDb) -> Vec<Box<dyn Tool>> {
     eva_webtools::build_tools(web_config(cfg, &db.data_dir()))
 }
 
+/// Keep the computer's search restrictions, but never contact configured
+/// readers or private hosts from a free-search routine. Clear the reader
+/// before conversion so we don't even load its credentials.
+fn free_config(cfg: &EvaConfig, db: &EvaDb) -> Option<WebConfig> {
+    let mut choice = SearchChoice::load(&db.data_dir());
+    if !cfg.web.enabled || matches!(choice.sources, SearchUse::Off | SearchUse::Own) {
+        return None;
+    }
+    choice.searxng_url.clear();
+    let mut web = cfg.web.clone();
+    web.reader_url.clear();
+    web.allow_hosts.clear();
+    Some(web.to_webtools_config().with_search(choice))
+}
+
+pub(crate) fn free_search_available(cfg: &EvaConfig, db: &EvaDb) -> bool {
+    free_config(cfg, db).is_some()
+}
+
+pub(crate) fn free_tools(cfg: &EvaConfig, db: &EvaDb, seen: eva_webtools::PageObserver) -> Result<Vec<Box<dyn Tool>>, String> {
+    let config = free_config(cfg, db)
+        .ok_or("Web search settings on this computer do not allow free public sources.")?;
+    Ok(eva_webtools::build_tools_watched(config, seen))
+}
+
 /// What `read_page` reads with, but always the page as it is now. None when it is switched off.
 pub(crate) fn reader(cfg: &EvaConfig, dir: &Path) -> Option<Arc<dyn eva_webtools::WebBackend>> {
     cfg.web.enabled.then(|| eva_webtools::fresh_reader(&web_config(cfg, dir)))
@@ -189,6 +214,37 @@ mod tests {
     async fn answer(response: Response) -> (StatusCode, Value) {
         let status = response.status();
         (status, serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap())
+    }
+
+    #[test]
+    fn free_search_excludes_configured_services_and_honors_the_owners_limits() {
+        let db = EvaDb::for_test();
+        let mut cfg = EvaConfig::default();
+        cfg.web.reader_url = "https://reader.example.com".into();
+        cfg.web.allow_hosts = vec!["local.example.com".into()];
+        let dir = db.data_dir();
+        let choose = |mode| SearchChoice::new(mode, "https://search.example.com").unwrap().save(&dir).unwrap();
+        for first in [SearchUse::Auto, SearchUse::First(SourceId::Firecrawl), SearchUse::First(SourceId::Searxng)] {
+            choose(first);
+            let config = free_config(&cfg, &db).unwrap();
+            assert!(config.firecrawl.is_none());
+            assert!(config.allowed_hosts.is_empty());
+            assert_eq!(SearchChain::from_config(&config).unwrap().sources(), [
+                SourceId::DuckDuckGo, SourceId::Parallel, SourceId::Keenable, SourceId::Exa,
+            ]);
+            assert!(web_config(&cfg, &dir).firecrawl.is_some());
+            assert_eq!(SearchChoice::load(&dir).sources, first);
+        }
+        choose(SearchUse::First(SourceId::Exa));
+        assert_eq!(SearchChain::from_config(&free_config(&cfg, &db).unwrap()).unwrap().sources()[0], SourceId::Exa);
+        for mode in [SearchUse::Off, SearchUse::Own] {
+            choose(mode);
+            assert!(!free_search_available(&cfg, &db));
+            assert!(free_tools(&cfg, &db, Arc::new(|_| {})).is_err());
+        }
+        choose(SearchUse::Auto);
+        cfg.web.enabled = false;
+        assert!(free_tools(&cfg, &db, Arc::new(|_| {})).is_err());
     }
 
     #[tokio::test]

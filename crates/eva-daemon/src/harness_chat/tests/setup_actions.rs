@@ -36,6 +36,7 @@ impl Fixture {
             sites: Vec::new(),
             browser: Default::default(),
             send_result: None,
+            free_search: None,
         };
         create_routine(&self.db, v, &SystemLocalClock).unwrap().id
     }

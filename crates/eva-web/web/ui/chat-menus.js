@@ -92,6 +92,7 @@ export function wireChatMenus(host) {
       inChat && { label: "Open beside", mark: "inspect", run: () => host.beside({ agent, id, title }) },
       "-",
       ...referItems(ref, !same),
+      inChat && host.localTask && { label: "New local agent…", mark: "agents", disabled: busy, run: () => host.localTask(ref) },
       "-",
       { label: "Rename…", disabled: busy, run: inItsAgent(agent, id, thread => host.options(thread, "name")) },
       { label: pinned ? "Unpin" : "Pin", mark: "pin", run: () => host.pin(id) },

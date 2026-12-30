@@ -6,10 +6,16 @@ use super::*;
 
 /// The options that 0.24.1 does not know. Each has a column of the same name; an empty one means
 /// that nothing was chosen. A later option gets its column here too, never a place in the JSON.
-const COLUMNS: [(&str, &str); 3] = [("internet", "INTEGER"), ("keep_signins", "INTEGER"), ("other_computers", "TEXT")];
+const COLUMNS: [(&str, &str); 5] = [
+    ("internet", "INTEGER"),
+    ("keep_signins", "INTEGER"),
+    ("other_computers", "TEXT"),
+    ("local_model_only", "INTEGER"),
+    ("offer_worker", "INTEGER"),
+];
 
 /// The columns that [`row`] reads, in its order.
-pub(super) const READ: &str = "revision,profile_id,custom,archived,options,internet,keep_signins,other_computers";
+pub(super) const READ: &str = "revision,profile_id,custom,archived,options,internet,keep_signins,other_computers,local_model_only,offer_worker";
 
 /// Add the columns, and move what a test version left in the JSON.
 pub(crate) fn init(c: &Connection) -> Result<(), String> {
@@ -39,6 +45,8 @@ pub(super) fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Preferences> {
         // A choice of a later Eva that this one does not know allows nothing.
         options.other_computers = Some(serde_json::from_value(json!(chosen)).unwrap_or(OtherComputers::Off));
     }
+    options.local_model_only = row.get::<_, Option<bool>>(8)?.unwrap_or(options.local_model_only);
+    options.offer_worker = row.get::<_, Option<bool>>(9)?.unwrap_or(options.offer_worker);
     Ok(Preferences {
         revision: row.get(0)?,
         profile_id: row.get(1)?,
@@ -63,8 +71,8 @@ fn older(options: &Options) -> Result<String, String> {
 pub(super) fn write(c: &Connection, id: &str, options: &Options) -> Result<(), String> {
     let computers = options.other_computers.map(|chosen| json!(chosen));
     c.execute(
-        "UPDATE agent_settings SET options=?2,internet=?3,keep_signins=?4,other_computers=?5 WHERE dot_id=?1",
-        params![id, older(options)?, options.internet, options.keep_signins, computers.as_ref().and_then(|v| v.as_str())],
+        "UPDATE agent_settings SET options=?2,internet=?3,keep_signins=?4,other_computers=?5,local_model_only=?6,offer_worker=?7 WHERE dot_id=?1",
+        params![id, older(options)?, options.internet, options.keep_signins, computers.as_ref().and_then(|v| v.as_str()), options.local_model_only, options.offer_worker],
     )
     .map_err(|_| STORE)?;
     Ok(())

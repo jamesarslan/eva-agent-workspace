@@ -19,6 +19,7 @@ fn routine(db: &EvaDb, name: &str, sites: &[&str]) -> String {
         sites: sites.iter().map(|s| s.to_string()).collect(),
         browser: Default::default(),
         send_result: None,
+        free_search: None,
     };
     create_routine(db, v, &SystemLocalClock).unwrap().id
 }

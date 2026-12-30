@@ -9,12 +9,14 @@ pub(crate) mod guide;
 pub(crate) mod learning;
 pub(crate) mod own_skills;
 mod life;
+mod local_task;
 pub(crate) mod model_words;
 pub(crate) mod notes;
 pub(crate) mod readiness;
 pub(crate) mod recall;
 pub(crate) mod routes;
 pub(crate) mod saved;
+pub(crate) mod schedule;
 pub(crate) mod setup;
 pub(crate) mod setup_args;
 pub(crate) mod steps;
@@ -113,8 +115,15 @@ pub(crate) struct Options {
     style: Style,
     pub project: String,
     pub(crate) model: Model,
+    /// This model was chosen under a local-only promise. A server may move
+    /// without its saved ID changing, so recheck the resolved address on use.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    local_model_only: bool,
     fallbacks: Vec<Model>,
     worker_model: Model,
+    /// An owner may offer this agent's chosen worker without asking in each message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) offer_worker: bool,
     context_window: usize,
     pub screen: Screen,
     pub machine: String,
@@ -179,8 +188,10 @@ impl Default for Options {
             style: Style::Default,
             project: String::new(),
             model: Model::default(),
+            local_model_only: false,
             fallbacks: Vec::new(),
             worker_model: Model::default(),
+            offer_worker: false,
             context_window: 0,
             screen: Screen::Off,
             machine: String::new(),
@@ -556,18 +567,26 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
     if let Some(book) = &edit.memory {
         book.check(db)?;
     }
+    let level = eva_worklevel::current_level(&db.data_dir());
+    let mut c = db.open_conn()?;
+    let t = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORE)?;
+    let id = write_agent(&t, edit, level)?;
+    t.commit().map_err(|_| STORE)?;
+    Ok(id)
+}
+
+/// Write a validated edit in the caller's transaction. Scheduled agents and their
+/// first routine are committed together.
+fn write_agent(t: &rusqlite::Transaction<'_>, mut edit: Edit, level: WorkLevel) -> Result<String, String> {
     let new = edit.id.is_empty();
     let id = if new {
         create_id(&edit.name)
     } else {
         edit.id.clone()
     };
-    let level = eva_worklevel::current_level(&db.data_dir());
-    let mut c = db.open_conn()?;
-    let t = c
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| STORE)?;
-    let current = read(&t, &id)?;
+    let current = read(t, &id)?;
     if edit.revision != current.as_ref().map_or(0, |p| p.revision) {
         return Err(STALE.into());
     }
@@ -589,8 +608,16 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
     if edit.archived && (!custom || new) {
         return Err("Only your own saved agents can be archived.".into());
     }
-    require_idle(&t, &id)?;
+    require_idle(t, &id)?;
+    // Older editors may omit the flag. Keep it until the owner actually
+    // replaces the model. Changing only its effort leaves the same selection.
+    if let Some(prior) = current.as_ref() {
+        edit.options.local_model_only = prior.options.requires_local(&edit.options.model);
+    }
     let opts = &edit.options;
+    if opts.local_model_only && (!opts.fallbacks.is_empty() || opts.worker_model != Model::default()) {
+        return Err("Choose a different main model before adding a backup or worker.".into());
+    }
     let cap = if custom {
         if edit.read_only {
             "read_only"
@@ -675,8 +702,8 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
                 VALUES(?1,1,?2,?3,?4,'{}')
                 ON CONFLICT(dot_id) DO UPDATE SET revision=revision+1,archived=excluded.archived",
                 params![id,key,custom,edit.archived]).map_err(|_|STORE)?;
-    saved::write(&t, &id, opts)?;
-    access::save_folders(&t, &id, old, opts)?;
+    saved::write(t, &id, opts)?;
+    access::save_folders(t, &id, old, opts)?;
     if edit.archived {
         t.execute(
             "UPDATE custom_routines SET enabled=0, updated_at=?2 WHERE agent=?1 AND enabled=1",
@@ -685,9 +712,8 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
         .map_err(|_| STORE)?;
     }
     if let Some(book) = &edit.memory {
-        book.save(&t, &id)?;
+        book.save(t, &id)?;
     }
-    t.commit().map_err(|_| STORE)?;
     Ok(id)
 }
 
@@ -767,12 +793,15 @@ pub(super) async fn save(
         )
             .into_response();
     }
-    let Some(edit) = body.ok().and_then(|Json(raw)| edit_of(raw)) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"Check the agent details."})),
-        )
-            .into_response();
+    let raw = body.ok().map(|Json(raw)| raw).unwrap_or_default();
+    let edit = if raw.get("local_task_model").is_some() {
+        local_task::new_agent(&st.cfg, &st.db, raw)
+    } else {
+        edit_of(raw).ok_or("Check the agent details.")
+    };
+    let edit = match edit {
+        Ok(edit) => edit,
+        Err(message) => return (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response(),
     };
     match apply(&st.db, edit) {
         Ok(id) => {

@@ -31,6 +31,11 @@ impl ModelChoices {
     }
 
     fn put_into(self, options: &mut Options) {
+        // An imported model map cannot opt an agent in to automatic handoffs.
+        if options.model != self.main || options.worker_model != self.helper {
+            options.offer_worker = false;
+        }
+        options.local_model_only = options.requires_local(&self.main);
         options.model = self.main;
         options.fallbacks = self.backups;
         options.worker_model = self.helper;

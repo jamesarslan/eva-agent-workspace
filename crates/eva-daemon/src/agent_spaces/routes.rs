@@ -53,6 +53,50 @@ impl Model {
     }
 }
 
+impl Options {
+    pub(super) fn requires_local(&self, model: &Model) -> bool {
+        self.local_model_only
+            && self.model.engine == model.engine
+            && self.model.profile == model.profile
+            && self.model.model == model.model
+    }
+}
+
+// A relay runs on loopback even when the account behind it is hosted. Use
+// its pinned service address. Without a relay, inspect the actual resolved lane.
+const MOVED: &str = "This agent’s model is no longer local. Check its address or choose another model.";
+
+pub(crate) fn check_local_model(
+    prefs: Option<&super::Preferences>,
+    selector: Option<&str>,
+    bridge: Option<&Bridge>,
+    lanes: &[Lane],
+) -> Result<(), String> {
+    let Some(p) = prefs.filter(|p| p.options.local_model_only) else { return Ok(()) };
+    let saved = &p.options.model;
+    if let Some(bridge) = bridge {
+        // The person can explicitly choose a different account in Chat.
+        if bridge.id() != saved.profile {
+            return Ok(());
+        }
+        if !crate::model_catalog::address_place(&bridge.service()).is_local() {
+            return Err(MOVED.into());
+        }
+    } else if let Some(chosen) = selector.and_then(|s| s.strip_prefix("lane:")) {
+        // Both the explicit choice and the resolved ID must differ. A change
+        // of effort or a routine's short name for an account still counts.
+        let id = saved.model.strip_prefix("lane:").or_else(|| saved.profile.strip_prefix("shared:"));
+        let selected = chosen.split(':').next();
+        if selected != id && matches!(lanes, [lane] if Some(lane.id.as_str()) != id && lane.id != saved.profile) {
+            return Ok(());
+        }
+    }
+    if lanes.len() != 1 || crate::model_catalog::classify_lane(&lanes[0]).0 != crate::model_catalog::CATEGORY_LOCAL {
+        return Err(MOVED.into());
+    }
+    Ok(())
+}
+
 impl super::Preferences {
     pub(crate) fn has_own_model(&self) -> bool {
         self.options.model != Model::default()
@@ -104,13 +148,50 @@ pub(crate) fn own(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences
         Err(gone) => return Some(Err(gone.into())),
     };
     let backups = options.fallbacks.iter().filter_map(|m| find(m)?.ok());
-    Some(Ok(std::iter::once(main).chain(backups).collect()))
+    let lanes = std::iter::once(main).chain(backups).collect::<Vec<_>>();
+    Some(check_local_model(prefs, None, None, &lanes).map(|_| lanes))
 }
 
 /// The models that answer without a chat around it, such as in a routine: the agent's own, or
 /// Eva's order.
 pub(crate) fn without_chat(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences>) -> Result<Vec<Lane>, String> {
     own(cfg, db, prefs).unwrap_or_else(|| Ok(local::native_lanes(cfg, db)))
+}
+
+/// A preview must show the same Native lineup that the scheduler will use.
+pub(crate) fn routine_routes(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot: &crate::db::DotProfile,
+    prefs: Option<&super::Preferences>,
+    model: &str,
+    allow_agents: bool,
+    workers_requested: bool,
+) -> Result<(Vec<Lane>, ModelPurpose, bool, Helper), String> {
+    let mut lanes = match model {
+        "" => without_chat(cfg, db, prefs)?,
+        chosen => crate::work_sessions::chosen_lanes(cfg, db, chosen)?,
+    };
+    check_local_model(prefs, Some(model), None, &lanes)?;
+    let pinned = !model.is_empty()
+        || prefs.is_some_and(|p| p.has_own_model())
+        || !matches!(local::checked_provider_default(db, "eva"), Ok(None));
+    let preset = if pinned { None } else { apply_preset(cfg, db, &mut lanes)? };
+    lent::check_accounts(db, &mut lanes)?;
+    let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { crate::router::purpose_for_dot(&dot.id) };
+    let cap = super::CapabilityLevel::from_str_lossy(&dot.capability);
+    let eligible = allow_agents && matches!(cap, super::CapabilityLevel::Orchestrator | super::CapabilityLevel::WorktreeWrite);
+    // A pinned routine cannot send a task elsewhere. An unavailable worker
+    // must not silently turn an automatic handoff into a second main call.
+    let offer = prefs.is_some_and(|p| p.options.offer_worker && !p.options.local_model_only);
+    let agent_worker = if eligible && model.is_empty() && (workers_requested || offer) {
+        work_helper(cfg, db, prefs)
+    } else {
+        None
+    };
+    let team_enabled = eligible && (preset.is_some() || workers_requested || agent_worker.is_some());
+    let helper = Helper::for_turn(cfg, db, agent_worker, preset.as_ref().filter(|_| team_enabled))?;
+    Ok((lanes, purpose, team_enabled, helper))
 }
 
 /// Only for an automatic selection. Keep the primary and its worker
@@ -189,6 +270,9 @@ pub(super) fn validate(db: &EvaDb, opt: &Options) -> Result<(), String> {
     super::validate_model(db, &opt.model)?;
     if opt.fallbacks.len() > 3 {
         return Err("Use up to three backup models.".into());
+    }
+    if opt.offer_worker && (opt.local_model_only || opt.worker_model == Model::default()) {
+        return Err("Choose a worker model before enabling automatic handoffs.".into());
     }
     if opt.fallbacks.is_empty() && opt.worker_model == Model::default() {
         return Ok(());

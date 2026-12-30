@@ -128,3 +128,20 @@ fn an_app_that_searches_names_pages_too() {
         assert_eq!(pages.seen().pages.len(), count);
     }
 }
+
+#[test]
+fn a_scheduled_brief_checks_current_results_before_publishing() {
+    let pages = Pages::after(&[]);
+    let reminder = pages.brief_reminder();
+    let answer = "See https://example.com/news";
+    assert!(reminder(answer).unwrap().note.contains("search_web"));
+    assert!(pages.check_brief(answer).is_err());
+    pages.observer()(seen("https://example.com/news", "News", false));
+    assert!(pages.check_brief("See https://example.com/unseen").is_err());
+    let mixed = "See https://example.com/news and https://example.com/unseen";
+    assert!(reminder(mixed).is_some());
+    assert!(pages.check_brief(mixed).is_err());
+    assert!(reminder("A report without a link").is_some());
+    assert!(reminder(answer).is_none());
+    assert!(pages.check_brief(answer).is_ok());
+}

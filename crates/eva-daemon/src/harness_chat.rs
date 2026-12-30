@@ -4297,6 +4297,13 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     } else {
         lanes.retain(|lane| !crate::agent_profiles::lent::changed(db, lane));
     }
+    // A named model or a chat account can bypass the agent’s automatic
+    // lineup. Verify the destination after routing, before sending any text.
+    if db.chat_sign_in().is_none() {
+        crate::agent_spaces::routes::check_local_model(
+            db.agent.as_ref(), extras.chat_model.as_deref(), db.chat_bridge(), &lanes,
+        )?;
+    }
     crate::local::menu::called::name_lanes(db, &mut lanes);
     // An explicit choice, editable turn or delegated task must never be
     // replayed via a CLI or a provider the user did not select.
@@ -4608,7 +4615,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     };
     // A project opened just to read and a read-only lane keep their
     // existing tools unless the person explicitly asks for a team.
-    let automatic = preset.is_some() && (project.is_none() || role == ToolRole::FullAccess)
+    // Only the route bound to the reviewed agent revision may opt in.
+    // A different model selected in Chat pauses the agent's routing.
+    let offer = agent_worker.is_some() && db.agent.as_ref().is_some_and(|p| p.options.offer_worker);
+    let automatic = (preset.is_some() || offer) && (project.is_none() || role == ToolRole::FullAccess)
         && !lanes.iter().any(|lane| lane.enabled && lane.read_only);
     let team_enabled = (automatic || directives.workers) && !desktop && !reference && outside.agents
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
@@ -5832,6 +5842,8 @@ pub struct Reading<'a> {
     pub chrome: Option<&'a str>,
     /// Only the saved instructions can request a team. Never use text from a preceding step.
     pub workers_requested: bool,
+    /// Use only public, keyless web tools for this routine.
+    pub free_search: bool,
     /// What stands in the request besides the person's own words.
     pub given: crate::custom_routines::Given,
 }
@@ -5911,10 +5923,14 @@ pub(crate) fn run_routine_harness_turn_with_env(
     if !dot.enabled {
         return Err("Choose an active agent for this routine.".into());
     }
+    if reading.free_search && (!plugins.is_empty() || !reading.sites.is_empty() || reading.chrome.is_some()) {
+        return Err(crate::custom_routines::FREE_SEARCH_ONLY.into());
+    }
+    let plugin_loader = plugin_loader.filter(|_| !reading.free_search);
     let prefs = crate::agent_spaces::routine_profile(db, dot_id, plugins)?;
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     let work = eva_worklevel::current_level(&db.data_dir());
-    let (role, _) = harness_policy_at_work_level(cap, work);
+    let role = if reading.free_search { ToolRole::PublicSearch } else { harness_policy_at_work_level(cap, work).0 };
     let eva_tool_policy = eva_tool_policy_at_work_level(cap, work);
 
     let data_dir = db.data_dir();
@@ -5942,35 +5958,28 @@ pub(crate) fn run_routine_harness_turn_with_env(
         Browser::Own(_) => prefs.as_ref().is_some_and(|p| p.options.keeps_signins()),
         Browser::MyChrome(_) => true,
     };
-    let outside = if private { Outside { web: false, agents: false } } else { Outside::of(prefs.as_ref()) };
-
-    let mut lanes = match model {
-        "" => crate::agent_spaces::routes::without_chat(cfg, db, prefs.as_ref())?,
-        chosen => crate::work_sessions::chosen_lanes(cfg, db, chosen)?,
-    };
-    let pinned = !model.is_empty()
-        || prefs.as_ref().is_some_and(|p| p.has_own_model())
-        || !matches!(crate::local::checked_provider_default(db, "eva"), Ok(None));
-    // Even when the IDs match, an agent's own model never opts into a different worker.
-    let preset = if pinned {
-        None
+    let mut outside = if private { Outside { web: false, agents: false } } else { Outside::of(prefs.as_ref()) };
+    let public_sources = web_sources::Pages::after(&[]);
+    let mut extra_tools = if reading.free_search {
+        if !outside.web {
+            return Err("This routine cannot use the internet. Check the agent’s access and the source of its input.".into());
+        }
+        // A worker or another agent would bring its own tools and connections.
+        outside.agents = false;
+        crate::web_search::free_tools(cfg, db, public_sources.observer())?
+    } else if outside.web {
+        crate::web_search::tools(cfg, db)
     } else {
-        crate::agent_spaces::routes::apply_preset(cfg, db, &mut lanes)?
+        Vec::new()
     };
-    crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
-    let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { purpose_for_dot(dot_id) };
-    let team_enabled = (preset.is_some() || reading.workers_requested) && outside.agents
-        && matches!(cap, CapabilityLevel::Orchestrator | CapabilityLevel::WorktreeWrite);
-    // A routine pinned to one model may only send its task to that same model.
-    let agent_worker = if team_enabled && model.is_empty() {
-        crate::agent_spaces::routes::work_helper(cfg, db, prefs.as_ref())
-    } else { None };
-    let helper = crate::agent_spaces::routes::Helper::for_turn(
-        cfg, db, agent_worker, preset.as_ref().filter(|_| team_enabled),
+
+    let (lanes, purpose, team_enabled, helper) = crate::agent_spaces::routes::routine_routes(
+        cfg, db, dot, prefs.as_ref(), model, outside.agents, reading.workers_requested,
     )?;
 
-    // Private agent notebooks and chat recall are only for direct chats.
-    let core_memory_yaml = if prefs.as_ref().is_some_and(|p| !p.options.shared_memory) {
+    // Do not give a public search the agent's notes, recent work or a
+    // previous answer that might have come from a private source.
+    let core_memory_yaml = if reading.free_search || prefs.as_ref().is_some_and(|p| !p.options.shared_memory) {
         String::new()
     } else {
         db.render_core_memory_yaml()
@@ -6009,7 +6018,11 @@ pub(crate) fn run_routine_harness_turn_with_env(
         .map(|s| s.system_prompt_block())
         .unwrap_or_default();
 
-    let workbench_block = build_workbench_state_block(cfg, db, eva_tool_policy);
+    let (previous, workbench_block) = if reading.free_search {
+        (String::new(), String::new())
+    } else {
+        (previous_answer(db, dot_id, thread_id), build_workbench_state_block(cfg, db, eva_tool_policy))
+    };
 
     let sys_prompt = format!(
         "You are {} ({}). Capability: {}.\n{}\n{}\n{}\n{} {}{}\nThis is a scheduled routine running with nobody watching. You cannot run commands, write or edit files, or use actions that need approval; if a step is refused, go on without it and answer with what you can read.{}{}\n\n{}{}{}",
@@ -6022,7 +6035,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         ROUTINE_SCHEDULE_INSTRUCTION,
         ROUTINE_UNATTENDED_ANSWER_INSTRUCTION,
         if team_enabled { eva_helpers::presets::WORKER_GUIDANCE } else { "" },
-        previous_answer(db, dot_id, thread_id),
+        previous,
         if sites.is_empty() { String::new() } else { screen::SiteReader::prompt(sites, place) },
         core_memory_yaml,
         workbench_block,
@@ -6058,7 +6071,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
     harness_config.tuning.work_context = false; // The prompt already gives the day.
     harness_config.tuning.folder_rules = false; // As in chats outside a project.
 
-    let mut extra_tools = if outside.web { crate::web_search::tools(cfg, db) } else { Vec::new() };
+    if reading.free_search {
+        harness_config.last_check = Some(public_sources.brief_reminder());
+    }
     // The lease of its own screen is held for the whole run. Dropping it closes or returns it.
     let (_lease, pages): (_, Option<Box<dyn crate::agent_screen::sites::Pages>>) = match browser {
         Browser::None => (None, None),
@@ -6092,43 +6107,48 @@ pub(crate) fn run_routine_harness_turn_with_env(
             session: Arc::clone(ps),
         }));
     }
-    extra_tools.push(Box::new(AskUserTool::new(Arc::new(
-        AutoDeclineQuestionGate::new(),
-    ))));
-    extra_tools.push(Box::new(UpdateTodoTool::new()));
     let outside_content = Arc::new(AtomicBool::new(reading.given != Given::Nothing));
-    extra_tools.extend(build_eva_tools(
-        cfg,
-        db,
-        dot_id,
-        thread_id,
-        "routine",
-        cap,
-        prompt,
-        &core_memory_yaml,
-        Arc::clone(&notices_shared),
-        PluginApprovalMode::Unattended {
-            refused: Arc::clone(&refused_shared),
-        },
-        Arc::clone(&lane_read_only),
-        Arc::new(Mutex::new(Vec::new())),
-        bin_env,
-        eva_actions::NoteGuard {
-            separate: prefs.as_ref().is_some_and(|p| !p.options.shared_memory),
-            outside: Arc::clone(&outside_content),
-            drafts: None,
-        },
-        outside,
-        lanes.clone(),
-    ));
-    let proposal = crate::agent_spaces::suggestions::proposed::Proposal::of(db, run_id);
-    extra_tools.extend(proposal.as_ref().map(|p| p.tool()));
-    let limit = prefs.as_ref().and_then(|p| p.options.tools.as_ref()).map(|scope| scope.skills.as_slice());
-    let mut extra_skills = crate::market::available_skills(
-        cfg, db, dot_id, cap, &ws_path, limit, prefs.as_ref(), None, false,
-    );
-    crate::agent_spaces::own_skills::offer(db, dot_id, prefs.as_ref(), limit, &mut extra_skills);
-    meter.track(&mut extra_skills);
+    let (proposal, extra_skills) = if reading.free_search {
+        (None, Vec::new())
+    } else {
+        extra_tools.push(Box::new(AskUserTool::new(Arc::new(
+            AutoDeclineQuestionGate::new(),
+        ))));
+        extra_tools.push(Box::new(UpdateTodoTool::new()));
+        extra_tools.extend(build_eva_tools(
+            cfg,
+            db,
+            dot_id,
+            thread_id,
+            "routine",
+            cap,
+            prompt,
+            &core_memory_yaml,
+            Arc::clone(&notices_shared),
+            PluginApprovalMode::Unattended {
+                refused: Arc::clone(&refused_shared),
+            },
+            Arc::clone(&lane_read_only),
+            Arc::new(Mutex::new(Vec::new())),
+            bin_env,
+            eva_actions::NoteGuard {
+                separate: prefs.as_ref().is_some_and(|p| !p.options.shared_memory),
+                outside: Arc::clone(&outside_content),
+                drafts: None,
+            },
+            outside,
+            lanes.clone(),
+        ));
+        let proposal = crate::agent_spaces::suggestions::proposed::Proposal::of(db, run_id);
+        extra_tools.extend(proposal.as_ref().map(|p| p.tool()));
+        let limit = prefs.as_ref().and_then(|p| p.options.tools.as_ref()).map(|scope| scope.skills.as_slice());
+        let mut extra_skills = crate::market::available_skills(
+            cfg, db, dot_id, cap, &ws_path, limit, prefs.as_ref(), None, false,
+        );
+        crate::agent_spaces::own_skills::offer(db, dot_id, prefs.as_ref(), limit, &mut extra_skills);
+        meter.track(&mut extra_skills);
+        (proposal, extra_skills)
+    };
 
     let mut lane_options = LaneModelOptions {
         context_window: prefs.as_ref().and_then(|p| p.context_window()),
@@ -6148,7 +6168,13 @@ pub(crate) fn run_routine_harness_turn_with_env(
         .with_approval(move |_, _, folder, _| routine_gate(&db, folder, &refused, &Default::default()));
         extra_tools.push(Box::new(task));
     }
-    let key_lanes = crate::vertex_accounts::google_key_lanes(cfg, db);
+    // A routine restricted to one lane or public search must not silently
+    // switch to a different billing account outside the reviewed lineup.
+    let key_lanes = if model.is_empty() && !reading.free_search {
+        crate::vertex_accounts::google_key_lanes(cfg, db)
+    } else {
+        Vec::new()
+    };
     lane_options.google_key_lanes = key_lanes.clone();
     let request = TurnRequest {
         lanes: &lanes,
@@ -6327,6 +6353,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
     }
 
     let answer = outcome.turn.answer.clone();
+    if reading.free_search {
+        public_sources.check_brief(&answer)?;
+    }
     if !thread_id.is_empty() {
         let (profile, chosen, target) = routine_message_route(db, &lanes, &outcome.lane_id);
         let said = db.append_message_with_route(

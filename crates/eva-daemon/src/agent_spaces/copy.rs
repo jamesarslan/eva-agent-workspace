@@ -38,6 +38,8 @@ pub(crate) struct RoutineCopy {
     /// It uses connected accounts or sites, which stay behind.
     uses_accounts: bool,
     uses_sites: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    free_search: bool,
 }
 
 /// What the agent has at home that stays there.
@@ -102,11 +104,13 @@ struct RoutineMark {
     schedule: RoutineSchedule,
     uses_accounts: bool,
     uses_sites: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    free_search: bool,
 }
 
 impl RoutineMark {
     fn says(&self, r: &Record) -> bool {
-        mark(&r.prompt) == self.prompt && portable(&r.schedule) == self.schedule
+        (!self.free_search || r.free_search) && mark(&r.prompt) == self.prompt && portable(&r.schedule) == self.schedule
     }
 }
 
@@ -302,6 +306,7 @@ impl RoutineCopy {
             schedule: portable(&r.schedule),
             uses_accounts: !r.plugins.is_empty(),
             uses_sites: !r.sites.is_empty(),
+            free_search: r.free_search,
         }
     }
 
@@ -319,6 +324,7 @@ impl RoutineCopy {
             schedule: self.schedule.clone(),
             uses_accounts: self.uses_accounts,
             uses_sites: self.uses_sites,
+            free_search: self.free_search,
         }
     }
 }
@@ -714,6 +720,9 @@ impl RoutineCopy {
     fn save(&self, db: &EvaDb, agent: &str, have: Option<&Record>, clock: &dyn RoutineClock) -> Result<(), String> {
         let mut input = routines::RoutineInput::of(&self.name, &self.prompt, agent, &self.schedule);
         input.enabled = Some(false);
+        // A copy must honor both computers’ restrictions. Old receivers deny
+        // unknown fields, so they cannot silently drop a true restriction.
+        input.free_search = Some(self.free_search || have.is_some_and(|r| r.free_search));
         let mut checked = routines::validate_input(db, &input, None).map_err(|e| e.message)?;
         match have {
             Some(have) => {

@@ -71,6 +71,7 @@ mod tests {
             model: None,
             browser: Default::default(),
             send_result: None,
+            free_search: None,
         }
     }
 

@@ -253,6 +253,28 @@
     await menuKit.pick("chat-model-picker", "Demo Here");
     await refused("a backup of the agent", "Demo Cloud");
 
+    // The main model stays local, but its worker can receive files. The warning
+    // follows the agent's reviewed route and disappears when it is paused.
+    own.options.worker_model = model("cloud");
+    own.options.offer_worker = true;
+    await settings(model("here"), []);
+    const workerNote = "Eva may send independent tasks and the files they need to cloud.";
+    await wait(() => $("#chat-switch-note")?.textContent === workerNote && sendLabel() === "Review switch",
+      () => "outside worker says " + $("#chat-switch-note")?.textContent + " / " + sendLabel());
+    $("#chat-send-btn").click();
+    await wait(() => $("#chat-handoff[open]"), "no review for outside worker");
+    check($("#chat-handoff-note").textContent.includes(workerNote), "worker missing from history review");
+    $("#chat-handoff .chat-handoff-actions button:not(.primary)").click();
+    await wait(() => !$("#chat-handoff"), "history review stayed open");
+    await boxKit.pick("chat-plus", "backups");
+    await wait(() => !$("#chat-switch-note") && sendLabel() === "Send", "paused worker still shown");
+    await boxKit.pick("chat-plus", "backups");
+    await wait(() => $("#chat-switch-note")?.textContent === workerNote, "worker not restored");
+    own.options.offer_worker = false;
+    await settings(model("here"), []);
+    await wait(() => !$("#chat-switch-note") && sendLabel() === "Send", "worker offered without opt-in");
+    own.options.worker_model = none;
+
     // Another window lets an outside model take over after this page read the menu.
     await settings(none, []);
     await menuKit.pick("chat-model-picker", "Demo Local");
