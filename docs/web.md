@@ -129,6 +129,8 @@ In **Agents**, open **Edit → Models → Copy a Native preset**. Choose a [save
 
 Enable **Let Eva decide when to ask this worker** to offer the worker in eligible Native chats and routines. Otherwise you can still ask for helpers explicitly. Choosing a different main or worker model resets the option. The worker handles read-only tasks when the agent can delegate. Copying a preset grants no new access. If either model is unavailable, choose another preset or check **Models**. Agents pinned to a single local model keep their own picker.
 
+When you open Eva through a hosted address, Chat uses the model you select. Open Chat on the computer running Eva to use the agent’s saved backup and worker choices. Sending a hosted message leaves those settings in place.
+
 ### Create a local agent from a chat
 
 In **Chat** on the computer running Eva, open **…** beside a conversation and choose **New local agent…**. Name the agent, edit the task and choose a model on this computer or your local network. For example, ask it to turn meeting notes into a list of decisions and open questions.
