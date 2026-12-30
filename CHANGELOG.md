@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - When Chat loads slowly, the access selector appears as soon as permissions arrive without disturbing your draft. The folder menu waits for the conversation to load so your selection carries over to Work.
 
 - When a busy local model starts reading your request, Eva shows the change even if the answer follows immediately.
+- If another program starts during a Native preset save, you can still select the preset right away.
 
 ## [0.29.0] - 2026-12-28
 

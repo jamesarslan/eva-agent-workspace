@@ -121,14 +121,17 @@ pub fn update(
     update_reviewed(data, change, |_| true, check)
 }
 
-/// Check the client's snapshot under the same lock as the write. A saved
-/// name can have been removed and reused for a different worker in the CLI.
-pub fn update_reviewed(
-    data: &Path,
-    change: Change,
-    reviewed: impl FnOnce(&Catalog) -> bool,
-    check: impl FnOnce(&Preset) -> Result<(), String>,
-) -> Result<Catalog, String> {
+struct PresetGuard(fs::File);
+
+impl Drop for PresetGuard {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a duplicate descriptor until exec.
+        // Closing our file alone would leave the next save blocked.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_presets(data: &Path) -> Result<PresetGuard, String> {
     fs::create_dir_all(data).map_err(|_| SAVE)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -138,6 +141,18 @@ pub fn update_reviewed(
         .map_err(|_| SAVE)?;
     lock.try_lock()
         .map_err(|_| "Another client is changing Native presets. Try again.")?;
+    Ok(PresetGuard(lock))
+}
+
+/// Check the client's snapshot under the same lock as the write. A saved
+/// name can have been removed and reused for a different worker in the CLI.
+pub fn update_reviewed(
+    data: &Path,
+    change: Change,
+    reviewed: impl FnOnce(&Catalog) -> bool,
+    check: impl FnOnce(&Preset) -> Result<(), String>,
+) -> Result<Catalog, String> {
+    let _guard = lock_presets(data)?;
     let mut catalog = load(data)?;
     if !reviewed(&catalog) {
         return Err(STALE.into());
@@ -222,6 +237,22 @@ mod tests {
         assert_eq!(selected(data, Some("coding")).unwrap(), Some(sample()));
         apply(Change::Remove { name: role.name }).unwrap();
         assert_eq!(load(data).unwrap(), Catalog::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_descriptor_cannot_prolong_a_finished_save() {
+        let d = tempfile::tempdir().unwrap();
+        let guard = lock_presets(d.path()).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        let save = || update(d.path(), Change::Add { preset: sample() }, |_| Ok(()));
+        assert_eq!(
+            save().unwrap_err(),
+            "Another client is changing Native presets. Try again."
+        );
+        drop(guard);
+        save().unwrap();
+        drop(inherited);
     }
 
     #[test]
