@@ -13,6 +13,8 @@
 //!   and from the 2nd on the person knows what to look at in the model server.
 //! - 4 blank replies without anything new in between (`keep_going`): 3 of them are asked to go on
 //!   with the tools, and the last one to answer without them. Without the switch the first one is.
+//!   If thinking used up the reply, there are only two retries. After a tool call in a writable
+//!   folder with `core`, both keep the tools so a smaller edit can still run.
 //! - 6 parts of one answer that each reached the output limit (`keep_going`). More is a model
 //!   that writes without end.
 //! - The limits of the caller for steps and tool calls. The model gets one more request to say

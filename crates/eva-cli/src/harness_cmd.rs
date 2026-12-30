@@ -653,6 +653,7 @@ const NOBODY_ANSWERS: &str = "Nobody answers questions during this run, so decid
 struct PlainRun {
     mode: ApprovalMode,
     planning: planning::Mode,
+    planning_decision: Option<planning::Choice>,
     args: HarnessCommonArgs,
     nobody: bool,
     extra_usage: Option<UsageObserver>,
@@ -828,6 +829,7 @@ impl PlainRun {
         Ok(Self {
             mode,
             planning: planning::Mode::Off,
+            planning_decision: None,
             args: args.clone(),
             nobody,
             extra_usage,
@@ -973,7 +975,7 @@ impl PlainRun {
             }
             let mut helper_args = self.args.clone();
             if self.planning == planning::Mode::Optional {
-                // The primary spends at least one step requesting the plan.
+                // Reserve a step for the primary's routing decision.
                 helper_args.max_steps = helper_args.max_steps.saturating_sub(1);
             }
             let task_tool = crate::front::helpers::build_turn_task_tool(crate::front::helpers::TurnTaskParams {
@@ -996,12 +998,8 @@ impl PlainRun {
                 ask_plain,
             });
             if let Some(plan) = plan {
-                if self.planning == planning::Mode::Optional {
-                    self.harness.register_tool(Box::new(planning::OptionalPlan::new(plan, task_tool)));
-                } else {
-                    planner = Some((plan, task_tool));
-                    self.harness.remove_tool("task");
-                }
+                planner = Some((plan, task_tool));
+                self.harness.remove_tool("task");
             } else {
                 self.harness.register_tool(Box::new(task_tool));
             }
@@ -1009,10 +1007,7 @@ impl PlainRun {
             self.harness.remove_tool("task");
         }
         let prev_note = self.harness.standing_note().map(str::to_string);
-        let mut extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active && !planning);
-        if self.planning == planning::Mode::Optional && use_helpers && !self.args.no_workers {
-            extra.push_str(planning::CHOICE);
-        }
+        let extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active && !planning);
         if !extra.is_empty() {
             let combined = match &prev_note {
                 Some(base) if !base.is_empty() => format!("{base}\n\n{extra}"),
@@ -1050,21 +1045,33 @@ impl PlainRun {
                 }
             }
         };
+        let choosing = self.planning == planning::Mode::Optional && planner.is_some();
         let preparation = planner.map(|(plan, tool)| {
-            plan.run(tool, prompt, self.harness.workspace(), self.ctrlc.cancel.flag(), &mut emit)
+            plan.prepare(
+                tool, choosing, &self.harness, &model,
+                prompt, self.ctrlc.cancel.flag(), &mut emit,
+            )
+        }).transpose();
+        let mut result = preparation.and_then(|prepared| {
+            let note = prepared.as_ref().map(|(choice, note, steps)| {
+                self.planning_decision = *choice;
+                (note.as_str(), *steps)
+            });
+            self.harness.run_prepared_message(
+                &model,
+                session,
+                message.clone(),
+                &mut self.approval,
+                &self.ctrlc.cancel,
+                &mut emit,
+                &mut |_| Ok(false),
+                note,
+            )
         });
-        let mut result = self.harness.run_prepared_message(
-            &model,
-            session,
-            message.clone(),
-            &mut self.approval,
-            &self.ctrlc.cancel,
-            &mut emit,
-            &mut |_| Ok(false),
-            preparation.as_ref().map(|(note, steps)| (note.as_str(), *steps)),
-        );
         if let Err(error) = &result {
-            if !output_started && unread.is_none() && !self.ctrlc.cancel.is_stopped() {
+            // Never retry an opted-in decision or lose its spent steps by
+            // falling through to an unprepared implementation turn.
+            if !choosing && !output_started && unread.is_none() && !self.ctrlc.cancel.is_stopped() {
                 if let Some(note) = self.connection.fallback_to_google_key(error) {
                     if session.back_to(before.end()).is_ok() {
                         let _ = show(&HarnessEvent::Warning { message: note.to_string() });

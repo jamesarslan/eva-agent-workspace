@@ -1197,6 +1197,32 @@ impl Harness {
         self.run_prepared_message(model, session, message, approval, cancel, on_event, steer, None)
     }
 
+    /// Ask for a short decision before a turn. No tools, session history or
+    /// streamed text. Account for the reply just like any other model request.
+    /// The caller passes the step spent here to `run_prepared_message`.
+    pub fn short_decision(
+        &self,
+        model: &dyn Model,
+        messages: &[Message],
+        cancel: &AtomicBool,
+    ) -> Result<ModelReply, HarnessError> {
+        let reply = crate::model::with_short_reply(512, || {
+            model.complete_stream(messages, &[], cancel, &mut |_| {}, &mut |_| {})
+        });
+        let price = crate::model::take_reported_cost();
+        let reply = reply?;
+        if reply.finish_reason == FinishReason::Cancelled {
+            return Ok(reply);
+        }
+        if let Some(observe) = &self.config.usage_observer {
+            crate::model::with_reported_cost(price, || observe(reply.usage.as_ref(), None));
+        }
+        if reply.finish_reason == FinishReason::ContentFilter {
+            return Err(HarnessError::Model(STOPPED_BY_SERVICE.into()));
+        }
+        Ok(reply)
+    }
+
     /// Include evidence gathered before this turn and count those requests toward
     /// its step limit. The note precedes the user's request in the model view only.
     /// It never becomes a system instruction or part of the saved conversation.
@@ -1267,7 +1293,9 @@ impl Harness {
         };
         let mut steps = 0usize;
         if let Some((note, used)) = preparation {
-            session.add_note(note.to_owned());
+            if !note.is_empty() {
+                session.add_note(note.to_owned());
+            }
             steps = used;
         }
         session.append_message(message)?;
@@ -1574,14 +1602,21 @@ impl Harness {
                     };
 
                     let stopped = cancel.is_stopped();
+                    // A long spell of thinking after reading files may have left no room for
+                    // the edit. Keep the tools for the last retry, within the same step limit.
+                    let can_edit = ran_any_tool
+                        && self.config.tuning.core
+                        && specs.iter().any(|spec| matches!(spec.name.as_str(), "edit_file" | "write_file"));
+                    let extra = keep_going.after_blank(initial_cause, can_edit);
                     // Without the switch, a reply that is blank after a retry with less room, or that
                     // never began, is not asked for again.
                     let should_ask_again = !stopped
+                        && keep_going.can_ask_without_tools()
                         && (self.config.tuning.keep_going
                             || (!retried_for_length && initial_cause != EmptyAnswerReason::EmptyStream));
 
                     if !stopped && steps < self.config.max_steps {
-                        if let Some(extra) = keep_going.after_blank(initial_cause) {
+                        if let Some(extra) = extra {
                             without_extra = Some(Ending {
                                 answer: String::new(),
                                 reasoning: last_reasoning.clone(),
