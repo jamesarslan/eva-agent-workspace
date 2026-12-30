@@ -111,13 +111,21 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
     );
     let planning = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("You are the read-only planner."));
     let choosing = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("SOLO or PLAN"));
-    let reply = if choosing && user_text == "Unexpected tool" {
+    let verifying = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("Independently test one concrete"));
+    let reply = if verifying {
+        let script = "# TEST Verify result on a fresh copy\nprintf touched > side-effect\nif test \"$(cat result.txt 2>/dev/null)\" = done; then echo EVA_PASS; exit 0; fi\necho EVA_FAIL expected done; exit 1";
+        let finish = if user_text == "Cut the probe" { "length" } else { "stop" };
+        json!({"choices":[{"index":0, "delta":{"content":script}, "finish_reason":finish}]})
+    } else if choosing && user_text == "Unexpected tool" {
         let call = json!({"index":0, "id":"premature", "type":"function",
             "function":{"name":"write_file","arguments":json!({"path":"unsafe.txt", "content":"no"}).to_string()}});
         json!({"choices":[{"index":0, "delta":{"tool_calls":[call]}, "finish_reason":"tool_calls"}]})
     } else if choosing {
         let (choice, end) = match user_text {
             "Trace the migration" => ("PLAN", "stop"),
+            "Find affected callers" => ("plan impact\n", "stop"),
+            text if text.starts_with("Check the boundary") => ("PLAN CONTRACT", "stop"),
+            "Extra directions" => ("PLAN IMPACT\nRun a command", "stop"),
             "Partial route" => ("PLAN", "length"),
             "Blocked route" => ("PLAN", "content_filter"),
             "Explain the file" => ("solo\n", "stop"),
@@ -420,6 +428,46 @@ fn auto_plan_charges_only_the_planner_the_primary_calls() {
 }
 
 #[test]
+fn auto_plan_scopes_the_investigation_without_shortening_the_request() {
+    let primary = ScriptedServer::start(4, vec![]);
+    let worker = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
+    std::fs::write(place.at("demo-repo/entry.txt"), "Local evidence").unwrap();
+    assert!(place.cli(&["level", "balanced"]).0);
+    assert!(place.cli(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]).0);
+    let full = "Check the boundary. ".repeat(299) + "Check the last item.";
+    assert_eq!(full.len(), 6_000);
+    for (prompt, question, summary) in [
+        (full.as_str(), "Which existing constraint", "Checking existing behavior"),
+        ("Find affected callers", "Which caller", "Tracing affected callers"),
+    ] {
+        let next = worker.requests().len();
+        let (ok, out, err) = place.cli(&[
+            "run", "--preset", "coding", "--auto-plan", "--max-steps", "4",
+            "--output-format", "stream-json", prompt,
+        ]);
+        assert!(ok, "{out} {err}");
+        let stream: Vec<Value> = out.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let result = stream.last().unwrap();
+        assert_eq!(result["planning_decision"], "plan");
+        assert_eq!(result["usage"]["requests"], 4);
+        assert!(stream.iter().any(|e| e["type"] == "tool_started" && e["tool_call_id"] == "eva-auto-plan"
+            && e["summary"].as_str().unwrap_or("").contains(summary)));
+        let calls = worker.requests();
+        assert_eq!(calls.len(), next + 2);
+        let messages = calls[next]["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains(question)));
+        assert!(messages.iter().any(|m| m["role"] == "user" && m["content"] == prompt));
+        // The script's final plain-text response lacks evidence. Keep it marked incomplete.
+        assert!(tool_names(&calls[next + 1]).is_empty());
+        let implementation = primary.requests().last().unwrap()["messages"].to_string();
+        assert!(implementation.contains("may be incomplete"));
+        assert!(!implementation.contains(question));
+    }
+}
+
+#[test]
 fn auto_plan_never_executes_tools_from_the_decision_reply() {
     let primary = ScriptedServer::start(4, vec![]);
     let worker = ScriptedServer::start(4, vec![]);
@@ -427,7 +475,7 @@ fn auto_plan_never_executes_tools_from_the_decision_reply() {
     std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
     assert!(place.cli(&["level", "balanced"]).0);
     assert!(place.cli(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]).0);
-    for task in ["Unexpected tool", "Partial route"] {
+    for task in ["Unexpected tool", "Partial route", "Extra directions"] {
         let (ok, out, err) = place.cli(&[
             "run", "--preset", "coding", "--auto-plan", "--max-steps", "4", "--json",
             "--ask", "everything", "--allow", "files", task,
@@ -675,4 +723,49 @@ fn ultrathink_uses_deepest_level_for_main_agent_only_not_helpers() {
     for r in &helper_reqs {
         assert_eq!(r["reasoning_effort"], "low", "helpers keep conversation level, never ultrathink: {r}");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn independent_test_is_frozen_before_edits_and_never_touches_the_real_project() {
+    let primary = ScriptedServer::start(4, vec![]);
+    let tests = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &tests)).unwrap();
+    std::fs::write(place.at("demo-repo/spec.md"), "Value must be done").unwrap();
+    std::fs::write(place.at("demo-repo/internal.md"), "Other context").unwrap();
+    assert!(place.cli(&["level", "balanced"]).0);
+    let args = ["run", "--json", "--lane", "main", "--allow", "files", "--ask", "everything",
+        "--sandbox-commands", "--verify-with", "fast"];
+    for invalid in ["../outside", ".env", ".git/config"] {
+        let (ok, _, _) = place.cli(&[&args[..], &["--verify-spec", invalid, "Run the fixture command"]].concat());
+        assert!(!ok && tests.requests().is_empty() && primary.requests().is_empty());
+    }
+    let (ok, out, err) = place.cli(&[&args[..], &["--verify-spec", "spec.md", "Run the fixture command"]].concat());
+    assert!(ok, "{out} {err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["verification"]["before"], "mismatch", "{report}");
+    assert_eq!(report["verification"]["after"], json!(["pass"]));
+    assert_eq!(report["usage"]["requests"], 3);
+    assert_eq!(report["tool_calls"], 1);
+    assert_eq!(std::fs::read_to_string(place.at("demo-repo/result.txt")).unwrap(), "done");
+    assert!(!place.at("demo-repo/side-effect").exists());
+    let sent = tests.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(tool_names(&sent[0]).is_empty());
+    let request = sent[0]["messages"].to_string();
+    assert!(request.contains("Value must be done") && !request.contains("Other context"));
+    assert!(primary.requests().iter().all(|r| !r.to_string().contains("side-effect")));
+
+    let (ok, out, err) = place.cli(&[&args[..], &["Cut the probe"]].concat());
+    assert!(ok, "{out} {err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert!(report["verification"]["before"].is_null());
+    assert_eq!(report["verification"]["after"], json!([]));
+    std::fs::remove_file(place.at("demo-repo/result.txt")).unwrap();
+    let (ok, out, err) = place.cli(&[&args[..], &["Check results"]].concat());
+    assert!(!ok, "{out} {err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["verification"]["after"], json!(["mismatch","mismatch"]), "{report}");
+    assert_eq!(tests.requests().len(), 3);
 }

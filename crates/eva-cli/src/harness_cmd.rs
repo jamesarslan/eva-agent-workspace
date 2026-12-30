@@ -11,6 +11,7 @@ use std::time::Duration;
 
 mod account;
 mod check;
+mod behavior;
 mod connect;
 mod planning;
 mod window;
@@ -917,7 +918,13 @@ impl PlainRun {
         self.taken.asking(self.asking.now());
         self.asking.hears(crate::judge_cmd::talk(session, &message, self.connection.working()));
         self.harness.attach(eva_turns::sent_files(session));
-        let mut directives = eva_helpers::Directives::parse(prompt);
+        // Only the person can request more helpers or deeper thinking. Test
+        // output in a repair turn may contain arbitrary text.
+        let mut directives = if prompt.starts_with(eva_turns::FROM_EVA) {
+            eva_helpers::Directives::default()
+        } else {
+            eva_helpers::Directives::parse(prompt)
+        };
         let planning = self.planning != planning::Mode::Off;
         if planning {
             // Even a swarm directive or a later failed check cannot start another worker.

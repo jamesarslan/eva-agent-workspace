@@ -512,6 +512,11 @@ impl Harness {
         &self.config
     }
 
+    /// A repair must fit in the remaining budget of the original request.
+    pub fn limit_remaining_steps(&mut self, remaining: usize) {
+        self.config.max_steps = self.config.max_steps.min(remaining);
+    }
+
     /// Valid skills loaded into this harness.
     pub fn skills(&self) -> &[SkillMeta] {
         self.skills.skills()
@@ -1206,7 +1211,19 @@ impl Harness {
         messages: &[Message],
         cancel: &AtomicBool,
     ) -> Result<ModelReply, HarnessError> {
-        let reply = crate::model::with_short_reply(512, || {
+        self.tool_free_reply(model, messages, cancel, 512)
+    }
+
+    /// One independent request, accounted like a normal step. It cannot run
+    /// tools or read the current session.
+    pub fn tool_free_reply(
+        &self,
+        model: &dyn Model,
+        messages: &[Message],
+        cancel: &AtomicBool,
+        limit: u32,
+    ) -> Result<ModelReply, HarnessError> {
+        let reply = crate::model::with_short_reply(limit, || {
             model.complete_stream(messages, &[], cancel, &mut |_| {}, &mut |_| {})
         });
         let price = crate::model::take_reported_cost();

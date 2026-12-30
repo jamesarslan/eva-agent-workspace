@@ -1034,7 +1034,9 @@ to use only the main model.
 With `eva run --preset coding --auto-plan "Repair the date parser"`, the primary
 gets one short request with no tools before it can edit files or run commands.
 It chooses whether to work alone or ask the preset's worker for one read-only
-investigation. The decision uses the text of the request. Attachments stay
+investigation. For a self-contained fix, the primary can start alone. For
+unclear requirements it can ask a worker to check the interface or trace
+which callers a change affects. The decision uses the text of the request. Attachments stay
 with the primary. A worker receives the request with secrets filtered out.
 Eva gives its report to the primary as advice for this turn only.
 
@@ -1057,6 +1059,41 @@ no more helpers, even when a check fails. If the planner cannot return a report,
 primary can continue alone. Look for `eva-plan-first` in the stream of tool events.
 
 Both planning options replace the usual team of helpers. Select just one.
+
+#### Check behavior independently
+
+To check a fix against a written rule, choose a separate configured model
+lane, for example a Gemini lane named `independent`. In a disposable project, run
+
+```sh
+eva run --preset coding --auto-plan --allow files --sandbox-commands \
+  --verify-with independent --verify-spec docs/rules.md "Fix the date parser"
+```
+
+Before edits, Eva sends the task and only the text files you name with
+`--verify-spec` to that lane. You can omit the files or repeat the option
+(up to 64 KiB including the request). Choose files you can share with that
+provider. The test writer gets no tools, chat history, attachments or
+proposed solution. This costs one extra model request outside the step
+limit. A connection error stops the run before edits.
+
+Eva runs the same generated test before and after the change, each time
+in a fresh copy under the offline command sandbox. Use a small project
+(up to 128 MiB and 100,000 entries) without links or special files.
+Eva leaves out `.git` and `.eva`. Each check gets up to 30 seconds or
+your command limit, whichever is shorter.
+
+A failure before and a pass afterward is evidence that the fix helped.
+A pass both times cannot show that. A skipped test, setup error or unclear
+output gives no verdict. A mismatch after an edit gives the primary one
+chance to investigate with up to eight remaining steps. If you also
+supply `--check`, its repair rounds take priority. An unresolved
+post-edit mismatch returns exit code 6, even if a retest is inconclusive.
+Read the reported observation before trusting a generated test.
+
+This option is for new foreground Native runs. It requires the command
+sandbox and cannot be combined with `--no-workers`. In the event stream,
+`last_cost_usd` gives the last reply's cost when the provider reports it.
 At the investigation limit the planner gets a final request without tools.
 For that reply to count as complete, the planner must identify a file and
 symbol it saw together, propose a change and give a check and its expected
@@ -1157,6 +1194,7 @@ The final object includes these fields even when a run fails, except where marke
 | `stop_reason` | How the last turn ended: `completed`, `max_steps`, `no_progress`, `length_limit`, `cancelled`, or `error` when the run failed |
 | `steps`, `tool_calls` | Replies of the model, and the tools it started |
 | `helpers_started` | Helpers that started during this run, across all check rounds. A queued assignment that never started counts as zero. |
+| `verification` | Optional. With `--verify-with`, the lane, test description, result before edits, list of results after edits and latest observation |
 | `planning_decision` | Optional. With `--auto-plan`, the primary chose `solo` or `plan`, or Eva used `fallback_solo` after an unclear reply |
 | `usage` | `requests`, `tokens_in`, `tokens_cached` (the part of `tokens_in` that the service had kept) and `tokens_out`, added up over the run. A service that does not count tokens leaves `0`. If OpenRouter reports the cost of every reply so far, `reported_cost_usd` gives their sum, including helper replies |
 | `refused` | Steps that were not allowed, each one once |
@@ -1181,7 +1219,7 @@ The exit code says how it ended:
 | `6` | Finished, but the check still fails |
 | `130` | Stopped with Ctrl+C, or with SIGTERM on Unix |
 
-Key options (`--auto-plan`, `--plan-first`, `--sandbox-commands`, `--file`, `--output-format`, `--check` and `--check-rounds` are only for `eva run`; `eva chat` has the others too):
+Key options (`--verify-with`, `--verify-spec`, `--auto-plan`, `--plan-first`, `--sandbox-commands`, `--file`, `--output-format`, `--check` and `--check-rounds` are only for `eva run`; `eva chat` has the others too):
 
 - `--file <PATH>`: send this file along (may be repeated).
 - `--check <COMMAND>`, `--check-rounds <N>`: let a command decide when the work is done (see above).

@@ -270,7 +270,7 @@ pub(crate) fn connect(
 
 /// A known API endpoint needs no network probe or throwaway client for a
 /// worker that may never start. Discovery and Vertex reuse normal sign-in.
-fn worker_target(lane: &ConfiguredLane, listens: &Listens) -> Result<Target, Failure> {
+pub(super) fn worker_target(lane: &ConfiguredLane, listens: &Listens) -> Result<Target, Failure> {
     let reach = &lane.reach;
     if lane.kind == "openai" && !reach.model.is_empty() && reach.base_url.trim_end_matches('/').ends_with("/v1") {
         let base = eva_endpoints::normalise_address(&reach.base_url).map_err(|why| why.to_string())?;

@@ -35,7 +35,7 @@ pub(super) struct Check<'a> {
 pub(super) struct Round {
     pub(super) passed: bool,
     /// Missing when the command did not end by itself.
-    exit_code: Option<i32>,
+    pub(super) exit_code: Option<i32>,
     timed_out: bool,
     /// What it printed, without the middle when that is long.
     pub(super) output: String,
@@ -60,6 +60,14 @@ impl CheckArgs {
 }
 
 impl Check<'_> {
+    /// An independent test only ever runs inside a fresh sandbox.
+    pub(super) fn trial(script: &str, folder: &Workspace, timeout: Duration, cancel: &AtomicBool) -> Result<Option<Round>, Failure> {
+        if !folder.commands_sandboxed() {
+            return Err(Failure::new(EXIT_ERROR, "An independent test needs the offline sandbox."));
+        }
+        Check { command: script, rounds: 1, timeout }.run(folder, 4096, cancel)
+    }
+
     /// Run it once. `None` when the person stopped it. `room` is for what it printed, in bytes.
     pub(super) fn run(&self, folder: &Workspace, room: usize, cancel: &AtomicBool) -> Result<Option<Round>, Failure> {
         let (shell, option) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
