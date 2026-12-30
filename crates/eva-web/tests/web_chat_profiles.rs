@@ -723,3 +723,8 @@ fn search_finds_allow_everything_by_both_allow_everything_and_full_access() {
 fn local_task_agent_reviews_a_bounded_chat_reference_before_sending() {
     check_viewports(include_str!("fixtures/chat-local-task.js"), "Local task agent");
 }
+
+#[test]
+fn recurring_chat_request_reviews_agent_model_and_time_before_saving() {
+    check_viewports(include_str!("fixtures/chat-schedule.js"), "Schedule in Chat");
+}

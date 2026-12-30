@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- [Schedule a recurring task from Chat](docs/web.md#from-chat). Pick an existing agent or create a read-only one, choose the model and review the time. Public web briefings can use free search only.
+
 - Use `eva run --preset coding --auto-plan` to have the primary choose solo work or a read-only plan before it can edit. The decision uses one step and appears as `planning_decision` in JSON. At the investigation limit, a planner can finish with a proposed edit and a check tied to code it saw. JSON usage includes the OpenRouter cost when every reply reports it.
 
 - In a foreground Native run, use `--plan-first` with a preset for one read-only investigation before edits. Use `--sandbox-commands --allow files` in a disposable project to run commands and checks offline on supported macOS and Linux systems. [Examples and limits](docs/commands.md#eva-run)

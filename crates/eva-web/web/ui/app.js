@@ -4,6 +4,7 @@ import { pickKind } from "./schedule-when.js";
 import { chosenBrowser } from "./routine-browser.js";
 import { refreshSetups, setups } from "./setup-steps.js";
 import { startsItself } from "./routine-start.js";
+import { openSchedule, scheduleIntent } from "./chat-schedule.js";
 import { reviewWorkPlan } from "./work-plan.js";
 import { remoteSessions } from "./remote-watch.js";
 import { askToOpen } from "./open-computer.js";
@@ -2798,6 +2799,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
         if (val.trim()) state.firstStepsChecked = true;
       },
+      onSchedule: canSchedule() ? (text) => planSchedule(text, activeChatProjectId(), true) : null,
       onSend: sendTypedMessage,
       onEarlySend: sendWhenKnown,
       onJumpLatest: scrollViewToBottom,
@@ -6187,8 +6189,39 @@ function planChatWork(rawText, project) {
   }});
 }
 
+// Only a direct draft can open the schedule editor. Never turn a queued reply,
+// a request for a plan or the contents of an attachment into a recurring task.
+function canSchedule() {
+  return healthHasFeature("chat_schedule") && askingOff.state?.chat_mode_here !== false && !state.needsSignIn && !isThere() && state.route.name === "chat"
+    && !state.chatEdit && !state.chatRetry && !state.chatReview && !state.chatConnection
+    && !state.chatStreaming && !state.chatCreatingThread && !state.chatQueue.length
+    && activeChatMode() === "chat" && !movingChat() && ["harness", "classic"].includes(chatDestination().agent);
+}
+
+function planSchedule(raw, project, manual = false) {
+  if (!canSchedule() || state.chatFiles.length || $("chat-input")?.value !== raw) return false;
+  const text = protectedDraftText(raw).trim();
+  if (!manual && !scheduleIntent(text)) return false;
+  const key = composerKey(), revision = currentSessionRevision();
+  const here = () => state.route.name === "chat" && !state.needsSignIn && revision === currentSessionRevision()
+    && key === composerKey() && $("chat-input")?.value === raw;
+  openSchedule({
+    text, source: state.chatDotId, thread: state.chatNewDraft ? "" : state.chatThreadId || "",
+    agents: state.dots.filter(d => d.enabled !== false && !state.agentSettings[d.id]?.archived),
+    current: here,
+    sendOnce: manual ? null : () => {
+      if (here()) sendTypedMessage(raw, project, true);
+    },
+    created: () => {
+      if (here()) clearChatDraftBox();
+      if (revision === currentSessionRevision()) refreshAgents(true);
+    },
+  });
+  return true;
+}
+
 // The host holds a key from the message before the message goes, so the card that connects an app can use it.
-async function sendTypedMessage(text, project) {
+async function sendTypedMessage(text, project, skipSchedule = false) {
   let kept = text;
   const keeping = keepDraftSecrets(protectedDraftText(text));
   if (keeping) {
@@ -6224,6 +6257,7 @@ async function sendTypedMessage(text, project) {
     renderKeepingFocus();
     return sendQueuedChatItem(first);
   }
+  if (!skipSchedule && !keeping && planSchedule(kept, project)) return;
   return sendChatMessage(kept, project);
 }
 
@@ -7584,6 +7618,7 @@ const routineFields = (routine) => ({
   model: routine.model || "",
   browser: routine.sites?.length ? routine.browser || "own" : "",
   send_result: Boolean(routine.send_result),
+  free_search: Boolean(routine.free_search),
 });
 
 // The saved routine, when it is no longer the one this edit started from. The list loads after an

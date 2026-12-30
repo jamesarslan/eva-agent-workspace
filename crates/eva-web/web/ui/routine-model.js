@@ -29,7 +29,7 @@ export function routineModelName(saved) {
   return name;
 }
 
-export function routineModel({ value, disabled, onChange }) {
+export function routineModel({ value, disabled, onChange, compact = false }) {
   const hint = el("small", { class: "hint" });
   const view = () => ({
     value: value ? parts(value) : null,
@@ -37,6 +37,10 @@ export function routineModel({ value, disabled, onChange }) {
     extra: [{ name: USUAL, detail: "The agent’s own model, or the default for chats", active: !value, onPick: () => set("") }],
   });
   function draw() {
+    if (compact) {
+      hint.textContent = value ? "Only this model can answer." : "Review the agent’s models before you schedule.";
+      return;
+    }
     hint.textContent = value
       ? "Only this model answers. If it is not available, the run fails and says so."
       : "The model of the agent answers. An agent without one takes the default for chats, and if that cannot, the next one takes over, as set in Models.";

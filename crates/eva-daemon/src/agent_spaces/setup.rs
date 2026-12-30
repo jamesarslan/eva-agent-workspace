@@ -1083,6 +1083,7 @@ impl RoutinePlan {
             browser: Some(self.browser.unwrap_or_default()),
             // Only the person turns this on, in the routine itself.
             send_result: None,
+            free_search: None,
             chosen_here: false,
         }
     }

@@ -372,6 +372,9 @@ pub struct CustomRoutineView {
     /// The whole answer of a run that started by itself also goes to the phone chat.
     #[serde(default)]
     pub send_result: bool,
+    /// Allow only keyless public searches and direct page reads.
+    #[serde(default)]
+    pub free_search: bool,
     pub created_at: String,
     pub updated_at: String,
     /// What its schedule waits for, such as `Waits for the sign-in to slack.com`. Empty when it runs.
@@ -439,6 +442,7 @@ pub struct CustomRoutineRecord {
     pub model: String,
     pub browser: Browser,
     pub send_result: bool,
+    pub free_search: bool,
     pub thread_id: String,
     pub created_at: String,
     pub updated_at: String,
@@ -465,6 +469,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             sites_json TEXT NOT NULL DEFAULT '[]',
             browser TEXT NOT NULL DEFAULT '',
             send_result INTEGER NOT NULL DEFAULT 0,
+            free_search INTEGER NOT NULL DEFAULT 0,
             thread_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -503,6 +508,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN model TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN browser TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN send_result INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN free_search INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE custom_routine_runs ADD COLUMN trigger_json TEXT", []);
     let _ = conn.execute("ALTER TABLE custom_routine_runs ADD COLUMN phone TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute(
@@ -547,6 +553,7 @@ fn routine_from_row(r: &rusqlite::Row) -> rusqlite::Result<CustomRoutineRecord> 
         model: r.get(15)?,
         browser: Browser::parse(&r.get::<_, String>(16)?),
         send_result: r.get(17)?,
+        free_search: r.get(18)?,
     })
 }
 
@@ -572,7 +579,7 @@ fn run_from_row(r: &rusqlite::Row) -> rusqlite::Result<CustomRoutineRun> {
     })
 }
 
-const ROUTINE_COLS: &str = "id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result";
+const ROUTINE_COLS: &str = "id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result, free_search";
 const RUN_COLS: &str = "id, routine_id, scheduled_for, started_at, finished_at, outcome, summary, thread_id, tools_used_json, refused_json, trigger_json, phone";
 
 pub fn list_records(db: &EvaDb) -> Result<Vec<CustomRoutineRecord>, String> {
@@ -888,6 +895,9 @@ pub struct RoutineInput {
     /// Omit when editing to keep the saved choice.
     #[serde(default)]
     pub send_result: Option<bool>,
+    /// Omit when editing to keep the saved search restriction.
+    #[serde(default)]
+    pub free_search: Option<bool>,
     /// A person chose the browser or the phone chat on the computer that runs Eva. Never read from
     /// a request.
     #[serde(skip)]
@@ -928,6 +938,7 @@ impl RoutineInput {
             model: None,
             browser: None,
             send_result: None,
+            free_search: None,
             chosen_here: false,
         }
     }
@@ -961,6 +972,7 @@ pub struct ValidatedRoutine {
     pub browser: Browser,
     /// `None` keeps the choice of a saved routine.
     pub send_result: Option<bool>,
+    pub free_search: Option<bool>,
 }
 
 /// Most sites one routine may read.
@@ -1014,6 +1026,24 @@ pub fn parse_hhmm(raw: &str) -> Option<(u32, u32, String)> {
     Some((h, m, format!("{h:02}:{m:02}")))
 }
 
+pub(crate) const FREE_SEARCH_ONLY: &str =
+    "Free search cannot use connected apps, a browser or a page or folder watch. Remove them first.";
+
+fn check_free_search(
+    enabled: bool,
+    kind: ScheduleKind,
+    plugins: &[String],
+    sites: &[String],
+    browser: Browser,
+) -> Result<(), &'static str> {
+    if enabled && (!plugins.is_empty() || sites.iter().any(|s| !s.trim().is_empty())
+        || browser != Browser::Own || matches!(kind, ScheduleKind::PageChanges | ScheduleKind::NewFiles))
+    {
+        return Err(FREE_SEARCH_ONLY);
+    }
+    Ok(())
+}
+
 pub fn validate_input(
     db: &EvaDb,
     input: &RoutineInput,
@@ -1059,6 +1089,13 @@ pub fn validate_input(
         return Err(ValidationError::new("schedule", "Choose a schedule."));
     };
     let schedule = validate_schedule(db, raw_sched)?;
+    check_free_search(
+        input.free_search.unwrap_or_default(),
+        schedule.kind,
+        input.plugins.as_deref().unwrap_or_default(),
+        input.sites.as_deref().unwrap_or_default(),
+        input.browser.unwrap_or_default(),
+    ).map_err(|why| ValidationError::new("free_search", why))?;
 
     let mut plugins = Vec::new();
     if let Some(raw_plugins) = input.plugins.as_ref() {
@@ -1127,6 +1164,7 @@ pub fn validate_input(
         model: input.model.as_deref().map(|m| m.trim().to_owned()),
         browser,
         send_result: input.send_result,
+        free_search: input.free_search,
     })
 }
 
@@ -1366,6 +1404,20 @@ pub fn create_routine(
 ) -> Result<CustomRoutineView, String> {
     let thread = db.create_thread(&v.agent, &v.name)?;
     let _ = db.update_thread_title(&thread.id, &v.name);
+    let rec = insert_routine(&db.open_conn()?, thread.id, v, clock)?;
+    steps::browser_chosen(db, &rec)?;
+    Ok(build_view(db, &rec, clock))
+}
+
+/// Accept the same transaction that creates an agent and its routine thread.
+pub(crate) fn insert_routine(
+    conn: &Connection,
+    thread_id: String,
+    v: ValidatedRoutine,
+    clock: &dyn RoutineClock,
+) -> Result<CustomRoutineRecord, String> {
+    let free_search = v.free_search.unwrap_or_default();
+    check_free_search(free_search, v.schedule.kind, &v.plugins, &v.sites, v.browser)?;
     let now = clock.now_utc().to_rfc3339_opts(SecondsFormat::Secs, true);
     let rec = CustomRoutineRecord {
         id: Uuid::new_v4().to_string(),
@@ -1379,16 +1431,16 @@ pub fn create_routine(
         model: v.model.unwrap_or_default(),
         browser: v.browser,
         send_result: v.send_result.unwrap_or_default(),
-        thread_id: thread.id,
+        free_search,
+        thread_id,
         created_at: now.clone(),
         updated_at: now,
     };
     let plugins_json = serde_json::to_string(&rec.plugins).unwrap_or_else(|_| "[]".into());
     let sites_json = serde_json::to_string(&rec.sites).unwrap_or_else(|_| "[]".into());
-    let conn = db.open_conn()?;
     conn.execute(
-        "INSERT INTO custom_routines (id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+        "INSERT INTO custom_routines (id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result, free_search)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             rec.id,
             rec.name,
@@ -1408,11 +1460,11 @@ pub fn create_routine(
             rec.model,
             rec.browser.as_str(),
             rec.send_result,
+            rec.free_search,
         ],
     )
     .map_err(|e| e.to_string())?;
-    steps::browser_chosen(db, &rec)?;
-    Ok(build_view(db, &rec, clock))
+    Ok(rec)
 }
 
 pub fn update_routine(
@@ -1421,6 +1473,9 @@ pub fn update_routine(
     v: ValidatedRoutine,
     clock: &dyn RoutineClock,
 ) -> Result<CustomRoutineView, String> {
+    // Chat edits and copies can keep the saved restriction without a new form field.
+    let free_search = v.free_search.unwrap_or(existing.free_search);
+    check_free_search(free_search, v.schedule.kind, &v.plugins, &v.sites, v.browser)?;
     let thread_id = if existing.agent != v.agent {
         let t = db.create_thread(&v.agent, &v.name)?;
         let _ = db.update_thread_title(&t.id, &v.name);
@@ -1444,6 +1499,7 @@ pub fn update_routine(
         model: v.model.unwrap_or_else(|| existing.model.clone()),
         browser: v.browser,
         send_result: v.send_result.unwrap_or(existing.send_result),
+        free_search,
         thread_id,
         created_at: existing.created_at.clone(),
         updated_at,
@@ -1452,7 +1508,7 @@ pub fn update_routine(
     let sites_json = serde_json::to_string(&rec.sites).unwrap_or_else(|_| "[]".into());
     let conn = db.open_conn()?;
     conn.execute(
-        "UPDATE custom_routines SET name=?2, prompt=?3, agent=?4, schedule_kind=?5, schedule_time=?6, schedule_hours=?7, schedule_when=?8, enabled=?9, plugins_json=?10, thread_id=?11, updated_at=?12, sites_json=?13, schedule_on=?14, model=?15, browser=?16, send_result=?17 WHERE id=?1",
+        "UPDATE custom_routines SET name=?2, prompt=?3, agent=?4, schedule_kind=?5, schedule_time=?6, schedule_hours=?7, schedule_when=?8, enabled=?9, plugins_json=?10, thread_id=?11, updated_at=?12, sites_json=?13, schedule_on=?14, model=?15, browser=?16, send_result=?17, free_search=?18 WHERE id=?1",
         params![
             rec.id,
             rec.name,
@@ -1471,6 +1527,7 @@ pub fn update_routine(
             rec.model,
             rec.browser.as_str(),
             rec.send_result,
+            rec.free_search,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1494,6 +1551,7 @@ pub(crate) fn add_account(db: &EvaDb, rec: &CustomRoutineRecord, id: &str, loade
     }
     let mut input = RoutineInput::of(&rec.name, &rec.prompt, &rec.agent, &rec.schedule);
     input.plugins = Some(plugins);
+    input.free_search = Some(rec.free_search);
     let checked = validate_input(db, &input, Some(loader)).map_err(|e| e.message)?;
     set_list(db, "plugins_json", &rec.id, &checked.plugins)
 }
@@ -1511,9 +1569,12 @@ pub(crate) fn end_chrome(db: &EvaDb, id: &str) -> Result<(), String> {
 }
 
 fn set_list(db: &EvaDb, column: &'static str, id: &str, list: &[String]) -> Result<(), String> {
-    let sql = format!("UPDATE custom_routines SET {column}=?2 WHERE id=?1");
+    let sql = format!("UPDATE custom_routines SET {column}=?2 WHERE id=?1 AND (free_search=0 OR ?2='[]')");
     let list = serde_json::to_string(list).map_err(|e| e.to_string())?;
-    db.open_conn()?.execute(&sql, params![id, list]).map(|_| ()).map_err(|e| e.to_string())
+    match db.open_conn()?.execute(&sql, params![id, list]).map_err(|e| e.to_string())? {
+        0 => Err(FREE_SEARCH_ONLY.into()),
+        _ => Ok(()),
+    }
 }
 
 pub fn delete_routine(db: &EvaDb, id: &str) -> Result<bool, String> {
@@ -1607,6 +1668,7 @@ pub fn build_view(
         model: rec.model.clone(),
         browser: rec.browser,
         send_result: rec.send_result,
+        free_search: rec.free_search,
         created_at: rec.created_at.clone(),
         updated_at: rec.updated_at.clone(),
         waits: waits_for(db, rec),
@@ -3001,6 +3063,7 @@ fn start_custom_inner(
                     Reading {
                         sites: &w_rec.sites, chrome: (w_rec.browser != Browser::Own).then_some(&w_rec.id), given,
                         workers_requested: eva_helpers::Directives::parse(&w_rec.prompt).workers,
+                        free_search: w_rec.free_search,
                     },
                     max_steps,
                     &w_cancel,
@@ -3962,6 +4025,7 @@ pub(crate) fn change(
     deliver::may_turn_on(&body, existing.send_result)?;
     body.sites.get_or_insert_with(|| existing.sites.clone());
     body.enabled.get_or_insert(existing.enabled);
+    body.free_search.get_or_insert(existing.free_search);
     let mut validated = browser::keep(&mut body, &existing)
         .and_then(|()| validate_input(db, &body, loader.as_deref()))
         .map_err(|e| (StatusCode::BAD_REQUEST, Some(e.field), e.message))?;
@@ -4708,6 +4772,36 @@ mod tests {
     }
 
     #[test]
+    fn free_search_persists_on_edit_and_blocks_other_connections() {
+        let (dir, db) = temp_db();
+        let input: RoutineInput = serde_json::from_value(json!({
+            "name": "Brief", "prompt": "Find today’s news", "schedule": {"kind":"daily", "time":"07:00"},
+            "free_search": true,
+        })).unwrap();
+        let validated = validate_input(&db, &input, None).map_err(|e| e.message).unwrap();
+        let view = create_routine(&db, validated, &SystemLocalClock).unwrap();
+        assert!(view.free_search);
+        let id = &view.id;
+        let edit = |body| change(None, &db, id, body, &SystemLocalClock, None, "owner");
+        let body = RoutineInput { free_search: None, name: "Morning brief".into(), ..input };
+        assert!(edit(body.clone()).unwrap().free_search);
+        assert!(get_record(&db, id).unwrap().unwrap().free_search);
+        let sites = vec!["news.example.com".into()];
+        for bad in [
+            RoutineInput { plugins: Some(vec!["demo".into()]), ..body.clone() },
+            RoutineInput { sites: Some(sites.clone()), ..body.clone() },
+            RoutineInput { schedule: Some(serde_json::from_value(json!({
+                "kind":"page_changes", "on":"https://news.example.com"
+            })).unwrap()), ..body.clone() },
+        ] {
+            assert_eq!(edit(bad).unwrap_err().1, Some("free_search"));
+        }
+        assert!(set_sites(&db, id, &sites).is_err());
+        assert!(!edit(RoutineInput { free_search: Some(false), ..body }).unwrap().free_search);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_routine_keeps_its_model_until_someone_changes_it() {
         let (dir, db) = temp_db();
         let mut cfg = EvaConfig::default();
@@ -4785,6 +4879,7 @@ mod tests {
                 model: None,
                 browser: None,
                 send_result: None,
+                free_search: None,
                 chosen_here: false,
             };
             let v = validate_input(&db, &input, None).map_err(|e| e.message)?;
@@ -5000,6 +5095,7 @@ mod tests {
                 model: None,
                 browser: Default::default(),
                 send_result: None,
+                free_search: None,
             },
             &clock,
         )
@@ -5108,6 +5204,7 @@ mod tests {
                 model: None,
                 browser: Default::default(),
                 send_result: None,
+                free_search: None,
             },
             &clock,
         )
@@ -5131,6 +5228,7 @@ mod tests {
                 model: None,
                 browser: Default::default(),
                 send_result: None,
+                free_search: None,
             },
             &clock,
         )
@@ -5232,6 +5330,7 @@ mod tests {
                 model: None,
                 browser: Default::default(),
                 send_result: None,
+                free_search: None,
             },
             &spring_clock,
         )
@@ -5309,6 +5408,7 @@ mod tests {
                 model: None,
                 browser: Default::default(),
                 send_result: None,
+                free_search: None,
             },
             &fall_clock,
         )
@@ -5379,6 +5479,7 @@ mod tests {
                 model: None,
                 browser: Default::default(),
                 send_result: None,
+                free_search: None,
             },
             &clock,
         )
@@ -5544,6 +5645,7 @@ mod tests {
                 model: None,
                 browser: None,
                 send_result: None,
+                free_search: None,
                 chosen_here: false,
             };
             let validated = validate_input(&db, &input, None).unwrap();
@@ -5575,6 +5677,7 @@ mod tests {
                 model: None,
                 browser: None,
                 send_result: None,
+                free_search: None,
                 chosen_here: false,
             };
             let err = validate_input(&db, &input, None).err().expect("expected error");
@@ -5599,6 +5702,7 @@ mod tests {
             model: None,
             browser: None,
             send_result: None,
+            free_search: None,
             chosen_here: false,
         };
         let err = validate_input(&db, &bad_manual, None).err().expect("expected error");
@@ -5661,6 +5765,7 @@ mod tests {
         let db = EvaDb::open(db_path).unwrap();
         let rec = get_record(&db, "old-r1").unwrap().expect("old routine must open");
         assert_eq!((rec.browser, rec.send_result), (Browser::Own, false));
+        assert!(!rec.free_search);
         assert_eq!(rec.schedule.kind, ScheduleKind::Daily);
         assert_eq!(rec.schedule.time.as_deref(), Some("08:00"));
         assert_eq!(rec.schedule.when, None);
@@ -5815,6 +5920,7 @@ mod tests {
                     model: None,
                     browser: Default::default(),
                     send_result: None,
+                    free_search: None,
                 },
                 &clock,
             )
@@ -5972,6 +6078,7 @@ mod tests {
                 model: None,
                 browser: Default::default(),
                 send_result: None,
+                free_search: None,
             },
             &clock,
         )
@@ -6098,6 +6205,7 @@ mod tests {
                     model: None,
                     browser: Default::default(),
                     send_result: None,
+                    free_search: None,
                 },
                 &clock,
             )

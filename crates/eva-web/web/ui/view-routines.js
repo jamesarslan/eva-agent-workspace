@@ -619,8 +619,9 @@ function buildRoutineEditorForm({
       routineModel({ value: editor.model, disabled: Boolean(saving), onChange: (model) => onFieldChange("model", model) }),
       modelErr ? el("small", { class: "field-error", text: modelErr }) : null,
     ),
-    pluginsField,
-    el(
+    editor.free_search && el("p", { class:"hint", text:"Free public search only. This routine cannot use apps or a signed-in browser." }),
+    !editor.free_search && pluginsField,
+    !editor.free_search && el(
       "div",
       { class: "field" },
       el("label", { class: "field-label", attrs: { for: "routine-field-sites" }, text: "Websites it may read" }),
@@ -932,6 +933,7 @@ function buildRoutineRow({
         ? "Plugins: " + routine.plugins.join(", ")
         : "",
       routine.sites?.length ? "Reads: " + routine.sites.join(", ") + (routine.browser === "my_chrome" ? " in your Chrome" : "") : "",
+      routine.free_search ? "Free public search only" : "",
       routine.send_result ? "Sends its answer to your phone chat" : "",
     ]
       .filter(Boolean)

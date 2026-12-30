@@ -53,6 +53,7 @@ impl Home {
             sites: vec!["mail.example.com".into()],
             browser: Default::default(),
             send_result: None,
+            free_search: None,
         };
         create_routine(&self.db, v, &self.clock).unwrap()
     }

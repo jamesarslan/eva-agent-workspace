@@ -5839,6 +5839,8 @@ pub struct Reading<'a> {
     pub chrome: Option<&'a str>,
     /// Only the saved instructions can request a team. Never use text from a preceding step.
     pub workers_requested: bool,
+    /// Use only public, keyless web tools for this routine.
+    pub free_search: bool,
     /// What stands in the request besides the person's own words.
     pub given: crate::custom_routines::Given,
 }
@@ -5918,6 +5920,10 @@ pub(crate) fn run_routine_harness_turn_with_env(
     if !dot.enabled {
         return Err("Choose an active agent for this routine.".into());
     }
+    if reading.free_search && (!plugins.is_empty() || !reading.sites.is_empty() || reading.chrome.is_some()) {
+        return Err(crate::custom_routines::FREE_SEARCH_ONLY.into());
+    }
+    let plugin_loader = plugin_loader.filter(|_| !reading.free_search);
     let prefs = crate::agent_spaces::routine_profile(db, dot_id, plugins)?;
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     let work = eva_worklevel::current_level(&db.data_dir());
@@ -5949,32 +5955,23 @@ pub(crate) fn run_routine_harness_turn_with_env(
         Browser::Own(_) => prefs.as_ref().is_some_and(|p| p.options.keeps_signins()),
         Browser::MyChrome(_) => true,
     };
-    let outside = if private { Outside { web: false, agents: false } } else { Outside::of(prefs.as_ref()) };
-
-    let mut lanes = match model {
-        "" => crate::agent_spaces::routes::without_chat(cfg, db, prefs.as_ref())?,
-        chosen => crate::work_sessions::chosen_lanes(cfg, db, chosen)?,
-    };
-    crate::agent_spaces::routes::check_local_model(prefs.as_ref(), Some(model), None, &lanes)?;
-    let pinned = !model.is_empty()
-        || prefs.as_ref().is_some_and(|p| p.has_own_model())
-        || !matches!(crate::local::checked_provider_default(db, "eva"), Ok(None));
-    // Even when the IDs match, an agent's own model never opts into a different worker.
-    let preset = if pinned {
-        None
+    let mut outside = if private { Outside { web: false, agents: false } } else { Outside::of(prefs.as_ref()) };
+    let public_sources = web_sources::Pages::after(&[]);
+    let mut extra_tools = if reading.free_search {
+        if !outside.web {
+            return Err("This routine cannot use the internet. Check the agent’s access and the source of its input.".into());
+        }
+        // A worker or another agent would bring its own tools and connections.
+        outside.agents = false;
+        crate::web_search::free_tools(cfg, db, public_sources.observer())?
+    } else if outside.web {
+        crate::web_search::tools(cfg, db)
     } else {
-        crate::agent_spaces::routes::apply_preset(cfg, db, &mut lanes)?
+        Vec::new()
     };
-    crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
-    let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { purpose_for_dot(dot_id) };
-    let team_enabled = (preset.is_some() || reading.workers_requested) && outside.agents
-        && matches!(cap, CapabilityLevel::Orchestrator | CapabilityLevel::WorktreeWrite);
-    // A routine pinned to one model may only send its task to that same model.
-    let agent_worker = if team_enabled && model.is_empty() {
-        crate::agent_spaces::routes::work_helper(cfg, db, prefs.as_ref())
-    } else { None };
-    let helper = crate::agent_spaces::routes::Helper::for_turn(
-        cfg, db, agent_worker, preset.as_ref().filter(|_| team_enabled),
+
+    let (lanes, purpose, team_enabled, helper) = crate::agent_spaces::routes::routine_routes(
+        cfg, db, dot, prefs.as_ref(), model, outside.agents, reading.workers_requested,
     )?;
 
     // Private agent notebooks and chat recall are only for direct chats.
@@ -6066,7 +6063,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
     harness_config.tuning.work_context = false; // The prompt already gives the day.
     harness_config.tuning.folder_rules = false; // As in chats outside a project.
 
-    let mut extra_tools = if outside.web { crate::web_search::tools(cfg, db) } else { Vec::new() };
+    if reading.free_search {
+        harness_config.last_check = Some(public_sources.brief_reminder());
+    }
     // The lease of its own screen is held for the whole run. Dropping it closes or returns it.
     let (_lease, pages): (_, Option<Box<dyn crate::agent_screen::sites::Pages>>) = match browser {
         Browser::None => (None, None),
@@ -6126,7 +6125,8 @@ pub(crate) fn run_routine_harness_turn_with_env(
             outside: Arc::clone(&outside_content),
             drafts: None,
         },
-        outside,
+        // A Work run would not inherit this routine’s search restriction.
+        Outside { web: outside.web && !reading.free_search, ..outside },
         lanes.clone(),
     ));
     let proposal = crate::agent_spaces::suggestions::proposed::Proposal::of(db, run_id);
@@ -6156,7 +6156,13 @@ pub(crate) fn run_routine_harness_turn_with_env(
         .with_approval(move |_, _, folder, _| routine_gate(&db, folder, &refused, &Default::default()));
         extra_tools.push(Box::new(task));
     }
-    let key_lanes = crate::vertex_accounts::google_key_lanes(cfg, db);
+    // A routine restricted to one lane or public search must not silently
+    // switch to a different billing account outside the reviewed lineup.
+    let key_lanes = if model.is_empty() && !reading.free_search {
+        crate::vertex_accounts::google_key_lanes(cfg, db)
+    } else {
+        Vec::new()
+    };
     lane_options.google_key_lanes = key_lanes.clone();
     let request = TurnRequest {
         lanes: &lanes,
@@ -6335,6 +6341,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
     }
 
     let answer = outcome.turn.answer.clone();
+    if reading.free_search {
+        public_sources.check_brief(&answer)?;
+    }
     if !thread_id.is_empty() {
         let (profile, chosen, target) = routine_message_route(db, &lanes, &outcome.lane_id);
         let said = db.append_message_with_route(

@@ -158,6 +158,36 @@ pub(crate) fn without_chat(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Pr
     own(cfg, db, prefs).unwrap_or_else(|| Ok(local::native_lanes(cfg, db)))
 }
 
+/// A preview must show the same Native lineup that the scheduler will use.
+pub(crate) fn routine_routes(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot: &crate::db::DotProfile,
+    prefs: Option<&super::Preferences>,
+    model: &str,
+    allow_agents: bool,
+    workers_requested: bool,
+) -> Result<(Vec<Lane>, ModelPurpose, bool, Helper), String> {
+    let mut lanes = match model {
+        "" => without_chat(cfg, db, prefs)?,
+        chosen => crate::work_sessions::chosen_lanes(cfg, db, chosen)?,
+    };
+    check_local_model(prefs, Some(model), None, &lanes)?;
+    let pinned = !model.is_empty()
+        || prefs.is_some_and(|p| p.has_own_model())
+        || !matches!(local::checked_provider_default(db, "eva"), Ok(None));
+    let preset = if pinned { None } else { apply_preset(cfg, db, &mut lanes)? };
+    lent::check_accounts(db, &mut lanes)?;
+    let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { crate::router::purpose_for_dot(&dot.id) };
+    let cap = super::CapabilityLevel::from_str_lossy(&dot.capability);
+    let team_enabled = (preset.is_some() || workers_requested) && allow_agents
+        && matches!(cap, super::CapabilityLevel::Orchestrator | super::CapabilityLevel::WorktreeWrite);
+    // A routine pinned to one model may only send its task to that same model.
+    let agent_worker = if team_enabled && model.is_empty() { work_helper(cfg, db, prefs) } else { None };
+    let helper = Helper::for_turn(cfg, db, agent_worker, preset.as_ref().filter(|_| team_enabled))?;
+    Ok((lanes, purpose, team_enabled, helper))
+}
+
 /// Only for an automatic selection. Keep the primary and its worker
 /// together for this turn even if the owner changes the default.
 pub(crate) fn apply_preset(

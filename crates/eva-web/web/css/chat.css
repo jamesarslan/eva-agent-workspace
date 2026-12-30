@@ -2734,3 +2734,33 @@ body:not(.keyboard-open) .chat-view:has(.trial-chat) .chat-composer-wrap { posit
   .chat-msg .chat-msg-label { font-size: var(--text-sm); }
 }
 
+
+/* Schedule from Chat. Keep the owner choice and the final action in the same place. */
+.chat-schedule .dialog-title { overflow-wrap:anywhere; }
+.chat-schedule .dialog-body { overscroll-behavior:contain; }
+.schedule-fields { display:grid; gap:14px; grid-template-columns:minmax(0, 1fr); }
+.schedule-fields :is(label, div) > span:first-child { display:block; font-size:var(--text-sm); font-weight:var(--weight-medium); margin-bottom:5px; }
+.schedule-fields :is(select, input:not([type=checkbox]), textarea) { width:100%; min-width:0; }
+.schedule-fields input[type=time] {
+  display:block; min-height:var(--control-h); padding:7px 10px; border:1px solid var(--border-control);
+  border-radius:var(--radius-md); background:var(--surface); color:var(--text); font:inherit;
+}
+.schedule-fields textarea { resize:vertical; line-height:1.45; }
+.schedule-choices, .schedule-time { display:grid; gap:12px; grid-template-columns:repeat(2, minmax(0, 1fr)); }
+.schedule-choices { padding:3px; gap:3px; border-radius:var(--radius-lg); background:var(--surface-control); }
+.schedule-choices .btn { border-color:transparent; background:transparent; color:var(--text-muted); padding-inline:4px; }
+.schedule-choices .btn[aria-pressed=true] { background:var(--surface); color:var(--text); box-shadow:var(--shadow-1); }
+.schedule-fields .hint { margin-top:4px; font-size:var(--text-sm); font-weight:normal; }
+.schedule-web { display:flex; gap:10px; align-items:start; }
+.schedule-web input { flex:none; margin:4px 0 0; accent-color:var(--accent); }
+.schedule-summary { margin:0 0 16px; }
+.schedule-summary > div { display:grid; grid-template-columns:5em minmax(0,1fr); gap:8px; padding-block:10px; border-bottom:1px solid var(--border); }
+.schedule-summary dt { color:var(--text-muted); }
+.schedule-summary dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+.schedule-status:not(:empty) { padding:12px 20px; color:var(--danger); background:var(--surface-control); overflow:auto; overflow-wrap:anywhere; }
+.schedule-buttons { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; padding:14px 20px; border-top:1px solid var(--border); }
+.schedule-buttons .btn { white-space:normal; }
+@media (max-width:480px) {
+  .chat-schedule :is(.dialog-head, .dialog-body, .schedule-buttons) { padding:14px; }
+  .schedule-buttons .btn { padding-inline:9px; font-size:var(--text-sm); min-height:42px; }
+}
