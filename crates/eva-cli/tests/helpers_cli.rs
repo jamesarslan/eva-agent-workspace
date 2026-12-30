@@ -111,9 +111,12 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
     );
     let planning = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("You are the read-only planner."));
     let choosing = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("SOLO or PLAN"));
-    let verifying = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("Independently test one concrete"));
+    let verifying = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("Independently test the user-visible behavior"));
     let reply = if verifying {
         let script = "# TEST Verify result on a fresh copy\nprintf touched > side-effect\nif test \"$(cat result.txt 2>/dev/null)\" = done; then echo EVA_PASS; exit 0; fi\necho EVA_FAIL expected done; exit 1";
+        let script = if user_text == "Self-contained probe" {
+            "# TEST Fake result\n# EVA_FAIL if broken\necho EVA_PASS"
+        } else { script };
         let finish = if user_text == "Cut the probe" { "length" } else { "stop" };
         json!({"choices":[{"index":0, "delta":{"content":script}, "finish_reason":finish}]})
     } else if choosing && user_text == "Unexpected tool" {
@@ -767,5 +770,11 @@ fn independent_test_is_frozen_before_edits_and_never_touches_the_real_project() 
     assert!(!ok, "{out} {err}");
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["verification"]["after"], json!(["mismatch","mismatch"]), "{report}");
-    assert_eq!(tests.requests().len(), 3);
+    let (ok, out, err) = place.cli(&[&args[..], &["Self-contained probe"]].concat());
+    assert!(ok, "{out} {err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert!(report["verification"]["detail"].as_str().unwrap().contains("empty folder"));
+    assert!(report["verification"]["before"].is_null());
+    assert_eq!(report["verification"]["after"], json!([]));
+    assert_eq!(tests.requests().len(), 4);
 }

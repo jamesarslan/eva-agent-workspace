@@ -1077,7 +1077,9 @@ provider. The test writer gets no tools, chat history, attachments or
 proposed solution. This costs one extra model request outside the step
 limit. A connection error stops the run before edits.
 
-Eva runs the same generated test before and after the change, each time
+Eva first rejects scripts that succeed in an empty directory. This catches
+some tests that supply their own implementation. It cannot prove a test is
+correct. Eva runs the same accepted test before and after the change, each time
 in a fresh copy under the offline command sandbox. Use a small project
 (up to 128 MiB and 100,000 entries) without links or special files.
 Eva leaves out `.git` and `.eva`. Each check gets up to 30 seconds or
