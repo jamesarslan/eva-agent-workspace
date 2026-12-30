@@ -135,6 +135,7 @@ function build() {
       el("div", { class: "field" }, el("span", { class: "field-label", text: "Search with" }), pick,
         canSearch && el("p", { class: "hint", id: "web-search-order", text: setting.order.join(" → ") }),
         setting.enabled && el("p", { class: "hint", text: searchPolicy(setting.sources) }),
+        setting.kitesurf && el("p", { class: "hint", text: "Public page reads use hosted Kitesurf. Cloudflare receives the page address. Free-search routines stay separate." }),
         setting.enabled && setting.sources === "own" && !canSearch &&
           el("p", { class: "hint", text: "Add a SearXNG address or configure a Firecrawl service to search." })),
       el("div", { class: "field" },

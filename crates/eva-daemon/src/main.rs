@@ -2283,6 +2283,7 @@ async fn serve_daemon() {
     // Before the settings are read with their keys, and before anything is started: no agent,
     // command, terminal or Git filter inherits them.
     eva_router::take_own_keys(settings_health::google_key_variables(&data_dir));
+    eva_router::take_own_keys(eva_webtools::KITESURF_KEYS);
     if data_dir != config::usual_data_dir() {
         eva_worklevel::name_data_folder(&data_dir);
     }

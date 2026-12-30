@@ -1481,6 +1481,7 @@ fn run_main() -> io::Result<ExitCode> {
     }
     // Before anything is started: no agent, command, editor or Git filter inherits them.
     eva_router::take_own_keys(google_key_variables(&base::resolve_eva_home()));
+    eva_router::take_own_keys(eva_webtools::KITESURF_KEYS);
     let cli = match front::door(&raw_args, || front::known(&Cli::command())) {
         front::Door::Command => parse(&raw_args),
         front::Door::No(why) => return emit_error(&why, false, 2),

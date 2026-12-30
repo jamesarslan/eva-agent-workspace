@@ -179,6 +179,9 @@ fn web_search_settings_preserve_the_chosen_mode_and_only_test_on_request() {
             return Response.json({source:"SearXNG", results:2, millis:100});
           }
           const response = await get(input, init);
+          if (url.pathname === "/api/settings/web-search") {
+            return Response.json({ ...await response.json(), kitesurf: true });
+          }
           if (url.pathname !== "/api/health") return response;
           const health = await response.json();
           health.features.push("web_search");

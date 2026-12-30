@@ -1759,6 +1759,7 @@ dependencies = [
  "eva-harness",
  "serde",
  "serde_json",
+ "tungstenite",
  "ureq",
  "url",
 ]
@@ -4559,8 +4560,11 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.27",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

@@ -61,6 +61,7 @@
   try {
     q("#settings-cat-connections").click();
     await wait(() => panel()?.offsetWidth, "web search panel");
+    check(panel().innerText.includes("hosted Kitesurf"), "missing hosted page disclosure");
     check(mode().value === "auto" && panel().innerText.includes("public fallbacks"), "missing automatic fallback");
     q(".web-search-setup summary").click();
     for (const words of ["eva setup --batteries balanced", "eva batteries install searxng firecrawl", "Firecrawl Local", "JSON", "search terms"]) {

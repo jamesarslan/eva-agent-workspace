@@ -25,7 +25,7 @@ use crate::db::EvaDb;
 use crate::work_sessions_api::check_owner;
 
 fn web_config(cfg: &EvaConfig, dir: &Path) -> WebConfig {
-    cfg.web.to_webtools_config().with_search(SearchChoice::load(dir))
+    cfg.web.to_webtools_config().with_owner_browser(dir, eva_router::own_key).with_search(SearchChoice::load(dir))
 }
 
 /// `read_page` and, unless the owner switched it off, `search_web`.
@@ -102,6 +102,7 @@ fn setting(st: &Search) -> Value {
     let source = |id: SourceId| json!({"id":id.as_str(),"title":id.title(),"own":id.is_own(),"ready":known(id)});
     json!({
         "enabled": st.cfg.web.enabled,
+        "kitesurf": st.cfg.web.enabled && config.kitesurf.is_some(),
         "sources": choice.sources.as_str(),
         "resume_sources": resume.map(SearchUse::as_str),
         "searxng_url": choice.searxng_url,

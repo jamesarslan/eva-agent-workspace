@@ -23,7 +23,7 @@ pub(crate) fn web_config_in(settings: &EffectiveSettings, runtime: &Path) -> Web
         let key = settings.web_reader_key_env.value.as_deref().and_then(eva_router::own_key);
         config.firecrawl = Some(FirecrawlConfig::new(url).with_api_key(key.unwrap_or_default()));
     }
-    config.with_search(SearchChoice::load(runtime))
+    config.with_owner_browser(runtime, eva_router::own_key).with_search(SearchChoice::load(runtime))
 }
 
 /// Change one of the two settings; `None` puts it back to its default. Returns the saved value.

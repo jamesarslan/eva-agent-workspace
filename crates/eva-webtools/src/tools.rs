@@ -310,6 +310,7 @@ pub fn build_tools(config: WebConfig) -> Vec<Box<dyn Tool>> {
 
 /// What `read_page` reads with, for a look that has to see the page as it is now.
 pub fn fresh_reader(config: &WebConfig) -> Arc<dyn WebBackend> {
+    if config.kitesurf.is_some() { return reader(config); }
     const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
     match config.firecrawl.clone() {
         Some(service) => Arc::new(FirecrawlBackend::new(service, config.clone()).no_older_than(MINUTE)),
@@ -330,6 +331,9 @@ pub fn build_tools_with_cache(config: WebConfig, cache: Arc<PageCache>) -> Vec<B
 }
 
 fn reader(config: &WebConfig) -> Arc<dyn WebBackend> {
+    if let Some(hosted) = &config.kitesurf {
+        return Arc::new(hosted.reader(config));
+    }
     match config.firecrawl.clone() {
         Some(service) => Arc::new(FirecrawlBackend::new(service, config.clone())),
         None => Arc::new(FallbackBackend::new(config.clone())),
