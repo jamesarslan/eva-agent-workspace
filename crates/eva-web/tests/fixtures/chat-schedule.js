@@ -113,6 +113,52 @@
   await wait(dialog, "manual editor");
   expect(!dialog().querySelector("textarea").value, "fresh schedule");
   dialog().close();
+  await wait(() => !q("#chat-schedule"), "manual close");
+  const { openSchedule } = await import("/ui/chat-schedule.js");
+  const followUp = "Do that every morning at 8";
+  expect(scheduleIntent(followUp), "contextual recurring request");
+  const earlier = "Summarize international developments using free web searches";
+  const advice = {id:"scout",why:"Handles public briefings",earlier};
+  let answer = () => Promise.resolve(Response.json(advice));
+  window.fetch = async (input, init = {}) => {
+    const path = new URL(input?.url || input, location.href).pathname;
+    if (path === "/api/routines/custom/draft") return Response.json({routine:{schedule:{kind:"daily",time:"08:00"}}});
+    if (path === "/api/agents/eva/schedule/suggest") {
+      const body = JSON.parse(init.body);
+      expect(body.thread_id === "thread-a" && body.text === followUp && !body.messages, "only send the current thread reference");
+      return answer();
+    }
+    return real(input, init);
+  };
+  const open = () => openSchedule({text:followUp, source:"eva", thread:"thread-a", localAdvice:true,
+    agents:[{id:"eva",name:"Eva"},{id:"scout",name:"Scout"}],current:()=>true,sendOnce:()=>sends++});
+  const dismiss = async () => {
+    dialog().close();
+    await wait(() => !q("#chat-schedule"), "dismiss contextual draft");
+  };
+  open();
+  await wait(() => button("Use earlier request"), "no local recommendation");
+  const task = () => dialog().querySelector("textarea");
+  expect(dialog().innerText.includes("Local Muse suggests Scout") && task().value === followUp, "earlier words require a click");
+  button("Use earlier request").click();
+  expect(task().value === earlier && dialog().querySelector("input[type=checkbox]").checked, "carry forward the selected request");
+  await dismiss();
+  answer = () => Promise.resolve(Response.json({new_name:"Plant care",why:"No gardening specialist"}));
+  open();
+  await wait(() => dialog().innerText.includes("Local Muse suggests a new agent"), "no new bot");
+  expect(dialog().querySelector("input[type=text]").value === "Plant care", "suggested name");
+  await dismiss();
+  let resolve;
+  answer = () => new Promise(done => { resolve = done; });
+  open();
+  await wait(() => resolve, "advice pending");
+  button("New agent").click();
+  type(dialog().querySelector("input[type=text]"), "My choice");
+  resolve(Response.json(advice));
+  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+  expect(dialog().querySelector("input[type=text]").value === "My choice" && !button("Use earlier request"), "late advice changed my draft");
+  expect(!sends && calls.length === 5, "advice ran an action");
+  await dismiss();
   window.fetch = real;
   return "ok";
 })();

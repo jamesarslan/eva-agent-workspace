@@ -3,6 +3,7 @@
 use super::*;
 use crate::custom_routines::{self as routines, days, RoutineInput, RoutineSchedule, ScheduleKind, SystemLocalClock};
 use serde_json::Value;
+pub(crate) mod muse;
 mod suggest;
 pub(crate) use suggest::suggest;
 

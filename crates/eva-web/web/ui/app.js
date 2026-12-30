@@ -6214,6 +6214,7 @@ function planSchedule(raw, project, manual = false) {
   const here = () => state.route.name === "chat" && !state.needsSignIn && revision === currentSessionRevision()
     && key === composerKey() && $("chat-input")?.value === raw;
   openSchedule({
+    localAdvice: healthHasFeature("local_schedule_advice"),
     text, source: state.chatDotId, thread: state.chatNewDraft ? "" : state.chatThreadId || "",
     agents: state.dots.filter(d => d.enabled !== false && !state.agentSettings[d.id]?.archived),
     current: here,

@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Local Muse Glimmer can use recent messages in the current chat to recommend a bot for a recurring task. You can review and reuse an earlier request.
+
 - When you ask for recurring work in Chat, Eva suggests a matching agent, points out similar routines and lets you create a new agent or send the message as chat.
 
 - Choose models for delegated roles and specific read tools in Native presets, from Models or the CLI. Automatic bots and eligible routines use the same choices.

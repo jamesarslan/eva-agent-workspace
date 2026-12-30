@@ -16,6 +16,12 @@ On the computer running Eva, type a request in the main Chat box and press Send.
 
 For a recurring request like this, Eva offers **Existing agent** and **New agent**. She compares your words with agent names, roles and routine titles on this computer. If one agent matches best, she selects it for review. If a similar routine appears, **View existing routine** opens it so you can check whether it already does the job.
 
+When a local Muse Glimmer model is available, try a follow-up such as “Do that every morning at 8.” Muse can suggest a specialist for the topic, including a name for a new one. **Use earlier request** copies the displayed message into Instructions. Check those words and the web search setting before saving. Routines start without the rest of the conversation.
+
+![Local Muse suggests a news agent and offers to reuse an earlier request](images/local-schedule-advice.png)
+
+The suggestion runs on this computer using an enabled, keyless Muse Glimmer lane for fast tasks. It needs a loopback server that supports the Glimmer template and structured text completions. Eva sends that server the draft, agent labels, routine titles and up to six recent messages from this chat, capped at 450 characters each. It skips messages with files or detected secrets. You can start editing immediately. If Muse is busy, unavailable or too slow, the regular choices remain. Suggestions never fall back to a hosted model.
+
 You can pick a different agent or name a new read-only one. Check the instructions, local time and Eva Native model, then press **Review schedule**. Only **Schedule** or **Create agent and schedule** saves the work. Your chat model and default models stay the same.
 
 Choose **Send as chat** to continue the conversation. If a short English request doesn't open the editor, you can also find it in the **+** menu. For setups that need apps, sign-ins or a separate screen, send the request as chat to Eva Native.
