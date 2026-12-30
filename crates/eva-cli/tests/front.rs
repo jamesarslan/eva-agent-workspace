@@ -39,7 +39,7 @@ impl Model {
                     let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list}", list.len());
                     continue;
                 }
-                let Some((_, body)) = request.split_once("\r\n\r\n").filter(|_| request.starts_with("POST ")) else {
+                let Some((_, body)) = request.split_once("\r\n\r\n").filter(|_| request.starts_with("POST /v1/chat/completions ")) else {
                     let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
                 };
