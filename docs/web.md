@@ -355,7 +355,7 @@ The Coding Sessions view (`#/sessions`) lists active and recent coding sessions 
 
 ### From Chat
 
-On the computer running Eva, try “Use free web search to summarize important world news every morning.” Press Send in a direct local chat. Eva suggests a matching agent when there is a clear choice. If you see a similar routine, **View existing routine** opens it. You can also use **+ → Schedule a routine…** for any wording. The shortcut recognizes simple recurring requests in English. For other schedules, use the Routines page.
+On the computer running Eva, try “Use free web search to summarize important world news every morning.” Press Send in a direct local chat. Eva suggests a matching agent when there is a clear choice. If you see a similar routine, **View existing routine** opens it. You can also use **+ → Schedule a routine…** for any wording. The shortcut recognizes simple recurring requests in English. With [local Muse](routines.md#in-chat), you can also refer to the current conversation and reuse an earlier request. For other schedules, use the Routines page.
 
 Choose an existing agent or name a new read-only one. Check the instructions, time on this computer and model. The default follows the agent’s model choices, including an eligible Native preset and its worker. A pinned model handles this routine alone. A new agent also uses that selection in its chats. Choosing an existing agent leaves its settings alone. **Send as chat** sends the original message once without saving a schedule.
 

@@ -451,6 +451,9 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("own_skills");
     f.push("chat_setup");
     f.push("chat_schedule");
+    if agent_spaces::schedule::muse::available(cfg) {
+        f.push("local_schedule_advice");
+    }
     f.push("vertex_accounts");
     f.push("native_task_keywords");
     f.push("machine_add");
@@ -2663,6 +2666,7 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/api/agents/plugin-access", post(agent_spaces::apps::set))
         .route("/api/agents/readiness", post(agent_spaces::readiness::handle))
         .route("/api/agents/{id}/schedule", post(agent_spaces::schedule::handle))
+        .route("/api/agents/{id}/schedule/suggest", post(agent_spaces::schedule::muse::handle))
         .route("/api/agents/{id}/suggestions", post(agent_spaces::suggestions::handle))
         .route("/api/agents/setup", get(agent_spaces::steps::api::show).post(agent_spaces::steps::api::act))
         .route("/api/agents/vertex",post(vertex_accounts::handle))

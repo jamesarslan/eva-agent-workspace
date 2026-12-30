@@ -2747,6 +2747,8 @@ body:not(.keyboard-open) .chat-view:has(.trial-chat) .chat-composer-wrap { posit
 }
 .schedule-fields textarea { resize:vertical; line-height:1.45; }
 .schedule-guidance { overflow-wrap:anywhere; line-height:1.45; }
+.schedule-earlier { margin-top:8px; padding:8px 12px; border-left:2px solid var(--accent); background:var(--surface-control); }
+.schedule-earlier .hint { max-height:5.7em; overflow:auto; white-space:pre-wrap; }
 .schedule-guidance:empty { display:none; }
 .schedule-guidance .hint { display:block; }
 .schedule-guidance .btn { padding:4px 0; color:var(--accent); }

@@ -20,7 +20,8 @@ export function scheduleIntent(text) {
   if (question.test(text) || example.test(text) || change.test(text)) return false;
   const setup = /\b(?:set up|create|make) (?:a |an )?(?:new )?(?:agent|bot|routine|schedule)\b/i;
   const action = /\b(?:run|track|summari[sz]e|check|monitor|watch|search|scan|brief|report|collect|look (?:up|for|at)|prepare|gather|schedule|(?:give|tell|send|remind|notify|update|email) me)\b/i;
-  return setup.test(text) || action.test(text);
+  const followUp = /\b(?:do|repeat|send|keep doing) (?:it|this|that|the same|these|those)\b/i;
+  return setup.test(text) || action.test(text) || followUp.test(text);
 }
 
 const button = (text, click, style = "") => el("button", { class:"btn " + style, type:"button", text, on:{ click } });
@@ -28,7 +29,7 @@ const hint = text => el("small", { class:"hint", text });
 const field = (text, node) => el("label", {}, el("span", { text }), node);
 const option = (value, text) => el("option", { value, text });
 
-export function openSchedule({ text, source, thread, agents, current, sendOnce, created }) {
+export function openSchedule({ text, source, thread, agents, current, sendOnce, created, localAdvice = false }) {
   if (document.querySelector("#chat-schedule")) return;
   const news = /\b(?:news|headlines)\b/i.test(text);
   const title = el("h2", { id:"schedule-title", class:"dialog-title", text:"Who should run this?" });
@@ -108,6 +109,9 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     const data = { thread_id:thread, agent_id:isNew ? "" : owner.value, new_name:isNew ? fresh.value.trim() : "",
       name:name.value.trim(), request:task.value.trim(), schedule:weekly ? "weekly" : days.value, on:weekly ? days.value : "",
       time:clock.value, model, free_search:free.checked };
+    if (referenceOnly && data.request === text) {
+      throw new Error("Routines start without chat history. Use the earlier request or describe the task in Instructions.");
+    }
     if (!data.name || !data.request || !data.time || !(isNew ? data.new_name : data.agent_id)) {
       throw new Error("Choose an agent and fill in the routine name, instructions and time.");
     }
@@ -146,6 +150,80 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       status.textContent = preview.blockers.join(" ");
     }
   }
+  // Bind an optional second opinion to this particular draft. A slow model
+  // must never change an edited selection or an already reviewed request.
+  const followUp = /\b(?:that|this|it|same|those|these|again)\b/i.test(text);
+  const referenceOnly = /^(?:please )?(?:do|repeat|send|keep doing) (?:it|this|that|the same|these|those)\s+(?:every|each|daily|weekly|on)\b/i.test(text);
+  function offerEarlier(earlier) {
+    if (!followUp || !earlier || earlier === text || protectedDraftText(earlier) !== earlier) return;
+    const use = button("Use earlier request", () => {
+      if (task.value !== text) {
+        status.textContent = "Your instructions changed. Copy the parts you want from the earlier request.";
+        return;
+      }
+      status.textContent = "";
+      task.value = earlier;
+      if (/\b(?:news|headlines?|free (?:public )?(?:web |online )?search(?:es)?)\b/i.test(earlier)) free.checked = true;
+      task.focus();
+      row.remove();
+    }, "quiet");
+    const row = el("div", { class:"schedule-earlier" }, hint(earlier), use);
+    guidance.append(row);
+  }
+  function showMatch(match, similar, why, local) {
+    owner.value = match.id;
+    choose(false);
+    guidance.replaceChildren(el("strong", { text:local
+      ? "Local Muse suggests " + (match.name || match.id)
+      : "Use " + (match.name || match.id) + " or create a new agent?" }));
+    if (why && !similar?.id) guidance.append(hint(why));
+    if (similar?.id) {
+      const note = similar.enabled
+        ? "Already runs “" + similar.name + "”" + (similar.same_time ? " at this time." : ".")
+        : "Has a paused routine called “" + similar.name + "”.";
+      guidance.append(hint(note), button("View existing routine", () => {
+        dialog.close();
+        location.hash = "#/routines?routine=" + encodeURIComponent(similar.id);
+      }, "quiet"));
+    }
+  }
+  async function askMuse(fallback, wantsNew) {
+    if (!localAdvice || !sendOnce || (fallback?.named && !followUp)) return;
+    const pending = hint(thread ? "Local Muse is checking this chat…" : "Local Muse is checking agent roles…");
+    pending.setAttribute("role", "status");
+    guidance.append(pending);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const cancel = () => { controller.abort(); pending.remove(); };
+    for (const event of ["pointerdown", "input", "change", "click", "submit"]) {
+      dialog.addEventListener(event, cancel, { signal, capture:true });
+    }
+    dialog.addEventListener("close", cancel, { signal });
+    try {
+      const advice = await request("/api/agents/" + encodeURIComponent(source) + "/schedule/suggest", {
+        method:"POST", headers:{ "X-Eva-Agent":"active" }, redirect:"error", signal,
+        body:{ text, thread_id:thread, free_search:free.checked },
+      });
+      if (!advice || signal.aborted || busy || !current() || !dialog.open || !form.isConnected) return;
+      const match = agents.find(a => a.id === advice.id);
+      if (match && !wantsNew && (!fallback?.named || fallback.id === match.id)) {
+        const previous = fallback?.id === match.id ? fallback.routine : null;
+        showMatch(match, previous || advice.routine, advice.why, true);
+      } else if (advice.new_name && !fallback?.named && !taken.has(advice.new_name.toLowerCase())) {
+        fresh.value = advice.new_name;
+        choose(true);
+        guidance.replaceChildren(el("strong", { text:"Local Muse suggests a new agent" }),
+          hint(advice.why || "This task looks different from the work your agents already do."));
+      }
+      if (referenceOnly && (match || isNew) && advice.earlier) {
+        const subject = isNew ? fresh.value : match.name;
+        if (subject) name.value = (subject + " · " + days.selectedOptions[0].textContent).slice(0, 80);
+      }
+      offerEarlier(advice.earlier);
+    } catch {
+      // The local model is optional. The ordinary editor is already usable.
+    } finally { cancel(); }
+  }
   document.body.append(dialog);
   dialog.addEventListener("cancel", e => { if (busy) e.preventDefault(); });
   dialog.addEventListener("close", () => dialog.remove(), { once:true });
@@ -164,19 +242,8 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     const match = agents.find(a => a.id === suggestion?.id);
     const wantsNew = /\b(?:new (?:bot|agent)|(?:create|make|set up) (?:a bot|an agent))\b/i.test(text);
     if (match && !wantsNew) {
-      owner.value = match.id;
-      choose(false);
-      const similar = suggestion.routine;
-      const why = similar
-        ? (similar.enabled ? "Already runs “" + similar.name + "”" + (similar.same_time ? " at this time." : ".")
-          : "Has a paused routine called “" + similar.name + "”.")
-        : (suggestion.named ? "You named this agent in your request." : match.role);
-      guidance.append(el("strong", { text:"Use " + (match.name || match.id) + " or create a new agent?" }));
-      if (why) guidance.append(hint(why));
-      if (similar?.id) guidance.append(button("View existing routine", () => {
-        dialog.close();
-        location.hash = "#/routines?routine=" + encodeURIComponent(similar.id);
-      }, "quiet"));
+      showMatch(match, suggestion.routine, suggestion.named ? "You named this agent in your request." :
+        suggestion.routine ? "" : match.role, false);
     } else {
       if (wantsNew) choose(true);
       guidance.append(el("strong", { text:agents.length ? "Use an existing agent or create one for this task?" : "Create an agent for this task?" }),
@@ -191,10 +258,12 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       clock.value = schedule.time;
     }
     if (!news && routine?.name) name.value = routine.name;
+    if (referenceOnly) name.value = "Recurring task";
     if (news && clock.value >= "12:00") name.value = "News briefing";
     edit();
     if (!supported) status.textContent = "Check the repeat setting and choose a time. More schedules are available in Routines.";
     (isNew ? make : saved).focus();
+    askMuse(suggestion, wantsNew);
   }, () => {
     if (!dialog.open) return;
     edit();
