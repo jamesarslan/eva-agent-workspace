@@ -548,6 +548,7 @@ fn look(db: &EvaDb, eyes: &dyn Eyes, rec: &CustomRoutineRecord, now: DateTime<Ut
     let known = have.as_ref().map(|s| s.known.as_str()).filter(|k| !k.is_empty());
     let on = rec.schedule.on.as_deref().unwrap_or("");
     let found = match rec.schedule.kind {
+        ScheduleKind::PageChanges if rec.free_search => Err(FREE_SEARCH_ONLY.into()),
         ScheduleKind::PageChanges => look_at_page(eyes, on, known),
         _ => look_at_folder(db, eyes, rec, on, known, now),
     };

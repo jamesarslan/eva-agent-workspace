@@ -718,3 +718,8 @@ fn a_work_project_with_empty_saved_mode_shows_the_mode_start_now_will_use() {
 fn search_finds_allow_everything_by_both_allow_everything_and_full_access() {
     check_viewports(include_str!("fixtures/search-allow-everything.js"), "Search finds Allow everything and Full access");
 }
+
+#[test]
+fn recurring_chat_request_reviews_agent_model_and_time_before_saving() {
+    check_viewports(include_str!("fixtures/chat-schedule.js"), "Schedule in Chat");
+}

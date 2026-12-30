@@ -145,6 +145,34 @@ impl Pages {
         Arc::new(move |page| pages.add(page))
     }
 
+    /// An unattended briefing must have a result from this run. A URL the
+    /// model supplied itself, or one from yesterday's brief, is not evidence.
+    pub(crate) fn check_brief(&self, answer: &str) -> Result<(), &'static str> {
+        let seen = self.seen();
+        if seen.pages.is_empty() {
+            return Err("The agent found no public sources for this run. Check web search or try another model.");
+        }
+        let cited = links(answer);
+        if !cited.is_empty() && !cited.iter().any(|url| seen.known.contains(&key(url))) {
+            return Err("None of the links in the answer came from this run’s web results.");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn brief_reminder(self: &Arc<Self>) -> LastCheck {
+        let pages = Arc::clone(self);
+        let citations = self.check(true, None);
+        Arc::new(move |answer| {
+            if pages.check_brief(answer).is_err() {
+                return Some(LastAsk {
+                    warning: "Checking public sources before sending the briefing.",
+                    note: "This routine requires public web results from this run. Use search_web, then read_page to check sources. For news, check publication dates. Cite only links from those results. If searches fail, say so. Give the complete answer again.".into(),
+                });
+            }
+            citations.as_ref().and_then(|check| check(answer))
+        })
+    }
+
     /// The tools of connected apps, whose results can name pages too.
     pub(crate) fn watch(self: &Arc<Self>, tools: Vec<Box<dyn Tool>>) -> Vec<Box<dyn Tool>> {
         let watch = |tool: Box<dyn Tool>| match tool.name() {

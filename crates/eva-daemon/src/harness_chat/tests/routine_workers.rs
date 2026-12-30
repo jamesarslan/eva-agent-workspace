@@ -142,3 +142,49 @@ fn routine_preset_workers_never_replace_an_agents_own_choices_even_for_the_same_
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn free_search_routine_has_public_web_tools_without_other_agents_or_apps() {
+    let (url, requests) = spawn_scripted_openai(vec![sse_text("No headlines."), sse_text("Unverified headlines.")]);
+    let (dir, mut cfg, db, dot) = with_preset(&url);
+    cfg.web.enabled = true;
+    cfg.web.reader_url = "https://reader.example.com".into();
+    let run = |given, plugins: &[String], sites: &[String]| {
+        run_routine_harness_turn_with_env(
+            &cfg,
+            &db,
+            &dot,
+            "",
+            "brief",
+            "Find today's news",
+            "",
+            plugins,
+            Reading {
+                sites,
+                given,
+                free_search: true,
+                workers_requested: true,
+                ..Reading::default()
+            },
+            20,
+            &AtomicBool::new(false),
+            None,
+            &BinEnv::default(),
+        )
+    };
+    assert!(run(Given::Private, &[], &[]).is_err());
+    assert!(run(Given::Nothing, &["demo".into()], &[]).is_err());
+    assert!(run(Given::Nothing, &[], &["news.example.com".into()]).is_err());
+    assert!(run(Given::Nothing, &[], &[]).err().unwrap().contains("no public sources"));
+    eva_webtools::SearchChoice::off().save(&db.data_dir()).unwrap();
+    assert!(run(Given::Nothing, &[], &[]).is_err());
+    let log = requests.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(log[1].to_string().contains("Use search_web"));
+    let tools = tool_names_in_request(&log[0]);
+    assert!(tools.contains("search_web") && tools.contains("read_page"));
+    for denied in ["live_lookup", "use_plugin_tool", "load_plugin_tools", "task", "start_workbench_run"] {
+        assert!(!tools.contains(denied), "{denied}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

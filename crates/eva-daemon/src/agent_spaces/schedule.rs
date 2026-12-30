@@ -1,0 +1,442 @@
+//! Review a recurring Chat request without changing an existing agent.
+//! A new assistant, its thread and the routine become visible in one commit.
+use super::*;
+use crate::custom_routines::{self as routines, days, RoutineInput, RoutineSchedule, ScheduleKind, SystemLocalClock};
+use serde_json::Value;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Request {
+    thread_id: String,
+    agent_id: String,
+    new_name: String,
+    name: String,
+    request: String,
+    time: String,
+    schedule: String,
+    on: String,
+    model: String,
+    free_search: bool,
+    confirm: bool,
+    was: Option<Value>,
+}
+
+const CHANGED: &str = "The schedule or agent changed. Review it again before saving.";
+const ACTIVE: &str = "Choose an active agent.";
+const DUPLICATE: &str = "This agent already has a routine with that name. Open Routines to edit it.";
+const MODEL: &str = "Choose an available Eva Native model for this routine.";
+
+fn active(db: &EvaDb, id: &str) -> Result<db::DotProfile, String> {
+    db.get_dot(id).map_err(|_| STORE)?.filter(|d| d.enabled).ok_or_else(|| ACTIVE.into())
+}
+
+fn already_named(c: &Connection, agent: &str, name: &str) -> Result<bool, String> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM custom_routines WHERE agent=?1 AND name=?2 COLLATE NOCASE)",
+        params![agent, name],
+        |r| r.get(0),
+    )
+    .map_err(|_| STORE.into())
+}
+
+fn source(db: &EvaDb, chat: &str, thread: &str) -> Result<db::DotProfile, String> {
+    let dot = active(db, chat)?;
+    if !thread.is_empty() {
+        let saved = db
+            .get_thread(thread)
+            .map_err(|_| STORE)?
+            .filter(|t| t.dot_id == chat && t.archived_at.is_none())
+            .ok_or("Open an active chat with this agent.")?;
+        if let Some(id) = saved.project_id {
+            if crate::projects::get_project(db, &id).map_err(|_| STORE)?.is_none_or(|p| p.sandbox_enabled) {
+                return Err("Open a chat outside the sandbox to schedule work.".into());
+            }
+        }
+    }
+    Ok(dot)
+}
+
+// A routine names a lane, but Chat addresses a shared provider by its connection.
+fn chat_pin(db: &EvaDb, model: &str) -> Model {
+    let Some(raw) = model.strip_prefix("lane:") else { return Model::default() };
+    let mut pin = Model { engine: "harness".into(), ..Model::default() };
+    let accounts = crate::local::shareable_providers(db);
+    let account = |name| accounts.iter().find(|p| p.is_called(name));
+    if let Some(p) = account(raw) {
+        pin.profile = p.connection_id();
+    } else if let Some((id, effort)) = raw.rsplit_once(':') {
+        pin.effort = effort.into();
+        if let Some(p) = account(id) {
+            pin.profile = p.connection_id();
+        } else {
+            pin.model = format!("lane:{id}");
+        }
+    } else {
+        pin.model = model.into();
+    }
+    pin
+}
+
+fn new_agent(db: &EvaDb, input: &Request) -> Result<Edit, String> {
+    let edit = Edit {
+        id: String::new(),
+        revision: 0,
+        name: input.new_name.trim().to_owned(),
+        role: "Scheduled assistant".into(),
+        instructions: String::new(),
+        read_only: true,
+        archived: false,
+        confirm_full: false,
+        memory: None,
+        options: Options {
+            model: chat_pin(db, &input.model),
+            internet: input.free_search,
+            disable_learning: true,
+            style: Style::Concise,
+            tools: Some(NativeScope { skills: vec![], servers: vec![], accounts: vec![] }),
+            ..Options::default()
+        },
+    };
+    validate(db, &edit)?;
+    let handle = create_id(&edit.name);
+    if db.list_dots().map_err(|_| STORE)?.iter().any(|d| d.id == handle || d.name.eq_ignore_ascii_case(&edit.name)) {
+        return Err("Choose a different name or select the existing agent.".into());
+    }
+    Ok(edit)
+}
+
+fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Value, String> {
+    let source = source(db, chat, &input.thread_id)?;
+    let origin = routine_profile(db, chat, &[])?;
+    let new = input.agent_id.is_empty();
+    if new == input.new_name.trim().is_empty() {
+        return Err("Choose an existing agent or name a new one.".into());
+    }
+    if [&input.name, &input.request, &input.model, &input.on].iter().any(|s| db.secrets_vault.unsafe_for_memory(s)) {
+        return Err("Remove private keys and passwords from the request.".into());
+    }
+    if !input.model.is_empty()
+        && (!input.model.starts_with("lane:") || crate::validate_chat_model(&input.model).as_ref() != Some(&input.model))
+    {
+        return Err(MODEL.into());
+    }
+    let edit = new.then(|| new_agent(db, &input)).transpose()?;
+    let (dot, prefs) = match &edit {
+        Some(e) => {
+            (db::DotProfile { id: String::new(), name: e.name.clone(), capability: "read_only".into(), ..source.clone() }, None)
+        }
+        None => (active(db, &input.agent_id)?, routine_profile(db, &input.agent_id, &[])?),
+    };
+    if input.name.chars().any(char::is_control) || input.request.contains('\0') {
+        return Err("Check the routine name and request.".into());
+    }
+    let kind = ScheduleKind::parse(&input.schedule)
+        .filter(|k| matches!(k, ScheduleKind::Daily | ScheduleKind::Weekdays | ScheduleKind::Weekly))
+        .ok_or("Choose daily, weekdays or weekly.")?;
+    let (_, _, time) = routines::parse_hhmm(&input.time).ok_or("Choose a time in hours and minutes.")?;
+    let schedule =
+        RoutineSchedule { kind, time: Some(time), on: (!input.on.is_empty()).then_some(input.on), hours: None, when: None };
+    // A new agent doesn't exist yet. Check the request against the active source
+    // without any apps or browser access, then assign its new owner inside the transaction.
+    let mut body = RoutineInput::of(&input.name, &input.request, if new { chat } else { &dot.id }, &schedule);
+    body.model = Some(input.model.clone());
+    body.free_search = Some(input.free_search);
+    let clock = SystemLocalClock;
+    let mut checked = routines::validate_input(db, &body, None).map_err(|e| e.message)?;
+    routines::can_start(db, None, &mut checked.schedule, &clock)?;
+
+    let mut blockers = Vec::new();
+    if !cfg.routines.custom_enabled {
+        blockers.push("Turn on routines on this computer.");
+    }
+    if routines::count_records(db).map_err(|_| STORE)? >= cfg.routines.max_custom {
+        blockers.push("The routine limit has been reached. Remove an unused routine first.");
+    }
+    if !new && already_named(&db.open_conn().map_err(|_| STORE)?, &dot.id, &checked.name)? {
+        blockers.push(DUPLICATE);
+    }
+    let internet = edit.as_ref().map_or_else(|| may_use_internet(prefs.as_ref()), |e| e.options.internet);
+    let web = internet
+        && if input.free_search {
+            crate::web_search::free_search_available(cfg, db)
+        } else {
+            crate::web_search::tools(cfg, db).iter().any(|t| t.name() == "search_web")
+        };
+    if internet && !may_use_internet(origin.as_ref()) {
+        blockers.push("Open a chat with web access before scheduling work for this agent.");
+    } else if input.free_search && !web {
+        blockers.push(if internet {
+            "Allow free public sources in web search settings."
+        } else {
+            "Choose an agent with web access."
+        });
+    }
+
+    let selected = routes::routine_routes(
+        cfg,
+        db,
+        &dot,
+        prefs.as_ref(),
+        &input.model,
+        !new && !input.free_search && may_ask_others(prefs.as_ref()),
+        eva_helpers::Directives::parse(&checked.prompt).workers,
+    );
+    let mut models = Vec::new();
+    let mut worker = None;
+    let label = |l: &eva_router::Lane| db.secrets_vault.scrub_output(l.display_label(&l.id));
+    if let Ok((lanes, purpose, team, helper)) = selected {
+        let available = lanes
+            .iter()
+            .filter(|l| l.enabled && l.matches_purpose(purpose) && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
+        for lane in available {
+            if team && models.is_empty() {
+                worker = helper.for_lane(Some(lane)).as_ref().map(label);
+            }
+            let (category, _, _, _, model) = crate::model_catalog::classify_lane(lane);
+            models.push(json!({
+                "id":db.secrets_vault.scrub_output(&lane.id), "label":label(lane),
+                "model":db.secrets_vault.scrub_output(&model), "category":category
+            }));
+        }
+    }
+    if models.is_empty()
+        || input.model.is_empty() && prefs.as_ref().is_some_and(|p| p.has_own_model() && p.options.model.engine != "harness")
+    {
+        blockers.push(MODEL);
+    }
+    let preview = json!({
+        "chat":chat, "thread_id":input.thread_id,
+        "agent_id":dot.id, "agent":dot.name, "new_agent":new, "revision":prefs.as_ref().map(|p| p.revision),
+        "name":checked.name, "request":checked.prompt, "time":checked.schedule.time,
+        "schedule":checked.schedule.kind, "on":checked.schedule.on.as_deref().unwrap_or_default(),
+        "next":days::upcoming(&checked.schedule, None, &clock),
+        "model":input.model,"model_label":models.first().map(|m| &m["label"]), "models": models,
+        "worker":worker, "free_search":input.free_search, "web_available":web, "blockers":blockers
+    });
+    if !input.confirm {
+        return Ok(json!({"preview":preview}));
+    }
+    if input.was.as_ref() != Some(&preview) {
+        return Err(CHANGED.into());
+    }
+    if let Some(why) = blockers.first() {
+        return Err((*why).into());
+    }
+
+    let mut c = db.open_conn().map_err(|_| STORE)?;
+    let t = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| STORE)?;
+    // Avoid holding the write lock while checking model availability. Recheck
+    // the owner and capacity once concurrent saves can no longer get ahead.
+    let still_current = |d: &db::DotProfile, p: Option<&Preferences>| -> Result<bool, String> {
+        Ok(read(&t, &d.id)?.map(|p| p.revision) == p.map(|p| p.revision) && active(db, &d.id)?.updated_at == d.updated_at)
+    };
+    if !still_current(&source, origin.as_ref())?
+        || !new && !still_current(&dot, prefs.as_ref())?
+        || routines::count_records(db).map_err(|_| STORE)? >= cfg.routines.max_custom
+    {
+        return Err(CHANGED.into());
+    }
+    if let Some(edit) = edit {
+        checked.agent = write_agent(&t, edit, eva_worklevel::current_level(&db.data_dir()))?;
+    }
+    if already_named(&t, &checked.agent, &checked.name)? {
+        return Err(DUPLICATE.into());
+    }
+    let thread = uuid::Uuid::new_v4().to_string();
+    let now = db::now_iso();
+    t.execute(
+        "INSERT INTO threads (id,dot_id,title,created_at,updated_at) VALUES (?1,?2,?3,?4,?4)",
+        params![thread, checked.agent, checked.name, now],
+    )
+    .map_err(|_| STORE)?;
+    let saved = routines::insert_routine(&t, thread, checked, &clock).map_err(|_| STORE)?;
+    t.commit().map_err(|_| STORE)?;
+    Ok(json!({"done":{
+        "agent":{"id":saved.agent,"name":dot.name},
+        "routine":{"id":saved.id,"name":saved.name,"thread_id":saved.thread_id}
+    }}))
+}
+
+pub(crate) async fn handle(
+    State(st): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    axum::extract::Path(chat): axum::extract::Path<String>,
+    body: Result<Json<Request>, JsonRejection>,
+) -> Response {
+    let actor = match crate::check_cf_access(&st.cfg, &headers) {
+        Ok(actor) => actor,
+        Err(e) => return e.into_response(),
+    };
+    if !crate::asking_off::owner_here(&st.cfg, peer, &headers, &actor) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"Schedule work on the computer running Eva."}))).into_response();
+    }
+    let Ok(Json(body)) = body else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"Check the routine details."}))).into_response();
+    };
+    let status = if body.confirm { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+    match tokio::task::spawn_blocking(move || {
+        let value = review(&st.cfg, &st.db, &chat, body)?;
+        if let Some(done) = value.get("done") {
+            st.db.append_audit(
+                &actor,
+                "schedule_from_chat",
+                &format!("agent={} routine={}", done["agent"]["id"], done["routine"]["id"]),
+            );
+        }
+        Ok::<_, String>(value)
+    })
+    .await
+    {
+        Ok(Ok(value)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
+        Ok(Err(message)) => (status, Json(json!({"error":message}))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":STORE}))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, EvaDb, EvaConfig) {
+        let home = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        let cfg = toml::from_str(
+            r#"
+[web]
+enabled = true
+[[lanes]]
+id = "brief"
+label = "Local model"
+kind = "openai"
+base_url = "http://127.0.0.1:9/v1"
+model = "demo"
+"#,
+        )
+        .unwrap();
+        (home, db, cfg)
+    }
+
+    fn request() -> Request {
+        Request {
+            new_name: "News reader".into(),
+            name: "Morning brief".into(),
+            request: "Find the top three public headlines and cite the sources.".into(),
+            model: "lane:brief".into(),
+            free_search: true,
+            time: "08:00".into(),
+            schedule: "daily".into(),
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn chat_schedules_only_the_reviewed_request_and_a_read_only_assistant() {
+        let (_home, db, cfg) = fixture();
+        let preview = review(&cfg, &db, "eva", request()).unwrap()["preview"].clone();
+        assert_eq!(preview["blockers"], json!([]));
+        assert_eq!(preview["model_label"], "Local model");
+        assert_eq!(preview["web_available"], true);
+        assert!(preview["worker"].is_null() && preview["next"].as_array().unwrap().len() == 3);
+        assert!(db.get_dot("agent-news-reader").unwrap().is_none());
+        let approved = || Request { confirm: true, was: Some(preview.clone()), ..request() };
+        let changed = Request { time: "09:00".into(), ..approved() };
+        assert_eq!(review(&cfg, &db, "eva", changed).unwrap_err(), CHANGED);
+        assert_eq!(routines::count_records(&db).unwrap(), 0);
+
+        let done = review(&cfg, &db, "eva", approved()).unwrap();
+        let id = done["done"]["agent"]["id"].as_str().unwrap();
+        let saved = routines::list_records(&db).unwrap().pop().unwrap();
+        assert_eq!(saved.agent, id);
+        assert!(saved.free_search && saved.enabled && saved.plugins.is_empty() && saved.sites.is_empty());
+        assert_eq!(saved.schedule.time.as_deref(), Some("08:00"));
+        assert_eq!(saved.prompt, request().request);
+        assert_eq!(saved.model, request().model);
+        assert_eq!(db.get_thread(&saved.thread_id).unwrap().unwrap().dot_id, id);
+        assert_eq!(active(&db, id).unwrap().capability, "read_only");
+        let o = load(&db, id).unwrap().unwrap().options;
+        assert!(o.internet && o.tools.is_some() && !o.shared_memory && !o.recall && !o.full);
+        assert_eq!(o.model.model, "lane:brief");
+        assert!(review(&cfg, &db, "eva", approved()).is_err());
+        assert_eq!(routines::count_records(&db).unwrap(), 1);
+    }
+
+    #[test]
+    fn scheduled_chat_preserves_the_selected_agents_settings_and_rejects_replays() {
+        let (_home, db, cfg) = fixture();
+        let id = apply(&db, new_agent(&db, &request()).unwrap()).unwrap();
+        let existing = || Request {
+            agent_id: id.clone(),
+            new_name: String::new(),
+            model: String::new(),
+            schedule: "weekly".into(),
+            on: "mon".into(),
+            ..request()
+        };
+        let preview = review(&cfg, &db, "eva", existing()).unwrap()["preview"].clone();
+        assert_eq!(preview["model_label"], "Local model");
+        let approved = || Request { confirm: true, was: Some(preview.clone()), ..existing() };
+        review(&cfg, &db, "eva", approved()).unwrap();
+        assert!(review(&cfg, &db, "eva", approved()).is_err());
+        assert_eq!(db.list_threads(&id, 10).unwrap().len(), 1);
+        assert_eq!(load(&db, &id).unwrap().unwrap().revision, 1);
+        let routine = routines::list_records(&db).unwrap().pop().unwrap();
+        assert_eq!(routine.agent, id);
+        assert_eq!(routine.schedule.on.as_deref(), Some("mon"));
+        assert_eq!(routine.model, "");
+        assert_eq!(routine.schedule.kind, ScheduleKind::Weekly);
+    }
+
+    #[test]
+    fn scheduled_chat_refuses_unavailable_web_models_and_mismatched_threads() {
+        let (_home, db, cfg) = fixture();
+        let id = apply(&db, new_agent(&db, &Request { free_search: false, ..request() }).unwrap()).unwrap();
+        let existing = || Request { agent_id: id.clone(), new_name: String::new(), schedule: "weekdays".into(), ..request() };
+        let other = db.create_thread(&id, "Other").unwrap();
+        assert!(review(&cfg, &db, "eva", Request { thread_id: other.id, ..existing() }).is_err());
+        assert!(review(&cfg, &db, "eva", Request { agent_id: "missing".into(), ..existing() }).is_err());
+        for body in [existing(), Request { model: "lane:missing".into(), free_search: false, ..existing() }] {
+            let preview = review(&cfg, &db, "eva", body).unwrap()["preview"].clone();
+            assert!(!preview["blockers"].as_array().unwrap().is_empty());
+            assert_eq!(preview["web_available"], false);
+        }
+        let preview = review(&cfg, &db, "eva", existing()).unwrap()["preview"].clone();
+        assert!(review(&cfg, &db, "eva", Request { confirm: true, was: Some(preview), ..existing() }).is_err());
+        assert!(!load(&db, &id).unwrap().unwrap().options.internet);
+        assert_eq!(routines::count_records(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn preview_shows_a_preset_worker_only_when_the_routine_can_delegate() {
+        use eva_helpers::presets::{update, Change, Preset};
+        let (_home, db, mut cfg) = fixture();
+        let mut second = cfg.lanes[0].clone();
+        second.id = "helper".into();
+        second.label = "Research worker".into();
+        cfg.lanes.push(second);
+        let preset = Preset { name: "daily".into(), primary: "brief".into(), worker: Some("helper".into()) };
+        update(&db.data_dir(), Change::Add { preset }, |_| Ok(())).unwrap();
+        update(&db.data_dir(), Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
+        let preview = |free_search| {
+            let item =
+                Request { agent_id: "eva".into(), new_name: String::new(), model: String::new(), free_search, ..request() };
+            review(&cfg, &db, "eva", item).unwrap()["preview"].clone()
+        };
+        assert_eq!(preview(false)["worker"], "Research worker");
+        assert!(preview(true)["worker"].is_null());
+    }
+
+    #[test]
+    fn failed_schedule_does_not_leave_an_agent_or_thread() {
+        let (_home, db, cfg) = fixture();
+        let preview = review(&cfg, &db, "eva", request()).unwrap()["preview"].clone();
+        db.open_conn()
+            .unwrap()
+            .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON custom_routines BEGIN SELECT RAISE(ABORT, 'fixture'); END;")
+            .unwrap();
+        let result = review(&cfg, &db, "eva", Request { confirm: true, was: Some(preview), ..request() });
+        assert_eq!(result.unwrap_err(), STORE);
+        assert!(db.get_dot("agent-news-reader").unwrap().is_none());
+        assert!(db.list_threads("agent-news-reader", 10).unwrap().is_empty());
+    }
+}

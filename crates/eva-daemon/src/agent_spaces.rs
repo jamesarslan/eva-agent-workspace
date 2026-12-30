@@ -15,6 +15,7 @@ pub(crate) mod readiness;
 pub(crate) mod recall;
 pub(crate) mod routes;
 pub(crate) mod saved;
+pub(crate) mod schedule;
 pub(crate) mod setup;
 pub(crate) mod setup_args;
 pub(crate) mod steps;
@@ -556,18 +557,26 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
     if let Some(book) = &edit.memory {
         book.check(db)?;
     }
+    let level = eva_worklevel::current_level(&db.data_dir());
+    let mut c = db.open_conn()?;
+    let t = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORE)?;
+    let id = write_agent(&t, edit, level)?;
+    t.commit().map_err(|_| STORE)?;
+    Ok(id)
+}
+
+/// Write a validated edit in the caller's transaction. Scheduled agents and their
+/// first routine are committed together.
+fn write_agent(t: &rusqlite::Transaction<'_>, edit: Edit, level: WorkLevel) -> Result<String, String> {
     let new = edit.id.is_empty();
     let id = if new {
         create_id(&edit.name)
     } else {
         edit.id.clone()
     };
-    let level = eva_worklevel::current_level(&db.data_dir());
-    let mut c = db.open_conn()?;
-    let t = c
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| STORE)?;
-    let current = read(&t, &id)?;
+    let current = read(t, &id)?;
     if edit.revision != current.as_ref().map_or(0, |p| p.revision) {
         return Err(STALE.into());
     }
@@ -589,7 +598,7 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
     if edit.archived && (!custom || new) {
         return Err("Only your own saved agents can be archived.".into());
     }
-    require_idle(&t, &id)?;
+    require_idle(t, &id)?;
     let opts = &edit.options;
     let cap = if custom {
         if edit.read_only {
@@ -675,8 +684,8 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
                 VALUES(?1,1,?2,?3,?4,'{}')
                 ON CONFLICT(dot_id) DO UPDATE SET revision=revision+1,archived=excluded.archived",
                 params![id,key,custom,edit.archived]).map_err(|_|STORE)?;
-    saved::write(&t, &id, opts)?;
-    access::save_folders(&t, &id, old, opts)?;
+    saved::write(t, &id, opts)?;
+    access::save_folders(t, &id, old, opts)?;
     if edit.archived {
         t.execute(
             "UPDATE custom_routines SET enabled=0, updated_at=?2 WHERE agent=?1 AND enabled=1",
@@ -685,9 +694,8 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
         .map_err(|_| STORE)?;
     }
     if let Some(book) = &edit.memory {
-        book.save(&t, &id)?;
+        book.save(t, &id)?;
     }
-    t.commit().map_err(|_| STORE)?;
     Ok(id)
 }
 

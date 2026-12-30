@@ -72,6 +72,32 @@ fn chosen(keys: &[&str]) -> Value {
 }
 
 #[test]
+fn copying_a_routine_honors_free_search_on_both_computers() {
+    let (from, to) = (eva(), eva());
+    let id = from.agent("Reader", json!({}));
+    from.routine(&id, "Morning brief", "Read the news.", json!({"kind":"daily","time":"07:00"}));
+    let original = from.pack(&id);
+    assert!(!serde_json::to_string(&original).unwrap().contains("free_search"));
+    assert!(to.receive(&original).unfinished.is_empty());
+    assert!(!to.records()[0].free_search);
+
+    from.db.open_conn().unwrap().execute("UPDATE custom_routines SET free_search=1", []).unwrap();
+    let restricted = from.pack(&id);
+    assert_eq!(to.plan(&restricted).unwrap().routines[0].change, Change::Changed);
+    assert!(to.receive(&restricted).unfinished.is_empty());
+    assert!(to.records()[0].free_search);
+    let fresh = eva();
+    assert!(fresh.receive(&restricted).unfinished.is_empty());
+    assert!(fresh.records()[0].free_search);
+
+    from.db.open_conn().unwrap().execute("UPDATE custom_routines SET free_search=0, prompt='Read the headlines.'", []).unwrap();
+    assert!(to.receive(&from.pack(&id)).unfinished.is_empty());
+    let saved = to.records().remove(0);
+    assert!(saved.free_search);
+    assert_eq!(saved.prompt, "Read the headlines.");
+}
+
+#[test]
 fn a_new_agent_arrives_without_accounts_and_its_routines_are_off() {
     let (from, to) = (eva(), eva());
     let key = from.skill("check-style", "Look at names.");
