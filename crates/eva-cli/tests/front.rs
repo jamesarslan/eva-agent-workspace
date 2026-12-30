@@ -22,6 +22,10 @@ struct Model {
 
 impl Model {
     fn start() -> Self {
+        Self::with_listing(false)
+    }
+
+    fn with_listing(listed: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -30,6 +34,11 @@ impl Model {
             let mut silent = Vec::new();
             while let Some(mut sock) = accept_with_timeout(&listener, Duration::from_secs(120)) {
                 let request = read_http_request(&mut sock);
+                if listed && request.starts_with("GET /v1/models ") {
+                    let list = json!({ "object": "list", "data": [{ "id": "demo-model", "object": "model" }] }).to_string();
+                    let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list}", list.len());
+                    continue;
+                }
                 let Some((_, body)) = request.split_once("\r\n\r\n").filter(|_| request.starts_with("POST ")) else {
                     let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
@@ -270,6 +279,38 @@ fn a_chat_goes_on_from_wherever_it_is_and_has_one_writer() {
     let names: Vec<String> = std::fs::read_dir(&native).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".jsonl")).collect();
     assert_eq!(names, ["ws_0123456789.jsonl"], "nothing was begun beside it");
+}
+
+#[test]
+fn print_ask_overrides_saved_full_access_for_one_start() {
+    let (model, place) = (Model::with_listing(true), Place::new().level("balanced"));
+    let lane = format!(
+        "[[lanes]]\nid = \"demo\"\nlabel = \"Demo\"\nkind = \"openai\"\nenabled = true\nbase_url = \"{}\"\nmodel = \"demo-model\"\n",
+        model.url
+    );
+    std::fs::write(place.at("data/eva.toml"), lane).unwrap();
+    place.full_access(json!({ "understood": true, "always": true }));
+    let write = format!("call write_file {}", json!({ "path": "result.txt", "content": "ready" }));
+    let run = |ask: &[&str]| {
+        let mut cmd = place.eva(&["-p", "-m", "demo", "--no-web", "--json"]);
+        run_eva_cmd(cmd.args(ask).arg(&write))
+    };
+    for bad in [&["--ask", "unknown"][..], &["--ask=changes", "--yolo"]] {
+        assert_eq!(run(bad).status.code(), Some(2));
+    }
+    assert!(model.asked().is_empty(), "invalid choices must stop before contacting a model");
+    let access = || ["data/settings.toml", "data/full-access.json"].map(|name| std::fs::read(place.at(name)).unwrap());
+    let before = access();
+    let refused = run(&["--ask", "everything"]);
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    let report: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["refused"].as_array().unwrap().len(), 1, "{report}");
+    assert!(report["error"].as_str().unwrap().contains("--ask everything"), "{report}");
+    assert!(!place.at("demo-repo/result.txt").exists());
+    assert_eq!(access(), before);
+    let saved = run(&[]);
+    assert!(saved.status.success(), "{saved:?}");
+    assert_eq!(std::fs::read_to_string(place.at("demo-repo/result.txt")).unwrap(), "ready");
 }
 
 #[cfg(unix)]

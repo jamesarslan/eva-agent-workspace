@@ -46,13 +46,29 @@ Choose `/mode smart` for routine project work. In Smart, a second model can chec
 
 **The level** counts for the whole computer. At **Safe** Eva stays with Ask for everything. `eva level` shows it, `eva level balanced` lets her work.
 
+## Choose a mode at startup
+
+In a project, start with `eva` for routine edits and tests. To choose a different mode, add `--ask` to `eva`, `eva -p` or `eva run`. The choice overrides saved full access for this start. It leaves the saved setting alone.
+
+```sh
+eva --ask edits                           # edit and test, ask before other commands
+eva --ask changes                         # ask before editing
+eva -p --ask everything "Read the code"   # refuse any step that needs approval without a terminal
+```
+
+At Safe, only `--ask everything` is available. You can also choose `--ask smart` at Balanced or Turbo. A model preset changes the models without granting permissions.
+
 ## No questions at all
 
 ```sh
 eva --yolo
 ```
 
-In this conversation Eva asks nothing: every command, every folder, the network. She still refuses to wipe the disk or your home folder, and to change herself. The first time she wants a yes. `/ask` ends it. `/mode full here` keeps it for one folder, until `/mode full never`. It suits a container or a computer with nothing you would miss.
+This gives Eva full access to commands, folders and the network until you quit or type `/ask`, including when you switch chats or folders. Use `eva run --yolo "TASK"` for a single task. Choose either `--ask` or `--yolo` at startup.
+
+The first time, Eva asks you to confirm. She still refuses to wipe the disk or your home folder, and to change herself. Use `/mode full here` to save this choice in one folder and `/mode full never` to remove it. Only use full access where you can afford to lose the files.
+
+Local full access does not carry over to agents or routines. In [Work](commands.md#eva-work-and-eva-preset), `eva work start demo-repo --yolo --once` requests Turbo for one session. It needs Turbo on that computer. Without `--once` it can save that choice for the project. The other agent's own approval checks still apply.
 
 ## One app that asks too often
 

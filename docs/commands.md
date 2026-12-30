@@ -18,7 +18,8 @@ Start:
   eva -m MODEL       Use this model
   eva --preset NAME  Use a Native model preset
   eva --no-workers   Work alone
-  eva --yolo         Full access: Eva asks nothing
+  eva --ask WHEN     Choose when Eva asks (smart, edits, changes, everything)
+  eva --yolo         Full access for this start
   eva --add-dir DIR  Open another folder too
 
 Chat (start here):
@@ -912,7 +913,8 @@ eva -c                     # go on with the last chat of this folder
 eva -c "and add a test"    # go on, and send this
 eva -r                     # choose an earlier chat; eva -r sum looks for that word
 eva -m "demo 8b"           # with this model
-eva --yolo                 # full access: Eva asks nothing
+eva --ask edits            # let Eva edit and test, then ask before other commands
+eva --yolo                 # full access until you quit or type /ask
 eva --add-dir ../library   # this folder is open too
 eva -- stop                # one word as a message
 ```
@@ -922,7 +924,7 @@ eva -- stop                # one word as a message
 - **The model.** Each folder keeps its last one. **Ctrl+X** or `/model` opens the list: models that Eva is set up with, those that answer on this computer, a ChatGPT plan through Codex, and services for which the environment holds a key. Type to find one, Left and Right change how long it thinks, Enter takes it. A level can stand behind the name: `/model carbon high`. **Another address** takes a server that is not in the list. A service with a key is asked for its models only when you choose it.
 - **OpenRouter Nitro.** In `/model`, type `nitro` or paste a full name such as `demo/chat:nitro`. Eva offers this route for eligible models in your OpenRouter list. OpenRouter gives faster providers priority and may charge more. Eva keeps the suffix when you reopen the folder.
 - **When the model does not answer**, your message comes back into the line and nothing was sent. Eva never takes another model by herself.
-- **What runs without a question** depends on the [safety level](safety.md#in-eva-and-eva-chat-in-a-folder) and the folder.
+- **What runs without a question** depends on the [safety level](safety.md#in-eva-and-eva-chat-in-a-folder) and the folder. Use `--ask smart`, `--ask edits`, `--ask changes` or `--ask everything` to choose a mode for this start, even in a folder with saved full access. The same choices work with `eva -p`. A script that cannot ask will refuse the step. See [permission examples](why-she-asks.md#choose-a-mode-at-startup).
 - **Your chats** are kept with the conversations of Eva Native, in `<EVA_HOME>/work-native`, from your first message on. Which model a folder used last is in `<EVA_HOME>/terminal/last.json`, without any key. A chat that is open elsewhere is not written by two: Eva offers a copy or a new conversation.
 - **On the page** these chats are in **Work** while Eva runs, with what is said as it comes. [Chats of a terminal](work.md#chats-of-a-terminal) says when you can go on there.
 
