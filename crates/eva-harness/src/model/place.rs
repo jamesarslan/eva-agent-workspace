@@ -79,6 +79,11 @@ impl<'a> Watch<'a> {
         self.begun = true;
         self.looks = None;
         self.server = None;
+        // The next token can arrive before another timeout. If the person
+        // was already waiting, report the transition on the first frame.
+        if self.told.is_some() {
+            self.notify(self.since.elapsed());
+        }
     }
 
     /// Nothing came for a moment.
@@ -92,6 +97,10 @@ impl<'a> Watch<'a> {
         if let Some(places) = self.looks.as_ref().and_then(|(looks, _)| looks.try_iter().last()) {
             self.places = Some(places);
         }
+        self.notify(waited);
+    }
+
+    fn notify(&mut self, waited: Duration) {
         if let Some(news) = self.news(waited).filter(|news| self.told != Some(*news)) {
             self.told = Some(news);
             (self.tell)(news);
@@ -191,6 +200,25 @@ mod tests {
         ] {
             assert_eq!(read(&list, says_when), places, "{list}");
         }
+    }
+
+    #[test]
+    fn a_busy_server_can_begin_and_answer_between_two_polls() {
+        let told = Mutex::new(Vec::new());
+        let tell = |news| told.lock().unwrap().push(news);
+        let mut watch = Watch::new(Slots::default(), true, None, &tell);
+        watch.places = Some(Places::Others);
+        watch.waits();
+        watch.begun();
+        // Streaming servers can already have queued the first token.
+        watch.answers();
+        assert_eq!(*told.lock().unwrap(), [ServerNews::Busy, ServerNews::Reading, ServerNews::Answers]);
+
+        told.lock().unwrap().clear();
+        let mut quick = Watch::new(Slots::default(), true, None, &tell);
+        quick.begun();
+        quick.answers();
+        assert!(told.lock().unwrap().is_empty());
     }
 
     #[test]
