@@ -219,6 +219,7 @@ pub(crate) fn preset_lane(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Lane,
 /// A worker belongs to the reviewed agent or to a specific primary.
 /// Without either choice, it follows the actual model that took the turn.
 pub(crate) struct Helper {
+    pub(crate) routes: eva_helpers::presets::Routes,
     dedicated: Option<Lane>,
     primary: Option<String>,
 }
@@ -234,10 +235,10 @@ impl Helper {
             if let Some(p) = preset {
                 let dedicated = p.worker_for(&p.primary)
                     .map(|id| preset_lane(cfg, db, id)).transpose()?;
-                return Ok(Self { dedicated, primary: Some(p.primary.clone()) });
+                return Ok(Self { routes: p.resolve(|id| preset_lane(cfg, db, id))?, dedicated, primary: Some(p.primary.clone()) });
             }
         }
-        Ok(Self { dedicated: agent, primary: None })
+        Ok(Self { routes: Default::default(), dedicated: agent, primary: None })
     }
 
     pub(crate) fn for_lane(&self, active: Option<&Lane>) -> Option<Lane> {

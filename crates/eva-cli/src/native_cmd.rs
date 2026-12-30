@@ -15,6 +15,12 @@ pub(crate) enum Action {
         primary: String,
         #[arg(long)]
         worker: Option<String>,
+        /// Repeat for planner, reviewer or researcher.
+        #[arg(long, value_name = "ROLE=LANE")]
+        role: Vec<String>,
+        /// Repeat for read_file, list_dir, search_files, search_web or read_page.
+        #[arg(long, value_name = "TOOL=LANE")]
+        tool: Vec<String>,
     },
     /// Use a preset for automatic Native choices on this computer, including bots and routines.
     Use { name: String },
@@ -32,13 +38,35 @@ pub(crate) fn run(action: Option<Action>, json: bool) -> io::Result<ExitCode> {
             name,
             primary,
             worker,
-        } => Some(Change::Add {
-            preset: Preset {
-                name,
-                primary,
-                worker,
-            },
-        }),
+            role,
+            tool,
+        } => {
+            let mut routes = std::collections::BTreeMap::new();
+            for (values, supported) in [(role, presets::ROLES), (tool, presets::TOOLS)] {
+                for value in values {
+                    let Some((key, id)) =
+                        value.split_once('=').filter(|(k, _)| supported.contains(k))
+                    else {
+                        return emit_error(
+                            &format!("Use NAME=LANE for one of {}.", supported.join(", ")),
+                            json,
+                            1,
+                        );
+                    };
+                    if routes.insert(key.to_string(), id.to_string()).is_some() {
+                        return emit_error("Choose just one model per role or tool.", json, 1);
+                    }
+                }
+            }
+            Some(Change::Add {
+                preset: Preset {
+                    name,
+                    primary,
+                    worker,
+                    routes,
+                },
+            })
+        }
         Action::Use { name } => Some(Change::Use { name }),
         Action::Clear => Some(Change::Clear),
         Action::Remove { name } => Some(Change::Remove { name }),
@@ -50,6 +78,9 @@ pub(crate) fn run(action: Option<Action>, json: bool) -> io::Result<ExitCode> {
             crate::harness_cmd::preset_lane(&lanes, "primary", &preset.primary)?;
             if let Some(worker) = &preset.worker {
                 crate::harness_cmd::preset_lane(&lanes, "worker", worker)?;
+            }
+            for id in preset.routes.values() {
+                crate::harness_cmd::preset_lane(&lanes, "specialist", id)?;
             }
             Ok(())
         }),
@@ -69,6 +100,9 @@ pub(crate) fn run(action: Option<Action>, json: bool) -> io::Result<ExitCode> {
                     item.primary,
                     item.worker.as_deref().unwrap_or("same as main")
                 ))?;
+                for (route, id) in &item.routes {
+                    out_line(&format!("  {route} · {id}"))?;
+                }
             }
             if catalog.presets.is_empty() {
                 out_line("Save one with eva native add NAME --primary LANE [--worker LANE].")?;

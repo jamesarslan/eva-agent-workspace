@@ -866,6 +866,7 @@ fn turn(
         opts
     };
     let helpers = helpers::tool(&live, &cfg, (&plugins, &pages, online), limit, &helper_lane, lane_options.clone(), &secrets)
+        .with_routes(helper.routes.clone())
         .with_usage(meter.of_others())
         .with_windows(ContextWindowStore::for_turns(&dir))
         .with_limit(agent.as_ref().map(|p| p.options.workers));

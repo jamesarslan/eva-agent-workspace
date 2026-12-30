@@ -11,7 +11,7 @@
   const prior = window.fetch;
   const writes = [];
   let reads = 0;
-  let catalog = { revision: "0", active: null, presets: [], lanes: [
+  let catalog = { roles: ["planner", "reviewer", "researcher"], tools: ["list_dir","read_file","search_files","search_web","read_page"], revision: "0", active: null, presets: [], lanes: [
     { id: "local-main", label: "Example" }, { id: "local-worker", label: "Example" },
   ] };
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -50,9 +50,15 @@
   await wait(() => q("dialog[open]").innerText.includes("Try a different name."), "backend error");
   expect(fields.name.value === "day" && fields.worker.value === "local-worker", "failed write discarded changes");
   fields.name.value = "daily";
+  for (const group of document.querySelectorAll("#native-preset-form details")) group.open = true;
+  fields.reviewer.value = "local-main";
+  fields.read_file.value = "local-worker";
+  fits();
   action("Save preset").click();
   await wait(() => action("Use as default"), "saved preset");
   const dialog = q("dialog[open]");
+  expect(writes[1].preset.routes.reviewer === "local-main" && writes[1].preset.routes.read_file === "local-worker", "specialists were lost");
+  expect(dialog.innerText.includes("reviewer") && dialog.innerText.includes("read_file"), "missing route preview");
   expect(writes.length === 2 && !catalog.active, "save also changed the default");
   expect(writes[1].preset.primary === "local-main" && writes[1].preset.worker === "local-worker", "labels replaced model IDs");
   expect(dialog.innerText.includes("local-worker") && dialog.innerText.includes("read-only"), "no worker details");

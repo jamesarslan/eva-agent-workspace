@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Choose models for delegated roles and specific read tools in Native presets, from Models or the CLI. Automatic bots and eligible routines use the same choices.
+
 - Choose when Eva asks with `eva --ask edits` or `eva -p --ask changes`. The choice takes precedence over saved full access for this start.
 
 - Use hosted Kitesurf for public page reads with Browser Run or an Access-protected Worker. Local browser checks and signed-in sessions stay local.

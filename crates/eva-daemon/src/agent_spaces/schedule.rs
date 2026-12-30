@@ -191,6 +191,11 @@ fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Val
         for lane in available {
             if team && models.is_empty() {
                 worker = helper.for_lane(Some(lane)).as_ref().map(label);
+                if let Some(summary) = &mut worker {
+                    for (key, selected) in &helper.routes {
+                        summary.push_str(&format!(" · {key} → {}", label(selected)));
+                    }
+                }
             }
             let (category, _, _, _, model) = crate::model_catalog::classify_lane(lane);
             models.push(json!({
@@ -414,7 +419,7 @@ model = "demo"
         second.id = "helper".into();
         second.label = "Research worker".into();
         cfg.lanes.push(second);
-        let preset = Preset { name: "daily".into(), primary: "brief".into(), worker: Some("helper".into()) };
+        let preset = Preset { name: "daily".into(), primary: "brief".into(), worker: Some("helper".into()), routes: Default::default() };
         update(&db.data_dir(), Change::Add { preset }, |_| Ok(())).unwrap();
         update(&db.data_dir(), Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
         let preview = |free_search| {

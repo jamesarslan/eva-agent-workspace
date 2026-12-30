@@ -12,6 +12,7 @@ pub(super) fn with_preset(url: &str) -> (PathBuf, EvaConfig, EvaDb, DotProfile) 
         name: "daily".into(),
         primary: "lead".into(),
         worker: Some("helper".into()),
+        routes: [("reviewer".into(), "first".into()), ("read_file".into(), "first".into())].into(),
     };
     update(&db.data_dir(), Change::Add { preset }, |_| Ok(())).unwrap();
     update(
@@ -87,5 +88,33 @@ fn native_bot_turns_share_the_preset_and_refuse_to_redirect_chat_history() {
         assert!(!tools.contains(denied), "{denied}");
     }
     assert!(log[3].to_string().contains("No open items."));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bot_routes_specialists_and_rejects_an_unreviewed_change() {
+    let (url, requests) = spawn_scripted_openai(vec![
+        sse_tool_call("a", "task", r#"{"tasks":[{"route":"reviewer","task":"Check the draft"}]}"#),
+        sse_text("Checked the draft."),
+        sse_text("Review complete."),
+    ]);
+    let (dir, cfg, mut db, _) = with_preset(&url);
+    activity::init_schema(&db).unwrap();
+    crate::approvals_exec::init_schema(&db).unwrap();
+    let send = |db: &EvaDb| {
+        let rec = TurnRecorder::start(db, "eva", "", Box::new(|_| {}));
+        activity::run_turn_recorded(&cfg, db, "eva", "", "tg:777", "Review the draft", &crate::router::no_progress, &rec)
+    };
+    let mut stale = eva_helpers::presets::selected(&db.data_dir(), None).unwrap().unwrap();
+    stale.routes.clear();
+    db.reviewed_native_preset = Some(Some(stale));
+    assert!(matches!(send(&db), Err(why) if why.contains("preset changed")));
+    assert!(requests.lock().unwrap().is_empty());
+    db.reviewed_native_preset = None;
+    assert!(send(&db).is_ok());
+    let log = requests.lock().unwrap();
+    assert_eq!(log[1]["model"], "first");
+    assert!(log[1]["messages"].to_string().contains("Independently check"));
+    assert_eq!(log[2]["model"], "lead");
     let _ = std::fs::remove_dir_all(&dir);
 }

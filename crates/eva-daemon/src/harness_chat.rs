@@ -4980,7 +4980,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     if team_enabled {
         extra_tools.push(Box::new(tasks::for_chat(
             Arc::clone(&worker_lane), purpose, lane_options.clone(), secret_hook, ui_tx.clone(),
-        ).with_turn_steps(cfg.harness.max_steps).with_usage(meter.of_others()).with_windows(ContextWindowStore::for_turns(&data_dir)).with_limit(db.agent.as_ref().map(|p|p.options.workers))));
+        ).with_routes(helper.routes.clone()).with_turn_steps(cfg.harness.max_steps).with_usage(meter.of_others()).with_windows(ContextWindowStore::for_turns(&data_dir)).with_limit(db.agent.as_ref().map(|p|p.options.workers))));
     }
     // Set after the helpers have their copy: only the model of this answer is told about.
     let (news_tx, news_lane) = (ui_tx.clone(), Arc::clone(&answering));
@@ -6161,6 +6161,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         let task = tasks::TaskTool::reporting(
             Arc::clone(&worker_lane), purpose, lane_options.clone(), secret_hook, |_| {},
         )
+        .with_routes(helper.routes.clone())
         .with_turn_steps(max_steps)
         .with_limit(prefs.as_ref().map(|p| p.options.workers))
         .with_usage(meter.of_others())
