@@ -3,6 +3,8 @@
 use super::*;
 use crate::custom_routines::{self as routines, days, RoutineInput, RoutineSchedule, ScheduleKind, SystemLocalClock};
 use serde_json::Value;
+mod suggest;
+pub(crate) use suggest::suggest;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -333,6 +335,44 @@ model = "demo"
             schedule: "daily".into(),
             ..Request::default()
         }
+    }
+
+    #[test]
+    fn chat_suggests_one_suitable_owner_without_creating_or_scheduling_anything() {
+        let (_home, db, cfg) = fixture();
+        let text = "Summarize public headlines every morning";
+        let schedule = routines::parse_draft(text, &SystemLocalClock).routine.schedule;
+        let pick = |text| suggest(&db, text, &schedule, true);
+        let mut offline = new_agent(&db, &request()).unwrap();
+        offline.name = "Offline news".into();
+        offline.options.internet = false;
+        apply(&db, offline).unwrap();
+        assert_eq!(pick(text), None);
+        let mut edit = new_agent(&db, &request()).unwrap();
+        edit.name = "Desk".into();
+        edit.role = "News editor".into();
+        let id = apply(&db, edit).unwrap();
+        assert_eq!(pick(text).unwrap()["id"], id);
+        assert!(pick("Check the daily report").is_none());
+        let mut archive = new_agent(&db, &request()).unwrap();
+        archive.id = apply(&db, new_agent(&db, &request()).unwrap()).unwrap();
+        assert!(pick(text).is_none(), "equally good matches need a choice");
+        assert_eq!(pick("Ask Desk to check news every day").unwrap()["id"], id);
+        archive.revision = 1;
+        archive.archived = true;
+        apply(&db, archive).unwrap();
+        assert_eq!(pick(text).unwrap()["id"], id);
+        assert_eq!(routines::count_records(&db).unwrap(), 0);
+        let existing = || Request {
+            agent_id: id.clone(), new_name: String::new(), name: "Morning news".into(), ..request()
+        };
+        let preview = review(&cfg, &db, "eva", existing()).unwrap()["preview"].clone();
+        let saved = review(&cfg, &db, "eva", Request { confirm: true, was: Some(preview), ..existing() }).unwrap();
+        let result = pick(text).unwrap();
+        assert_eq!(result["routine"], json!({
+            "id":saved["done"]["routine"]["id"], "name":"Morning news","enabled":true,"same_time":true
+        }));
+        assert_eq!(routines::count_records(&db).unwrap(), 1);
     }
 
     #[test]

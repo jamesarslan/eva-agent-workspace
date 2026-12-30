@@ -1158,10 +1158,12 @@ export function fetchCustomRoutines() {
   return request("/api/routines/custom");
 }
 
-export function draftCustomRoutine(text) {
+export function draftCustomRoutine(text, { suggestOwner = false, freeSearch = false } = {}) {
+  const body = { text: String(text || "") };
+  if (suggestOwner) Object.assign(body, { suggest_owner:true, free_search:freeSearch });
   return request("/api/routines/custom/draft", {
     method: "POST",
-    body: { text: String(text || "") },
+    body,
   });
 }
 

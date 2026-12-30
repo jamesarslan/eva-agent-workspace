@@ -2746,6 +2746,10 @@ body:not(.keyboard-open) .chat-view:has(.trial-chat) .chat-composer-wrap { posit
   border-radius:var(--radius-md); background:var(--surface); color:var(--text); font:inherit;
 }
 .schedule-fields textarea { resize:vertical; line-height:1.45; }
+.schedule-guidance { overflow-wrap:anywhere; line-height:1.45; }
+.schedule-guidance:empty { display:none; }
+.schedule-guidance .hint { display:block; }
+.schedule-guidance .btn { padding:4px 0; color:var(--accent); }
 .schedule-choices, .schedule-time { display:grid; gap:12px; grid-template-columns:repeat(2, minmax(0, 1fr)); }
 .schedule-choices { padding:3px; gap:3px; border-radius:var(--radius-lg); background:var(--surface-control); }
 .schedule-choices .btn { border-color:transparent; background:transparent; color:var(--text-muted); padding-inline:4px; }

@@ -10,7 +10,15 @@ A routine is answered by the model that you chose for its agent, then by the age
 
 ### In Chat
 
-Say what you want in a direct Eva Native chat on the computer running Eva:
+On the computer running Eva, type a request in the main Chat box and press Send.
+
+> Use free web search to summarize the world news for me every morning.
+
+For a recurring request like this, Eva offers **Existing agent** and **New agent**. She compares your words with agent names, roles and routine titles on this computer. If one agent matches best, she selects it for review. If a similar routine appears, **View existing routine** opens it so you can check whether it already does the job.
+
+You can pick a different agent or name a new read-only one. Check the instructions, local time and Eva Native model, then press **Review schedule**. Only **Schedule** or **Create agent and schedule** saves the work. Your chat model and default models stay the same.
+
+Choose **Send as chat** to continue the conversation. If a short English request doesn't open the editor, you can also find it in the **+** menu. For setups that need apps, sign-ins or a separate screen, send the request as chat to Eva Native.
 
 > Set up an agent with its own screen that checks my mail and the news every weekday at 7:30 and writes me five lines.
 

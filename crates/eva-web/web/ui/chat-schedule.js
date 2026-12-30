@@ -7,14 +7,20 @@ import { routineModel } from "./routine-model.js";
 import { weekdays } from "./schedule-days.js";
 import { protectedDraftText } from "./secrets.js";
 
-const repeat = /\b(?:every|each)\s+(day|morning|evening|night|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b|\bdaily\b/i;
+const repeat = /\b(?:every|each)\s+(day|morning|evening|night|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b|\b(?:daily|weekly|on weekdays|weekdays at|on (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s)\b/i;
 
 // Leave questions about routines, changes to saved work and quoted examples
 // to normal Chat. The + menu offers the editor for any other wording.
 export function scheduleIntent(text) {
-  return text.length <= 1600 && !/^[\/@>"'“]|[\n\r\x60]/.test(text) && repeat.test(text)
-    && !/^(?:why|when|where|how|what|do I|does|is|explain|imagine|translate|rewrite)\b|\b(?:example|instead|already|cancel|pause|stop|delete|reschedule|do not|don't|don’t)\b/i.test(text)
-    && /\b(?:summari[sz]e|check|monitor|watch|search|scan|brief|report|collect|look (?:up|for|at)|prepare|gather|schedule|give me|tell me|send me|remind me)\b/i.test(text);
+  text = text.trim();
+  if (text.length > 1600 || /^[\/@>"'“]|[\n\r\x60"“”]/.test(text) || !repeat.test(text)) return false;
+  const question = /^(?:why|when|where|how|what|do I|does|is|are|should|did|can I|could I|explain|imagine|translate|rewrite|I (?:usually|already|check|run|read)|my)\b/i;
+  const example = /\b(?:example|(?:draft|write|generate|build) (?:a |an )?(?:message|email|script|function|test|prompt|cron job|workflow|program))\b/i;
+  const change = /\b(?:instead|already|cancel|pause|stop|delete|reschedule|disable|resume|skip|do not|don't|don’t|never|no longer|just once|only once|today only)\b/i;
+  if (question.test(text) || example.test(text) || change.test(text)) return false;
+  const setup = /\b(?:set up|create|make) (?:a |an )?(?:new )?(?:agent|bot|routine|schedule)\b/i;
+  const action = /\b(?:run|track|summari[sz]e|check|monitor|watch|search|scan|brief|report|collect|look (?:up|for|at)|prepare|gather|schedule|(?:give|tell|send|remind|notify|update|email) me)\b/i;
+  return setup.test(text) || action.test(text);
 }
 
 const button = (text, click, style = "") => el("button", { class:"btn " + style, type:"button", text, on:{ click } });
@@ -37,10 +43,16 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   const time = "08:00";
   const owner = el("select", {}, agents.map(a => option(a.id, a.name || a.id)));
   owner.value = source;
-  const fresh = el("input", { type:"text", value:news ? "News desk" : "", maxLength:64, placeholder:"Agent name" });
+  const taken = new Set(agents.map(a => a.name?.toLowerCase()));
+  let suggestedName = news ? "News desk" : "";
+  for (let n = 2; suggestedName && taken.has(suggestedName.toLowerCase()); n++) suggestedName = "News desk " + n;
+  if (!owner.value && agents.length) owner.selectedIndex = 0;
+  const fresh = el("input", { type:"text", value:suggestedName, maxLength:64, placeholder:"Agent name" });
   const saved = button("Existing agent", () => choose(false));
   const make = button("New agent", () => choose(true));
+  const guidance = el("div", { class:"schedule-guidance" });
   const who = el("div");
+  saved.disabled = !agents.length;
   let isNew, busy = false, model = "";
   function choose(create) {
     isNew = create;
@@ -58,11 +70,11 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   const clock = el("input", { type:"time", value:time });
   const free = el("input", { type:"checkbox", checked:news || /\b(?:web|search|internet|online)\b/i.test(text) });
   const modelField = routineModel({ compact:true, value:model, onChange:value => { model = value; } });
-  const form = el("div", { class:"schedule-fields" },
+  const form = el("div", { class:"schedule-fields" }, guidance,
     el("div", { class:"schedule-choices" }, saved, make),
     el("div", { class:"schedule-time" }, who, field("Routine", name)), field("Instructions", task),
     el("div", { class:"schedule-time" }, field("Repeat", days), field("Local time", clock)),
-    el("div", {}, el("span", { text:"Model for this routine" }), modelField),
+    el("div", {}, el("span", { text:"Eva Native model for this routine" }), modelField),
     el("label", { class:"schedule-web" }, free, el("span", {}, "Use free web search only",
       hint("Search public sources without a paid search service. Model charges may still apply."))));
   const post = data => request("/api/agents/" + encodeURIComponent(source) + "/schedule",
@@ -87,7 +99,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     footer.replaceChildren(...buttons);
   }
   function edit() {
-    show("Who should run this?", form,
+    show(sendOnce ? "Recurring task" : "Schedule a routine", form,
       sendOnce ? button("Send as chat", () => { dialog.close(); sendOnce(); }, "quiet") : button("Cancel", () => dialog.close(), "quiet"),
       button("Review schedule", () => run(review), "primary"));
   }
@@ -146,11 +158,33 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   }
   title.textContent = "Reading the schedule…";
   dialog.showModal();
-  draftCustomRoutine(text).then(({ routine }) => {
+  draftCustomRoutine(text, { suggestOwner:true, freeSearch:free.checked }).then(({ routine, suggestion, cannot }) => {
     if (!dialog.open) return;
+    if (!current()) return dialog.close();
+    const match = agents.find(a => a.id === suggestion?.id);
+    const wantsNew = /\b(?:new (?:bot|agent)|(?:create|make|set up) (?:a bot|an agent))\b/i.test(text);
+    if (match && !wantsNew) {
+      owner.value = match.id;
+      choose(false);
+      const similar = suggestion.routine;
+      const why = similar
+        ? (similar.enabled ? "Already runs “" + similar.name + "”" + (similar.same_time ? " at this time." : ".")
+          : "Has a paused routine called “" + similar.name + "”.")
+        : (suggestion.named ? "You named this agent in your request." : match.role);
+      guidance.append(el("strong", { text:"Use " + (match.name || match.id) + " or create a new agent?" }));
+      if (why) guidance.append(hint(why));
+      if (similar?.id) guidance.append(button("View existing routine", () => {
+        dialog.close();
+        location.hash = "#/routines?routine=" + encodeURIComponent(similar.id);
+      }, "quiet"));
+    } else {
+      if (wantsNew) choose(true);
+      guidance.append(el("strong", { text:agents.length ? "Use an existing agent or create one for this task?" : "Create an agent for this task?" }),
+        hint("New agents start with read-only access. You can review the schedule before saving."));
+    }
     const schedule = routine?.schedule || {};
     const day = schedule.kind === "weekly" ? schedule.on : schedule.kind;
-    const supported = schedule.time && [...days.options].some(o => o.value === day);
+    const supported = !cannot && schedule.time && [...days.options].some(o => o.value === day);
     if (!supported) clock.value = "";
     if (supported) {
       days.value = day;
@@ -159,8 +193,8 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     if (!news && routine?.name) name.value = routine.name;
     if (news && clock.value >= "12:00") name.value = "News briefing";
     edit();
-    if (!supported) status.textContent = "Choose a day and time. More schedules are available in Routines.";
-    saved.focus();
+    if (!supported) status.textContent = "Check the repeat setting and choose a time. More schedules are available in Routines.";
+    (isNew ? make : saved).focus();
   }, () => {
     if (!dialog.open) return;
     edit();

@@ -355,15 +355,15 @@ The Coding Sessions view (`#/sessions`) lists active and recent coding sessions 
 
 ### From Chat
 
-On the computer running Eva, try “Use free web search to summarize important world news every morning.” In Classic or Native Chat, **Review schedule** opens a draft. You can also use **+ → Schedule a routine…** for any wording. The shortcut recognizes simple recurring requests in English. For other schedules, use the Routines page.
+On the computer running Eva, try “Use free web search to summarize important world news every morning.” Press Send in a direct local chat. Eva suggests a matching agent when there is a clear choice. If you see a similar routine, **View existing routine** opens it. You can also use **+ → Schedule a routine…** for any wording. The shortcut recognizes simple recurring requests in English. For other schedules, use the Routines page.
 
 Choose an existing agent or name a new read-only one. Check the instructions, time on this computer and model. The default follows the agent’s model choices, including an eligible Native preset and its worker. A pinned model handles this routine alone. A new agent also uses that selection in its chats. Choosing an existing agent leaves its settings alone. **Send as chat** sends the original message once without saving a schedule.
 
-![Choosing a new agent, time and model for a morning briefing](images/schedule-from-chat.png)
+![Chat suggests an agent and links to a similar morning briefing](images/schedule-from-chat.png)
 
 **Use free web search only** limits the routine to public search sources that need no API key and direct page reads. It can only search the web and read public pages. It receives the task and agent instructions without shared memory, files, apps or the previous answer. Leave private details out of the instructions. The model itself may cost money. A new agent created with this option has internet access in its own chats, which use your usual web settings. Eva checks for public results and checks any links in the answer against this run’s sources. If the check still fails after a reminder, Eva reports the failure in Routines. A matching link does not prove a claim is true.
 
-Review the next date and confirm. Eva saves the agent and schedule together. Keep Eva running and open **Routines** to see results, pause or run it now.
+Press **Review schedule**, check the next date and confirm. Eva saves the agent and schedule together. Keep Eva running and open **Routines** to see results, pause or run it now.
 
 The Routines view manages scheduled read-only tasks Eva runs for you (see [Routines](routines.md)).
 

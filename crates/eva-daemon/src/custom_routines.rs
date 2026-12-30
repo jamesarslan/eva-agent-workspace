@@ -3727,6 +3727,11 @@ async fn api_list(State(st): State<CustomRoutinesState>, headers: HeaderMap) -> 
 
 #[derive(Deserialize)]
 struct DraftInput {
+    // Only the local Chat composer requests a bot suggestion.
+    #[serde(default)]
+    suggest_owner: bool,
+    #[serde(default)]
+    free_search: bool,
     #[serde(default)]
     text: String,
     #[serde(default)]
@@ -3819,7 +3824,13 @@ async fn api_draft(
             },
             loader.as_deref(),
         ));
-        draft
+        let mut response = json!(draft);
+        if body.suggest_owner {
+            response["suggestion"] = json!(crate::agent_spaces::schedule::suggest(
+                &db, &body.text, &draft.routine.schedule, body.free_search,
+            ));
+        }
+        response
     })
     .await;
     match res {
@@ -6359,6 +6370,8 @@ mod tests {
             State(st.clone()),
             HeaderMap::new(),
             Json(DraftInput {
+                suggest_owner: false,
+                free_search: false,
                 text: "Every morning at 8, tell me what is on my todo list in ~/notes".into(),
                 agent: None,
                 plugins: None,
