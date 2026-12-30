@@ -8,6 +8,7 @@ import { reviewSuggestions, discardSuggestions, isNote, listSuggestions } from "
 import { request, fetchProjects, fetchLocalPlugins, fetchModelConnections, currentSessionRevision } from "./api.js";
 import { avatar, avatars, colors, styles } from "./companions.js";
 import { agentModelFields, engineLabel, localTaskModels } from "./agent-model.js";
+import { openNativePresets } from "./native-presets.js";
 import { byAttention } from "./agent-life.js";
 import { screenPane, screensHere } from "./agent-screen.js";
 import { screenSetup } from "./screen-setup.js";
@@ -884,7 +885,12 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
       actions.append(action("Restore",()=>archiveAgent(dot,p,done),"primary"));
     } else {
       if (dot.enabled) actions.append(action(skill?"Review skill":"Chat",()=>skill ? editor(dot) : onChat(dot,p),"primary",skill?"packs":"chat"));
-      if (!skill) actions.append(action("Edit",()=>editor(dot)));
+      if (!skill) {
+        actions.append(action("Edit",()=>editor(dot)));
+        actions.append(action("Native preset",()=>openNativePresets(null, {
+          id:dot.id, name:dot.name, explicit:!!o.model?.engine
+        }),"quiet"));
+      }
       if (dot.enabled && o.screen!=="off" && screensHere) actions.append(action("Screen",()=>openScreen(dot,p),"","computer"));
       if (!skill) actions.append(copyAction(dot));
       if (p?.custom) actions.append(action("Archive",()=>archiveAgent(dot,p,done),"quiet"));

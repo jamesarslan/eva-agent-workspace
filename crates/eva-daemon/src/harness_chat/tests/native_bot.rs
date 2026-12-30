@@ -106,6 +106,9 @@ fn bot_routes_specialists_and_rejects_an_unreviewed_change() {
         activity::run_turn_recorded(&cfg, db, "eva", "", "tg:777", "Review the draft", &crate::router::no_progress, &rec)
     };
     let mut stale = eva_helpers::presets::selected(&db.data_dir(), None).unwrap().unwrap();
+    update(&db.data_dir(), Change::Clear, |_| Ok(())).unwrap();
+    update(&db.data_dir(), Change::Pin { agent: "eva".into(), name: "daily".into() }, |_| Ok(())).unwrap();
+    assert!(eva_helpers::presets::selected(&db.data_dir(), None).unwrap().is_none());
     stale.routes.clear();
     db.reviewed_native_preset = Some(Some(stale));
     assert!(matches!(send(&db), Err(why) if why.contains("preset changed")));
@@ -114,6 +117,7 @@ fn bot_routes_specialists_and_rejects_an_unreviewed_change() {
     assert!(send(&db).is_ok());
     let log = requests.lock().unwrap();
     assert_eq!(log[1]["model"], "first");
+    assert!(log[1]["max_tokens"].as_u64().is_some_and(|n| n > 0 && n <= 2048));
     assert!(log[1]["messages"].to_string().contains("Independently check"));
     assert_eq!(log[2]["model"], "lead");
     let _ = std::fs::remove_dir_all(&dir);

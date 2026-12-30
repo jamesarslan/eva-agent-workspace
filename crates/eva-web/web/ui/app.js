@@ -2879,7 +2879,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       chatSendIssue: state.chatSendIssue,
       chatUnsent: Boolean(state.chatSendIssue) && state.chatSendIssue === state.unsentMessage?.issue,
       onAnswerWithDefault: state.chatConnection || state.agentSettings[state.chatDotId]?.options.model.engine ? null : answerWithDefault,
-      chatAccounts: state.chatAccounts,
+      chatAccounts: agentChatAccounts(),
       chatNativeTools: destination.agent === "harness" && healthHasFeature("native_tool_scope"),
       chatProjectTools: destination.projectTools,
       chatProjectPolicy: destination.projectPolicy,
@@ -5494,6 +5494,14 @@ function stopChatStream({ notify = true } = {}) {
     stopChat(dotId, threadId).catch(() => {});
   }
   state.chatAnswer?.controller.abort();
+}
+
+// Resolve on every agent switch, even when the accounts report is cached.
+function agentChatAccounts() {
+  const report = state.chatAccounts;
+  const pin = report?.agent_native_presets?.[state.chatDotId];
+  return pin?.primary && !state.agentSettings[state.chatDotId]?.options?.model?.engine
+    ? { ...report, active_native_preset: pin } : report;
 }
 
 async function loadChatAccounts() {
@@ -9328,7 +9336,7 @@ function defaultOmpModel() {
 function defaultNativeLane(space) {
   const own = space?.options?.model;
   if (own?.engine === "harness" && !own.profile && own.model?.startsWith("lane:")) return own.model;
-  const primary = state.chatAccounts?.active_native_preset?.primary;
+  const primary = agentChatAccounts()?.active_native_preset?.primary;
   if (!own?.engine && primary) return "lane:" + primary;
   const chat = state.chatAccounts?.active_summary?.chat;
   if (chat?.engine === "harness" && !chat.account_id && chat.ready !== false && chat.preset?.startsWith("lane:")) return chat.preset;
@@ -9475,7 +9483,7 @@ function chatDestination() {
   // a change of preset is reviewed just like a change in the model picker.
   const automatic = agent === "harness" && !profile && !state.chatConnection &&
     !space?.options?.model?.engine && !selector.startsWith("lane:");
-  const preset = automatic ? state.chatAccounts?.active_native_preset : null;
+  const preset = automatic ? agentChatAccounts()?.active_native_preset : null;
   const nativeReview = automatic ? JSON.stringify(preset || null) : undefined;
   const target = modelTarget(agent, selector) || (preset?.primary ? "lane:" + preset.primary : "");
   const sameAccount = m => m?.route_engine === agent && (m.route_profile || "") === profile;

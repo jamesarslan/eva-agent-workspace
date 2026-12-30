@@ -10,10 +10,11 @@ const button = (text, click, style = "") =>
 const hint = text => el("p", { class: "row-meta", text });
 const laneName = ({ id, label }) => label && label !== id ? label + " · " + id : id;
 
-export function openNativePresets(onSelection) {
-  const ui = libraryDialog("Native presets");
+export function openNativePresets(onSelection, agent = null) {
+  const ui = libraryDialog(agent ? "Native preset · " + agent.name : "Native presets");
   const scope = el("p", { text: "Native chats, work sessions, bots and routines share this default with the CLI. Pinned models stay in place." });
   const workers = hint("Eva can assign independent questions to read-only workers. By default they use the main model.");
+  if (agent) scope.textContent = "Applies to this agent’s automatic Native chats and routines. Explicit model choices take priority. Your default stays the same.";
   let data;
 
   function change(operation, message, focus) {
@@ -86,9 +87,12 @@ export function openNativePresets(onSelection) {
 
   function show(focus) {
     const { active, presets, lanes } = data;
-    onSelection(presets.find(p => p.name === active) || null);
+    const pinned = agent && data.pins?.[agent.id];
+    if (!agent) onSelection(presets.find(p => p.name === active) || null);
     if (!presets.length && lanes.length) return create();
-    const current = el("strong", { text: "Default · " + (active || "Automatic") });
+    const current = el("strong", { text: agent
+      ? (pinned ? "Pinned · " + pinned : "Following default · " + (active || "Automatic"))
+      : "Default · " + (active || "Automatic") });
     ui.body.replaceChildren(scope, workers, current);
     ui.status.textContent = "";
     ui.actions.replaceChildren();
@@ -96,7 +100,7 @@ export function openNativePresets(onSelection) {
     if (!presets.length) return;
 
     const picker = el("select", { name: "preset" }, presets.map(({ name }) => el("option", { value: name, text: name })));
-    picker.value = focus || active || presets[0].name;
+    picker.value = focus || pinned || active || presets[0].name;
     const details = el("div", { class: "library-name" });
     ui.body.append(libraryField("Saved preset", picker), details);
     const review = () => {
@@ -112,10 +116,24 @@ export function openNativePresets(onSelection) {
       ui.status.textContent = "";
       ui.actions.replaceChildren();
       if (lanes.length) ui.actions.append(button("New preset", () => create(name)));
+      if (agent) {
+        if (pinned) ui.actions.append(button("Unpin", () =>
+          change({ action: "unpin", agent: agent.id }, "This agent now follows the default.", name)));
+        if (name !== pinned) {
+          if (agent.explicit) details.append(hint("Choose Automatic in Edit → Models and save before pinning."));
+          else if (lookup(primary) && (!worker || lookup(worker)) && Object.values(routes).every(lookup)) {
+            ui.actions.append(button(pinned ? "Replace pin" : "Pin to agent", () =>
+              change({ action: "pin", agent: agent.id, name }, "Pinned “" + name + "” to " + agent.name + ".", name), "primary"));
+          }
+        }
+        return;
+      }
       if (name === active) {
         ui.actions.append(button("Clear default", () => change({ action: "clear" }, "Native will choose automatically.", name)));
       } else {
-        ui.actions.append(button("Remove", () => remove(name), "quiet danger"));
+        const used = Object.values(data.pins || {}).filter(pin => pin === name).length;
+        if (used) details.append(hint("Pinned to " + used + (used === 1 ? " agent" : " agents") + ". Unpin in Agents before removing."));
+        else ui.actions.append(button("Remove", () => remove(name), "quiet danger"));
         if (lookup(primary) && (!worker || lookup(worker)) && Object.values(routes).every(lookup)) ui.actions.append(button("Use as default",
           () => change({ action: "use", name }, "Default updated."), "primary"));
       }

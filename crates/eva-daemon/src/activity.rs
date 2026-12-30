@@ -1061,7 +1061,7 @@ pub fn run_turn_recorded_with_options(
         && db.model_routes.is_none()
         && (opts.route.is_some() || matches!(crate::local::checked_provider_default(db, "eva"), Ok(None)))
     {
-        assignment.native_preset = eva_helpers::presets::selected(&db.data_dir(), None)
+        assignment.native_preset = eva_helpers::presets::for_agent(&db.data_dir(), dot_id)
             .inspect_err(|why| rec.finish_failed(why))?;
     }
     let db = match assignment.claim_turn_with_model(
