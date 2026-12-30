@@ -877,7 +877,7 @@ fn turns(
         if let (Some(probe), Some(evidence)) = (probe, report.verification.as_mut()) {
             watched(progress.note("Checking behavior in a fresh offline copy."))?;
             run.ctrlc.begin_turn();
-            let measured = probe.check(run, evidence);
+            let measured = probe.check(run, evidence, check.is_some());
             run.ctrlc.end_turn();
             if run.ctrlc.cancel.is_stopped() {
                 turn.stop_reason = StopReason::Cancelled;

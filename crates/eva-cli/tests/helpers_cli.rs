@@ -143,8 +143,12 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
             "function": {"name": "read_file", "arguments": json!({"path":"entry.txt"}).to_string()}
         });
         json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
-    } else if !has_tool_result && user_text == "Run the fixture command" {
-        let line = "printf done > result.txt && ! cat ../outside.txt";
+    } else if !has_tool_result && matches!(user_text, "Run the fixture command" | "Build a large artifact") {
+        let line = if user_text == "Build a large artifact" {
+            "dd if=spec.md of=large.tmp bs=1 count=1 seek=134217728"
+        } else {
+            "printf done > result.txt && ! cat ../outside.txt"
+        };
         let call = json!({
             "index": 0, "id": "test-command", "type": "function",
             "function": {"name": "run_command", "arguments": json!({"program":"sh", "args":["-c", line]}).to_string()}
@@ -786,4 +790,11 @@ fn independent_test_is_frozen_before_edits_and_never_touches_the_real_project() 
     assert_eq!(report["verification"]["after"], json!(["mismatch"]));
     assert_eq!(report["checks"][0]["passed"], true);
     assert_eq!(tests.requests().len(), 5);
+
+    let (ok, out, err) = place.cli(&[&args[..], &["--check", "test -s large.tmp", "Build a large artifact"]].concat());
+    assert!(ok, "{out} {err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["verification"]["after"], json!(["inconclusive"]));
+    assert!(report["verification"]["detail"].as_str().unwrap().contains("128 MiB"));
+    assert_eq!(report["checks"][0]["passed"], true);
 }

@@ -1090,7 +1090,9 @@ A pass both times cannot show that. A skipped test, setup error or unclear
 output gives no verdict. A mismatch after an edit gives the primary one
 chance to investigate with up to eight remaining steps. If you also
 supply `--check`, your command decides the exit code and repair rounds.
-Eva still reports the generated result separately. Without your own check,
+Eva still reports the generated result separately. If a build pushes the project
+over the copy limit, the generated test is inconclusive and your command still
+runs in its sandbox. Without your own check,
 an unresolved post-edit mismatch returns exit code 6, even after an
 inconclusive retest.
 Read the reported observation before trusting a generated test.

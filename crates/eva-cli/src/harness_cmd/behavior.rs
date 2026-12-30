@@ -217,7 +217,7 @@ impl Probe {
             evidence.detail = "Discarded the test because it passed in an empty folder.".into();
             return Ok(None);
         }
-        evidence.before = Some(probe.measure(run.harness.workspace(), cancel)?.0);
+        evidence.before = Some(probe.measure(run.harness.workspace(), cancel, false)?.0);
         evidence.detail = "Waiting for a completed implementation.".into();
         Ok(Some(probe))
     }
@@ -239,15 +239,33 @@ impl Probe {
         &self,
         workspace: &Workspace,
         cancel: &AtomicBool,
+        owner_check_pending: bool,
     ) -> Result<(ResultKind, String), Failure> {
-        let (_temp, folder) = disposable_copy(workspace).map_err(|e| bad(&e.to_string()))?;
+        let (_temp, folder) = match disposable_copy(workspace) {
+            Ok(copy) => copy,
+            // A build can push a valid project over just the verifier's copy limit.
+            // The owner's command still runs through its own sandbox checks.
+            Err(e) if owner_check_pending && e.kind() == io::ErrorKind::FileTooLarge => {
+                return Ok((ResultKind::Inconclusive, e.to_string()));
+            }
+            Err(e) => return Err(bad(&e.to_string())),
+        };
         let round = Check::trial(&self.script, self.python, &folder, self.timeout, cancel)?
             .ok_or_else(|| Failure::new(EXIT_STOPPED, "Verification stopped."))?;
         Ok(interpret(&round))
     }
 
-    pub fn check(&self, run: &PlainRun, evidence: &mut Evidence) -> Result<(), Failure> {
-        let (kind, detail) = self.measure(run.harness.workspace(), run.ctrlc.cancel.flag())?;
+    pub fn check(
+        &self,
+        run: &PlainRun,
+        evidence: &mut Evidence,
+        owner_check_pending: bool,
+    ) -> Result<(), Failure> {
+        let (kind, detail) = self.measure(
+            run.harness.workspace(),
+            run.ctrlc.cancel.flag(),
+            owner_check_pending,
+        )?;
         if kind == ResultKind::Pass && evidence.before != Some(ResultKind::Mismatch) {
             evidence.detail = match evidence.before {
                 Some(ResultKind::Pass) => {
@@ -326,9 +344,13 @@ fn disposable_copy(workspace: &Workspace) -> io::Result<(tempfile::TempDir, Work
             } else if kind.is_file() {
                 let file = src.open(&rel)?.into_std();
                 let meta = file.metadata()?;
-                if !meta.is_file() || meta.len() > remaining {
-                    return Err(io::Error::other(
-                        "Independent tests need a project under 128 MB.",
+                if !meta.is_file() {
+                    return Err(io::Error::other("The project changed during verification."));
+                }
+                if meta.len() > remaining {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "The project exceeds the 128 MiB limit for independent tests.",
                     ));
                 }
                 let mut out = fs::File::create_new(dest)?;
