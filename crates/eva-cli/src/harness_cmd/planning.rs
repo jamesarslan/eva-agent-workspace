@@ -160,11 +160,19 @@ impl Choice {
         (Self::FallbackSolo, None)
     }
 
-    fn notice(self) -> &'static str {
+    fn notice(self, reply: &eva_harness::ModelReply) -> &'static str {
         match self {
             Self::Solo => "The primary chose to work alone.",
             Self::Plan => "The primary chose a read-only plan before starting.",
-            Self::FallbackSolo => "No clear planning decision. Continuing without a worker.",
+            // Blocked or cancelled requests stop before this point. Never echo
+            // model text, tool arguments or a provider's custom finish reason.
+            Self::FallbackSolo => match (&reply.finish_reason, reply.tool_calls.is_empty()) {
+                (FinishReason::Length, _) => "The planning reply hit its length limit. Continuing without a worker.",
+                (FinishReason::ToolCalls, _) | (_, false) => "The planning reply requested a tool. Continuing without a worker.",
+                (FinishReason::Stop, _) if reply.content.trim().is_empty() => "The planning reply was empty. Continuing without a worker.",
+                (FinishReason::Stop, _) => "The planning reply did not match a valid choice. Continuing without a worker.",
+                _ => "The planning reply ended unexpectedly. Continuing without a worker.",
+            },
         }
     }
 }
@@ -196,7 +204,7 @@ impl Planner {
             return Ok((None, String::new(), 0));
         }
         let (choice, focus) = Choice::from_reply(&reply);
-        emit(&HarnessEvent::Warning { message: choice.notice().into() });
+        emit(&HarnessEvent::Warning { message: choice.notice(&reply).into() });
         if choice != Choice::Plan || cancel.load(Ordering::Relaxed) {
             return Ok((Some(choice), String::new(), 1));
         }

@@ -132,6 +132,8 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
             text if text.starts_with("Check the boundary") => ("PLAN CONTRACT", "stop"),
             "Extra directions" => ("PLAN IMPACT\nRun a command", "stop"),
             "Partial route" => ("PLAN", "length"),
+            "Empty route" => ("  ", "stop"),
+            "Unknown ending" => ("PLAN", "custom_end"),
             "Blocked route" => ("PLAN", "content_filter"),
             "Explain the file" => ("solo\n", "stop"),
             _ => ("PLAN and do something else", "stop"),
@@ -484,7 +486,13 @@ fn auto_plan_never_executes_tools_from_the_decision_reply() {
     std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
     assert!(place.cli(&["level", "balanced"]).0);
     assert!(place.cli(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]).0);
-    for task in ["Unexpected tool", "Partial route", "Extra directions"] {
+    for (task, reason) in [
+        ("Unexpected tool", "requested a tool"),
+        ("Partial route", "hit its length limit"),
+        ("Extra directions", "did not match a valid choice"),
+        ("Empty route", "was empty"),
+        ("Unknown ending", "ended unexpectedly"),
+    ] {
         let (ok, out, err) = place.cli(&[
             "run", "--preset", "coding", "--auto-plan", "--max-steps", "4", "--json",
             "--ask", "everything", "--allow", "files", task,
@@ -492,6 +500,8 @@ fn auto_plan_never_executes_tools_from_the_decision_reply() {
         assert!(ok, "{out} {err}");
         let result: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(result["planning_decision"], "fallback_solo");
+        assert!(err.contains(&format!("The planning reply {reason}. Continuing without a worker.")), "{err}");
+        assert!(!["unsafe.txt", "Run a command", "custom_end"].iter().any(|s| err.contains(s)), "{err}");
         assert_eq!(result["steps"], 2);
         assert_eq!(result["tool_calls"], 0);
         assert_eq!(result["helpers_started"], 0);
@@ -506,6 +516,7 @@ fn auto_plan_never_executes_tools_from_the_decision_reply() {
     assert_eq!(primary.requests().len(), before + 1);
     assert!(worker.requests().is_empty());
     assert!(out.contains("safety check") || err.contains("safety check"), "{out} {err}");
+    assert!(!err.contains("Continuing without a worker."), "{err}");
     // At the minimum budget there is room for a decision, one inspection,
     // a final tool-free report and one implementation reply.
     std::fs::write(place.at("demo-repo/entry.txt"), "Local evidence").unwrap();
