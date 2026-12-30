@@ -9,7 +9,7 @@
   const button = label => [...document.querySelectorAll("dialog[open].local-task-agent button,.menu-item")]
     .find(el => el.textContent.trim() === label);
   const real = window.fetch, posted = [];
-  let sent, sends = 0, created = false, firstLoad = true, confirmed = false;
+  let moved = false, sent, sends = 0, created = false, firstLoad = true, confirmed = false;
   const id = "agent-handoff";
   const lane = {kind:"lane",engine:"harness",provider_label:"Local server",model_label:"Desk",category:"local",
     selector:"lane:desk",ready:true,can_use_in_chat:true};
@@ -20,7 +20,7 @@
     const u = new URL(input?.url || input, location.href);
     if (u.pathname === "/api/local/model-menu") return menuKit.answer({accounts:[
       menuKit.account("desk","Computer",["harness","Eva Native"],
-        [menuKit.row("desk","Desk",{engine:"harness",model:choice.selector,profile:account})], {local:true})]}, u, init);
+        [menuKit.row("desk","Desk",{engine:"harness",model:choice.selector,profile:account})], {local:!moved})]}, u, init);
     if (u.pathname === "/api/local/model-connections") {
       const catalog = [{...lane,category:"cloud",selector:"lane:remote",model_label:"Cloud"},
         {...lane,ready:false,selector:"lane:disabled",model_label:"Disabled"}];
@@ -40,7 +40,7 @@
       const data = await (await real(input,init)).json();
       const model = posted.at(-1).local_task_model;
       data.dots.push({id,name:"Handoff",enabled:true,capability:"read_only"});
-      data.agent_settings[id] = {revision:1,custom:true,options:{model:confirmed ? model : {},workers:4,tools:null}};
+      data.agent_settings[id] = {revision:1,custom:true,options:{model:confirmed ? model : {},local_model_only:true,workers:4,tools:null}};
       return Response.json(data);
     }
     if (init.method === "POST" && /\/(chat\/(routed\/)?stream|threads|work-sessions)$/.test(u.pathname)) {
@@ -95,6 +95,14 @@
   expect(!sends && !q("dialog[open].local-task-agent"), "sent the draft or left the dialog open");
   await wait(() => menuKit.shown("chat-model-picker").includes("Desk") && q("#chat-send-btn")?.disabled === false, "local model must be usable");
   const text = q("#chat-input").value;
+  // The account or lane ID remains the same. A refresh reports a new, hosted destination.
+  moved = true;
+  q("#chat-send-btn").click();
+  await wait(() => document.body.textContent.includes("verify this model is local"), "missing locality warning");
+  expect(!sends && q("#chat-input").value === text, "sent to a hosted model or lost the draft");
+  moved = false;
+  await loadMenu({force:true});
+  await wait(() => q("#chat-send-btn")?.disabled === false, "local model must recover");
   q(".ref-row .ref-remove").click();
   expect(!q("#chat-input").value.includes("Morning check-in"), "could not remove reference");
   const input = q("#chat-input");

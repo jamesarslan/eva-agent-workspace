@@ -114,6 +114,10 @@ pub(crate) struct Options {
     style: Style,
     pub project: String,
     pub(crate) model: Model,
+    /// This model was chosen under a local-only promise. A server may move
+    /// without its saved ID changing, so recheck the resolved address on use.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    local_model_only: bool,
     fallbacks: Vec<Model>,
     worker_model: Model,
     context_window: usize,
@@ -180,6 +184,7 @@ impl Default for Options {
             style: Style::Default,
             project: String::new(),
             model: Model::default(),
+            local_model_only: false,
             fallbacks: Vec::new(),
             worker_model: Model::default(),
             context_window: 0,
@@ -552,7 +557,7 @@ fn create_id(name: &str) -> String {
     format!("agent-{id}")
 }
 
-fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
+fn apply(db: &EvaDb, mut edit: Edit) -> Result<String, String> {
     validate(db, &edit)?;
     if let Some(book) = &edit.memory {
         book.check(db)?;
@@ -591,7 +596,15 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
         return Err("Only your own saved agents can be archived.".into());
     }
     require_idle(&t, &id)?;
+    // Older editors may omit the flag. Keep it until the owner actually
+    // replaces the model. Changing only its effort leaves the same selection.
+    if let Some(prior) = current.as_ref() {
+        edit.options.local_model_only = prior.options.requires_local(&edit.options.model);
+    }
     let opts = &edit.options;
+    if opts.local_model_only && (!opts.fallbacks.is_empty() || opts.worker_model != Model::default()) {
+        return Err("Choose a different main model before adding a backup or worker.".into());
+    }
     let cap = if custom {
         if edit.read_only {
             "read_only"

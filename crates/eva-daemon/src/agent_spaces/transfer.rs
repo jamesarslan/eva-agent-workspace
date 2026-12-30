@@ -31,6 +31,7 @@ impl ModelChoices {
     }
 
     fn put_into(self, options: &mut Options) {
+        options.local_model_only = options.requires_local(&self.main);
         options.model = self.main;
         options.fallbacks = self.backups;
         options.worker_model = self.helper;

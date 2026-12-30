@@ -130,6 +130,7 @@ export function activeRoutes(o,agent,profile,selector,report) {
 export function agentModelFields(options,report) {
   const sources = catalogChoices(report).filter(c=>explicitNative(c.model));
   const alternatives = stack();
+  const localPin = options.local_model_only && options.model;
   options.fallbacks ||= [];
   options.worker_model ||= {};
   const picked = m=>sources.findIndex(c=>matchesModel(m,c.model));
@@ -181,6 +182,10 @@ export function agentModelFields(options,report) {
     });
     alternatives.append(field("Working context in tokens",context,
       "Leave blank for Eva to find the size. For your own server, Eva starts with 32,768 tokens if the size is unknown. If your server quietly cuts off long requests, enter the size you loaded. A smaller limit that Eva finds takes priority."));
+    if (localPin && matchesModel(localPin, options.model)) {
+      alternatives.append(sub("Eva will use this model only while it stays local. Choose a different main model to add backups or a separate worker."));
+      return;
+    }
     alternatives.append(head("Backup models"),sub("For direct chats on this computer. If a model fails before answering or using a tool, Eva tries the next one in order."));
     const used=[options.model,...backups];
     for (const [i,entry] of backups.entries()) {

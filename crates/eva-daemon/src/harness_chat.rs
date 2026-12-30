@@ -4297,6 +4297,13 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     } else {
         lanes.retain(|lane| !crate::agent_profiles::lent::changed(db, lane));
     }
+    // A named model or a chat account can bypass the agent’s automatic
+    // lineup. Verify the destination after routing, before sending any text.
+    if db.chat_sign_in().is_none() {
+        crate::agent_spaces::routes::check_local_model(
+            db.agent.as_ref(), extras.chat_model.as_deref(), db.chat_bridge(), &lanes,
+        )?;
+    }
     crate::local::menu::called::name_lanes(db, &mut lanes);
     // An explicit choice, editable turn or delegated task must never be
     // replayed via a CLI or a provider the user did not select.
@@ -5948,6 +5955,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         "" => crate::agent_spaces::routes::without_chat(cfg, db, prefs.as_ref())?,
         chosen => crate::work_sessions::chosen_lanes(cfg, db, chosen)?,
     };
+    crate::agent_spaces::routes::check_local_model(prefs.as_ref(), Some(model), None, &lanes)?;
     let pinned = !model.is_empty()
         || prefs.as_ref().is_some_and(|p| p.has_own_model())
         || !matches!(crate::local::checked_provider_default(db, "eva"), Ok(None));

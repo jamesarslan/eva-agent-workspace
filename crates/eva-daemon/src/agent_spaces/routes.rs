@@ -53,6 +53,50 @@ impl Model {
     }
 }
 
+impl Options {
+    pub(super) fn requires_local(&self, model: &Model) -> bool {
+        self.local_model_only
+            && self.model.engine == model.engine
+            && self.model.profile == model.profile
+            && self.model.model == model.model
+    }
+}
+
+// A relay runs on loopback even when the account behind it is hosted. Use
+// its pinned service address. Without a relay, inspect the actual resolved lane.
+const MOVED: &str = "This agent’s model is no longer local. Check its address or choose another model.";
+
+pub(crate) fn check_local_model(
+    prefs: Option<&super::Preferences>,
+    selector: Option<&str>,
+    bridge: Option<&Bridge>,
+    lanes: &[Lane],
+) -> Result<(), String> {
+    let Some(p) = prefs.filter(|p| p.options.local_model_only) else { return Ok(()) };
+    let saved = &p.options.model;
+    if let Some(bridge) = bridge {
+        // The person can explicitly choose a different account in Chat.
+        if bridge.id() != saved.profile {
+            return Ok(());
+        }
+        if !crate::model_catalog::address_place(&bridge.service()).is_local() {
+            return Err(MOVED.into());
+        }
+    } else if let Some(chosen) = selector.and_then(|s| s.strip_prefix("lane:")) {
+        // Both the explicit choice and the resolved ID must differ. A change
+        // of effort or a routine's short name for an account still counts.
+        let id = saved.model.strip_prefix("lane:").or_else(|| saved.profile.strip_prefix("shared:"));
+        let selected = chosen.split(':').next();
+        if selected != id && matches!(lanes, [lane] if Some(lane.id.as_str()) != id && lane.id != saved.profile) {
+            return Ok(());
+        }
+    }
+    if lanes.len() != 1 || crate::model_catalog::classify_lane(&lanes[0]).0 != crate::model_catalog::CATEGORY_LOCAL {
+        return Err(MOVED.into());
+    }
+    Ok(())
+}
+
 impl super::Preferences {
     pub(crate) fn has_own_model(&self) -> bool {
         self.options.model != Model::default()
@@ -104,7 +148,8 @@ pub(crate) fn own(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences
         Err(gone) => return Some(Err(gone.into())),
     };
     let backups = options.fallbacks.iter().filter_map(|m| find(m)?.ok());
-    Some(Ok(std::iter::once(main).chain(backups).collect()))
+    let lanes = std::iter::once(main).chain(backups).collect::<Vec<_>>();
+    Some(check_local_model(prefs, None, None, &lanes).map(|_| lanes))
 }
 
 /// The models that answer without a chat around it, such as in a routine: the agent's own, or

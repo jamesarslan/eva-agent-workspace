@@ -57,6 +57,7 @@ pub(super) fn new_agent(
         memory: None,
         options: Options {
             model,
+            local_model_only: true,
             style: Style::Concise,
             avatar: "owl".into(),
             tools: Some(NativeScope {
@@ -107,6 +108,7 @@ enabled = true
         let id = apply(&db, new_agent(&cfg, &db, raw.clone()).unwrap()).unwrap();
         let saved = load(&db, &id).unwrap().unwrap();
         let opts = &saved.options;
+        assert!(opts.local_model_only);
         assert!(opts.fallbacks.is_empty() && opts.worker_model == Model::default());
         assert!(!opts.shared_memory && !opts.recall && !opts.internet && opts.disable_learning);
         assert!(opts
@@ -117,6 +119,41 @@ enabled = true
         let models = routes::without_chat(&cfg, &db, Some(&saved)).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "desk");
+        routes::check_local_model(Some(&saved), Some("lane:desk"), None, &models).unwrap();
+
+        // Renaming the agent with an older client cannot drop the local requirement.
+        let mut edit = new_agent(&cfg, &db, raw.clone()).unwrap();
+        edit.id = id.clone();
+        edit.name = "Next steps".into();
+        edit.revision = saved.revision;
+        edit.options.local_model_only = false;
+        apply(&db, edit).unwrap();
+        let saved = load(&db, &id).unwrap().unwrap();
+        assert!(saved.options.local_model_only);
+
+        // A server can be replaced without changing the model ID or agent revision.
+        // Chat names a lane directly while automations resolve the agent's own lineup.
+        let mut moved = cfg.clone();
+        moved
+            .lanes
+            .iter_mut()
+            .find(|l| l.id == "desk")
+            .unwrap()
+            .base_url = "https://example.com/v1".into();
+        assert!(routes::without_chat(&moved, &db, Some(&saved)).is_err());
+        let hosted = local::named_native_lane(&moved, &db, "lane:desk").unwrap();
+        for choice in ["lane:desk", "lane:desk:high"] {
+            assert!(routes::check_local_model(
+                Some(&saved),
+                Some(choice),
+                None,
+                std::slice::from_ref(&hosted),
+            )
+            .is_err());
+        }
+        let other = local::named_native_lane(&cfg, &db, "lane:hosted").unwrap();
+        routes::check_local_model(Some(&saved), Some("lane:hosted"), None, &[other]).unwrap();
+
         let empty: EvaConfig = toml::from_str("").unwrap();
         assert!(routes::without_chat(&empty, &db, Some(&saved)).is_err());
 

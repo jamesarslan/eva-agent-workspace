@@ -88,6 +88,7 @@ fn every_choice(style: Style, screen: Screen, computers: OtherComputers) -> Opti
         style,
         project: "p_demo".into(),
         model: model(),
+        local_model_only: true,
         fallbacks: vec![model()],
         worker_model: model(),
         context_window: 32_000,

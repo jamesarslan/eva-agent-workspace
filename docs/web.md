@@ -129,7 +129,7 @@ In **Chat** on the computer running Eva, open **…** beside a conversation and 
 
 To use the conversation, check **Use … in the first draft** and choose **Create agent**. Check the chat name and model in the draft. Remove the mention with **×** or edit the request before you send. Only sending the mention gives the model the [short excerpt](#use-another-chat-in-a-message). The saved task includes no chat history.
 
-The new agent starts read-only with one model and no backup. Connected apps, web search, learning from replies, shared memory and chat recall start off. Open **Agents** to change the task or use it again. As with other chats, choosing a different model can send your message and the excerpt to that model.
+The new agent starts read-only with one model and no backup. Eva checks the server address again before sending. If the same model now points outside your computer or local network, Eva stops. Connected apps, web search, learning from replies, shared memory and chat recall start off. Open **Agents** to change the task or use it again. As with other chats, choosing a different model can send your message and the excerpt to that model.
 
 ### Images, PDFs, videos and text files
 

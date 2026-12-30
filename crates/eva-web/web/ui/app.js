@@ -6341,12 +6341,19 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
 
   if ((unread() || !state.agentsKnown || unsettled() || chatDestination().checking) && !(await readsDone())) return;
   // Another window may have let an outside model take over since this page read the menu.
-  if (chatDestination().local) {
+  const before = chatDestination();
+  if (before.local) {
     const place = composerKey(), revision = currentSessionRevision();
-    await loadMenu({ force: true });
+    await Promise.all([loadMenu({ force: true }), before.localPin && loadChatAccounts()]);
     if (state.route.name !== "chat" || place !== composerKey() || revision !== currentSessionRevision() ||
         (!continuing && state.chatDraft.trim() !== original)) return sayUnsent("The draft or destination changed. Review it before sending.");
-    if (!chatDestination().local) renderKeepingFocus();
+    const now = chatDestination();
+    if (!now.local || (before.localPin && !now.localPin)) {
+      renderKeepingFocus();
+      if (now.issue) return announce(now.issue);
+      // A regular chat can still show its existing confirmation below.
+      if (before.localPin || !now.ask) return sayUnsent("The model destination changed. Review it before sending.");
+    }
   }
   if (!continuing && (!sameFiles(files, goodFiles(state.chatFiles)) || edit !== state.chatEdit || retry !== state.chatRetry)) {
     return sayUnsent("The draft or destination changed. Review it before sending.");
@@ -7238,7 +7245,7 @@ const chatMenuHost = {
     const dot = state.dots.find(d => d.id === id);
     // Never seed a draft under the current chat default if the new pin failed to load.
     if (!dot?.enabled || dot.capability !== "read_only" || prefs?.archived || prefs?.revision !== 1 ||
-        !matchesModel(o?.model, model) || o.fallbacks?.length || o.worker_model?.engine ||
+        !o?.local_model_only || !matchesModel(o?.model, model) || o.fallbacks?.length || o.worker_model?.engine ||
         state.needsSignIn) return false;
     startNewChat("", id);
     if (include) {
@@ -9341,7 +9348,8 @@ let menuCame = false;
 watchMenu(() => {
   const came = Boolean(menuView()) && !menuCame;
   menuCame = Boolean(menuView());
-  if (came && state.route.name === "chat" && !state.chatStreaming) renderKeepingFocus();
+  if ((came || state.agentSettings[state.chatDotId]?.options?.local_model_only) &&
+      state.route.name === "chat" && !state.chatStreaming) renderKeepingFocus();
 });
 
 // Whether the chosen model runs on this computer or in its network. OMP does not say where its
@@ -9444,7 +9452,11 @@ function chatDestination() {
     ? directChatAccounts(state.chatAccounts, agent).find((item) => item.id === profile)
     : signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile)));
   // No review when nothing leaves this computer or when the same model answers again.
-  const near = nearModel(agent, profile, target, row, space);
+  const localPin = space?.options?.local_model_only &&
+    matchesModel(space.options.model, {engine:agent,profile,model:target});
+  const near = nearModel(agent, profile, target, row, space) && (!localPin ||
+    (localTaskModels(state.chatAccounts).some(c => matchesModel(c.model, space.options.model)) &&
+      findRow({engine:agent,profile,model:target})?.account?.local !== false));
   const standIn = near ? outsideStandIn(agent, profile, target, selector, space) : null;
   const outsideWorker = near && preset?.worker && preset.worker !== preset.primary &&
     !nearModel(agent, "", "lane:" + preset.worker, null, space) && !screenQuestion &&
@@ -9490,6 +9502,8 @@ function chatDestination() {
     issue = "Could not check OMP models. Refresh or choose another agent.";
   } else if (checking) {
     issue = pendingDefault ? "Checking the default agent and account…" : "Checking this sign-in…";
+  } else if (localPin && !local) {
+    issue = "Couldn’t verify this model is local. Check its address or choose another model.";
   } else if (fresh && (state.harnessData?.assistant_engines || healthHasFeature("agent_profiles")) &&
       (!state.chatAccounts || (!state.harnessData && state.harnessError))) {
     // A failed lookup is not permission to use a host account instead.
@@ -9561,7 +9575,7 @@ function chatDestination() {
     ? activeRoutes(space.options,agent,profile,state.chatNativeModel,state.chatAccounts) : null;
   if (routes) routes.paused = state.pausedAgentRoutes.has(state.chatDotId);
   const agentRouting=Boolean(routes && !routes.paused);
-  return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
+  return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview };
 }
 
