@@ -39,11 +39,16 @@ impl Model {
                     let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list}", list.len());
                     continue;
                 }
-                let Some((_, body)) = request.split_once("\r\n\r\n").filter(|_| request.starts_with("POST /v1/chat/completions ")) else {
+                let Some((_, body)) = request.split_once("\r\n\r\n").filter(|_| request.starts_with("POST ")) else {
                     let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
                 };
                 let Ok(body) = serde_json::from_str::<Value>(body) else { continue };
+                // Configured lanes probe chat completions before the first turn.
+                if listed && body == json!({}) {
+                    let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"error\":\"missing messages\"}");
+                    continue;
+                }
                 kept.lock().unwrap().push(body.clone());
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
                 let events = answer(&body);
