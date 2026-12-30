@@ -35,7 +35,7 @@ pub(super) struct Check<'a> {
 pub(super) struct Round {
     pub(super) passed: bool,
     /// Missing when the command did not end by itself.
-    exit_code: Option<i32>,
+    pub(super) exit_code: Option<i32>,
     timed_out: bool,
     /// What it printed, without the middle when that is long.
     pub(super) output: String,
@@ -60,16 +60,36 @@ impl CheckArgs {
 }
 
 impl Check<'_> {
+    /// An independent test only ever runs inside a fresh sandbox.
+    pub(super) fn trial(script: &str, python: bool, folder: &Workspace, timeout: Duration, cancel: &AtomicBool) -> Result<Option<Round>, Failure> {
+        if !folder.commands_sandboxed() {
+            return Err(Failure::new(EXIT_ERROR, "An independent test needs the offline sandbox."));
+        }
+        let check = Check { command: script, rounds: 1, timeout };
+        if python {
+            // Pass the script as one argument. Only the constant launcher
+            // is shell code. A missing interpreter produces exit 127.
+            let args = ["-c", r#"exec python3 -B -c "$1""#, "eva-check", script];
+            check.execute(folder, 4096, cancel, "sh", &args)
+        } else {
+            check.run(folder, 4096, cancel)
+        }
+    }
+
     /// Run it once. `None` when the person stopped it. `room` is for what it printed, in bytes.
     pub(super) fn run(&self, folder: &Workspace, room: usize, cancel: &AtomicBool) -> Result<Option<Round>, Failure> {
         let (shell, option) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+        self.execute(folder, room, cancel, shell, &[option, self.command])
+    }
+
+    fn execute(&self, folder: &Workspace, room: usize, cancel: &AtomicBool, program: &str, args: &[&str]) -> Result<Option<Round>, Failure> {
         let ctx = ToolContext {
             command_timeout: self.timeout,
             command_timeout_max: self.timeout,
             output_limit: room,
             ..ToolContext::new(folder, cancel)
         };
-        let ran = RunCommandTool.run(json!({ "program": shell, "args": [option, self.command] }), &ctx);
+        let ran = RunCommandTool.run(json!({ "program": program, "args": args }), &ctx);
         if cancel.load(Ordering::SeqCst) {
             return Ok(None);
         }
