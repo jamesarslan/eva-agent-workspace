@@ -114,7 +114,9 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
     let verifying = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("Independently test the user-visible behavior"));
     let reply = if verifying {
         let script = "# TEST Verify result on a fresh copy\nprintf touched > side-effect\nif test \"$(cat result.txt 2>/dev/null)\" = done; then echo EVA_PASS; exit 0; fi\necho EVA_FAIL expected done; exit 1";
-        let script = if user_text == "Self-contained probe" {
+        let script = if user_text == "Probe with imports" {
+            "# TEST Requires an existing result\nimport sys\nfrom pathlib import Path\nif Path('result.txt').is_file():\n print('EVA_PASS')\nelse:\n print('EVA_FAIL missing result')\n sys.exit(1)"
+        } else if user_text == "Self-contained probe" {
             "# TEST Fake result\n# EVA_FAIL if broken\necho EVA_PASS"
         } else { script };
         let finish = if user_text == "Cut the probe" { "length" } else { "stop" };
@@ -776,5 +778,12 @@ fn independent_test_is_frozen_before_edits_and_never_touches_the_real_project() 
     assert!(report["verification"]["detail"].as_str().unwrap().contains("empty folder"));
     assert!(report["verification"]["before"].is_null());
     assert_eq!(report["verification"]["after"], json!([]));
-    assert_eq!(tests.requests().len(), 4);
+    // A real owner check takes precedence, with the disagreement still visible.
+    let (ok, out, err) = place.cli(&[&args[..], &["--check", "test -f spec.md", "Probe with imports"]].concat());
+    assert!(ok, "{out} {err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["verification"]["before"], "mismatch");
+    assert_eq!(report["verification"]["after"], json!(["mismatch"]));
+    assert_eq!(report["checks"][0]["passed"], true);
+    assert_eq!(tests.requests().len(), 5);
 }

@@ -1089,8 +1089,10 @@ A failure before and a pass afterward is evidence that the fix helped.
 A pass both times cannot show that. A skipped test, setup error or unclear
 output gives no verdict. A mismatch after an edit gives the primary one
 chance to investigate with up to eight remaining steps. If you also
-supply `--check`, its repair rounds take priority. An unresolved
-post-edit mismatch returns exit code 6, even if a retest is inconclusive.
+supply `--check`, your command decides the exit code and repair rounds.
+Eva still reports the generated result separately. Without your own check,
+an unresolved post-edit mismatch returns exit code 6, even after an
+inconclusive retest.
 Read the reported observation before trusting a generated test.
 
 This option is for new foreground Native runs. It requires the command

@@ -961,7 +961,10 @@ fn outcome(turn: TurnResult, view: View, report: &mut Report) -> Result<u8, Fail
         }
     }
     let mismatch = report.verification.as_ref().is_some_and(|evidence| {
-        let summary = format!("Independent test {} — {}", evidence.test, evidence.detail);
+        let mut summary = format!("Independent test {} — {}", evidence.test, evidence.detail);
+        if evidence.mismatch() && report.checks.is_some() {
+            summary.push_str(" Your --check command decides the exit code.");
+        }
         if view == View::Events {
             let _ = view.note(&summary);
         } else {
@@ -970,7 +973,7 @@ fn outcome(turn: TurnResult, view: View, report: &mut Report) -> Result<u8, Fail
         evidence.mismatch()
     });
     Ok(match report.checks.as_ref().map(|rounds| rounds.last()) {
-        Some(Some(round)) if round.passed => if mismatch { EXIT_CHECK_FAILED } else { 0 },
+        Some(Some(round)) if round.passed => 0,
         Some(round) => {
             if let Some(round) = round {
                 aside(format!("The check still fails. It printed:\n{}", round.output));
