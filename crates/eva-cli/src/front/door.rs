@@ -42,7 +42,7 @@ pub(crate) const HELP_OPTIONS: &[(&str, &str)] = &[
     ("--yolo", "Full access for this start [aliases: --dangerously-skip-permissions, --bypass]"),
     ("--thinking, --effort <LEVEL>", "How hard the model thinks"),
     ("--add-dir <FOLDER>", "Open another folder too (may be repeated)"),
-    ("--allow <files|all>", "Allow file edits or also commands, up to the computer’s safety level"),
+    ("--allow <files|all>", "Override --ask for file edits (Balanced) or edits and commands (Turbo)"),
     ("--system-prompt <TEXT>", "Your own instructions in place of Eva's"),
     ("--append-system-prompt <TEXT>", "Your own instructions behind Eva's"),
     ("--max-steps, --max-turns <N>", "Maximum number of model steps in one turn"),

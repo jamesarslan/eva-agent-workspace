@@ -478,6 +478,8 @@ pub(crate) struct Talk {
 struct Local {
     /// What the person chose with `--ask` or /mode. Without that it is Smart, as in the web app.
     mode: Option<Mode>,
+    /// A startup override must not replace a chat's saved choice on its next message.
+    mode_from_flag: bool,
     full_for: Option<FullFor>,
     everything: Option<Boxes>,
     allowed: Vec<(String, String)>,
@@ -747,12 +749,17 @@ impl LocalAsking {
     /// One mode counts at a time, so this ends what was allowed before.
     pub(crate) fn set_mode(&self, mode: Mode) {
         self.ask_again();
-        self.state().mode = Some(mode);
+        let mut state = self.state();
+        state.mode = Some(mode);
+        state.mode_from_flag = false;
     }
 
     /// Keep the mode that the person chose beside the conversation, for when it is opened again.
     pub(crate) fn keep_beside(&self, file: &std::path::Path) {
-        let chosen = self.state().mode;
+        let chosen = {
+            let state = self.state();
+            state.mode.filter(|_| !state.mode_from_flag)
+        };
         if let Some(word) = chosen.and_then(kept_word) {
             let _ = eva_harness::keep_beside(file, "asks", word);
         }
@@ -763,12 +770,14 @@ impl LocalAsking {
         let mut state = self.state();
         Self::clear_scoped(&mut state);
         state.mode = eva_harness::beside(file, "asks").and_then(|word| of_kept_word(&word));
+        state.mode_from_flag = false;
     }
 
     pub(crate) fn start_with(&self, ask: Option<AskArg>) {
         let mut state = self.state();
         Self::clear_scoped(&mut state);
         state.mode = ask.map(AskArg::mode);
+        state.mode_from_flag = ask.is_some();
     }
 
     pub(crate) fn now(&self) -> Allowed {
@@ -909,7 +918,13 @@ impl LocalAsking {
         self.plan(false);
         *self.talk.lock().unwrap_or_else(|e| e.into_inner()) = Talk::default();
         let mut state = self.state();
-        *state = Local { mode: state.mode, full_for: state.full_for, scoped_generation: state.scoped_generation.wrapping_add(1), ..Local::default() };
+        *state = Local {
+            mode: state.mode,
+            mode_from_flag: state.mode_from_flag,
+            full_for: state.full_for,
+            scoped_generation: state.scoped_generation.wrapping_add(1),
+            ..Local::default()
+        };
     }
 
     pub(crate) fn allowed(&self) -> String {
@@ -1023,6 +1038,34 @@ mod tests {
             assert_eq!(kept_word(mode).and_then(of_kept_word), Some(mode));
         }
         assert_eq!((kept_word(Mode::Full), of_kept_word("full")), (None, None));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn startup_ask_leaves_saved_modes_alone_until_an_interactive_choice() {
+        let (asking, data) = local("startup-ask", WorkLevel::Balanced);
+        let file = data.join("ws_1.jsonl");
+        let new = data.join("ws_2.jsonl");
+        asking.set_mode(Mode::Strict);
+        asking.keep_beside(&file);
+
+        // A resumed chat, then a new one, both started under --ask edits.
+        asking.start_with(Some(AskArg::Edits));
+        for path in [&file, &new] {
+            asking.forget();
+            assert_eq!(asking.mode(), Mode::Edits);
+            asking.keep_beside(path);
+        }
+        let again = LocalAsking::new(data.clone(), channel().0, (false, false));
+        again.come_back(&file);
+        assert_eq!(again.mode(), Mode::Strict);
+        assert!(eva_harness::beside(&new, "asks").is_none());
+
+        // /permissions makes a deliberate choice for the open chat, even for the same mode.
+        asking.set_mode(Mode::Edits);
+        asking.keep_beside(&new);
+        again.come_back(&new);
+        assert_eq!(again.mode(), Mode::Edits);
         std::fs::remove_dir_all(data).unwrap();
     }
 

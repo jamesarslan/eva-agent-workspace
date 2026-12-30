@@ -48,7 +48,7 @@ Choose `/mode smart` for routine project work. In Smart, a second model can chec
 
 ## Choose a mode at startup
 
-In a project, start with `eva` for routine edits and tests. To choose a different mode, add `--ask` to `eva`, `eva -p` or `eva run`. The choice overrides saved full access for this start. It leaves the saved setting alone.
+In a project, start with `eva` for routine edits and tests. To choose a different mode, add `--ask` to `eva`, `eva -p` or `eva run`. The choice overrides saved full access and the chat’s usual mode for this start. To remember a mode for the chat, choose it with `/permissions`.
 
 ```sh
 eva --ask edits                           # edit and test, ask before other commands
@@ -56,7 +56,7 @@ eva --ask changes                         # ask before editing
 eva -p --ask everything "Read the code"   # refuse any step that needs approval without a terminal
 ```
 
-At Safe, only `--ask everything` is available. You can also choose `--ask smart` at Balanced or Turbo. A model preset changes the models without granting permissions.
+At Safe, only `--ask everything` is available. You can also choose `--ask smart` at Balanced or Turbo. If you also pass `--allow files`, it overrides `--ask` for file edits. At Turbo, `--allow all` overrides it for commands too. A model preset changes the models without granting permissions.
 
 ## No questions at all
 
