@@ -47,6 +47,7 @@
       calls.push(data);
       if (!data.confirm) return Response.json({preview:{...data, agent:data.new_name || "Eva", new_agent:!data.agent_id,
         worker:data.model ? null : "Helper", model_label:data.model ? "Desk" : "Primary", web_available:true,
+        same_time:data.agent_id === "scout" ? [{id:"brief",name:"News <digest>"}] : [],
         models:[], blockers:[], revision:calls.length}});
       if (conflict) {
         conflict = false;
@@ -79,7 +80,9 @@
   send();
   await wait(() => dialog()?.querySelector("textarea"), "second review");
   button("Review schedule").click();
-  await wait(() => button("Schedule"), "existing owner review");
+  await wait(() => button("Schedule another"), "existing owner review");
+  expect(button("View existing routine") && dialog().innerText.includes("News <digest>") &&
+    !dialog().querySelector("digest"), "show the actual saved schedule again before a second save");
   expect(calls[0].agent_id === "scout" && !calls[0].new_name && !calls[0].confirm && calls[0].request === text, "existing agent");
   button("Back").click();
   button("New agent").click();
@@ -118,7 +121,8 @@
   const followUp = "Do that every morning at 8";
   expect(scheduleIntent(followUp), "contextual recurring request");
   const earlier = "Summarize international developments using free web searches";
-  const advice = {id:"scout",why:"Handles public briefings",earlier};
+  const advice = {id:"scout",why:"Handles public briefings",earlier,
+    routine:{id:"brief",name:"News digest",enabled:true,same_time:true,time_only:true}};
   let answer = () => Promise.resolve(Response.json(advice));
   window.fetch = async (input, init = {}) => {
     const path = new URL(input?.url || input, location.href).pathname;
@@ -140,6 +144,8 @@
   await wait(() => button("Use earlier request"), "no local recommendation");
   const task = () => dialog().querySelector("textarea");
   expect(dialog().innerText.includes("Local Muse suggests Scout") && task().value === followUp, "earlier words require a click");
+  expect(dialog().innerText.includes("Also scheduled at this time") && button("View existing routine"),
+    "a time overlap is not proof of the same task");
   button("Use earlier request").click();
   expect(task().value === earlier && dialog().querySelector("input[type=checkbox]").checked, "carry forward the selected request");
   await dismiss();

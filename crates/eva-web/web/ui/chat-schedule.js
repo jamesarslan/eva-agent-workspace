@@ -104,6 +104,12 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       sendOnce ? button("Send as chat", () => { dialog.close(); sendOnce(); }, "quiet") : button("Cancel", () => dialog.close(), "quiet"),
       button("Review schedule", () => run(review), "primary"));
   }
+  function viewRoutine(routine, label = "View existing routine") {
+    return button(label, () => {
+      dialog.close();
+      location.hash = "#/routines?routine=" + encodeURIComponent(routine.id);
+    }, "quiet");
+  }
   async function review() {
     const weekly = days.value !== "daily" && days.value !== "weekdays";
     const data = { thread_id:thread, agent_id:isNew ? "" : owner.value, new_name:isNew ? fresh.value.trim() : "",
@@ -131,7 +137,17 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       preview.worker && line("Worker", preview.worker),
       line("Web", !preview.web_available ? "Unavailable" : preview.free_search ? "Free search only" : "Agent settings"),
       line("Task", preview.request));
-    const create = button(isNew ? "Create agent and schedule" : "Schedule", () => run(async () => {
+    const concurrent = preview.same_time || [];
+    const reminder = el("div", { class:"schedule-guidance" });
+    if (concurrent.length) {
+      reminder.append(el("strong", { text:preview.agent + " already has work at this time" }));
+      for (const routine of concurrent) {
+        reminder.append(el("div", {}, hint(routine.name), viewRoutine(routine,
+          concurrent.length === 1 ? "View existing routine" : "View " + routine.name)));
+      }
+    }
+    const action = isNew ? "Create agent and schedule" : concurrent.length ? "Schedule another" : "Schedule";
+    const create = button(action, () => run(async () => {
       const { done } = await post({ ...data, confirm:true, was:preview });
       created();
       show("Scheduled", el("div", {}, el("strong", { text:done.routine.name }),
@@ -140,7 +156,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
         button("Done", () => dialog.close(), "quiet"),
         button("Open routines", () => { dialog.close(); location.hash = "#/routines"; }, "primary"));
     }), "primary");
-    show(preview.name, el("div", {}, rows,
+    show(preview.name, el("div", {}, reminder, rows,
       preview.new_agent && hint((preview.model ? "The new agent will also use this model in Chat. " : "") +
         (preview.free_search ? "Its chats can use the web with your usual settings. Only the routine is limited to free search." : "Its chats start with web access off.")),
       hint("Runs while Eva is open on this computer. Results appear in Routines.")),
@@ -181,10 +197,8 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       const note = similar.enabled
         ? "Already runs “" + similar.name + "”" + (similar.same_time ? " at this time." : ".")
         : "Has a paused routine called “" + similar.name + "”.";
-      guidance.append(hint(note), button("View existing routine", () => {
-        dialog.close();
-        location.hash = "#/routines?routine=" + encodeURIComponent(similar.id);
-      }, "quiet"));
+      guidance.append(hint(similar.time_only ? "Also scheduled at this time — “" + similar.name + "”." : note),
+        viewRoutine(similar));
     }
   }
   async function askMuse(fallback, wantsNew) {
@@ -208,7 +222,10 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       const match = agents.find(a => a.id === advice.id);
       if (match && !wantsNew && (!fallback?.named || fallback.id === match.id)) {
         const previous = fallback?.id === match.id ? fallback.routine : null;
-        showMatch(match, previous || advice.routine, advice.why, true);
+        const suggested = advice.routine;
+        const preferPrevious = previous && (suggested?.time_only || (previous.same_time && previous.enabled));
+        const similar = preferPrevious ? previous : suggested || previous;
+        showMatch(match, similar, advice.why, true);
       } else if (advice.new_name && !fallback?.named && !taken.has(advice.new_name.toLowerCase())) {
         fresh.value = advice.new_name;
         choose(true);

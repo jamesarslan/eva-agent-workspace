@@ -16,6 +16,8 @@ On the computer running Eva, type a request in the main Chat box and press Send.
 
 For a recurring request like this, Eva offers **Existing agent** and **New agent**. She compares your words with agent names, roles and routine titles on this computer. If one agent matches best, she selects it for review. If a similar routine appears, **View existing routine** opens it so you can check whether it already does the job.
 
+If Muse suggests an agent but misses a routine, Eva points out a single active routine on the same schedule. Two different tasks can run at the same time. **Review schedule** checks the selected agent and lists all active routines with the same repeat setting and time. Open an existing routine to check its instructions or choose **Schedule another** to keep both.
+
 When a local Muse Glimmer model is available, try a follow-up such as “Do that every morning at 8.” Muse can suggest a specialist for the topic, including a name for a new one. **Use earlier request** copies the displayed message into Instructions. Check those words and the web search setting before saving. Routines start without the rest of the conversation.
 
 ![Local Muse suggests a news agent and offers to reuse an earlier request](images/local-schedule-advice.png)
