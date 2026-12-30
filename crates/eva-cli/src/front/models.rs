@@ -381,6 +381,7 @@ pub(crate) fn preset_choice(data: &Path, args: &HarnessCommonArgs) -> Result<Opt
     let (lanes, _) = crate::harness_cmd::load_resume_lanes(data)?;
     let primary = crate::harness_cmd::preset_lane(&lanes, "primary", &preset.primary)?;
     if !args.no_workers {
+        for id in preset.routes.values() { crate::harness_cmd::preset_lane(&lanes, "specialist", id)?; }
         if let Some(worker) = preset.worker_for(&preset.primary) {
             crate::harness_cmd::preset_lane(&lanes, "worker", worker)?;
         }

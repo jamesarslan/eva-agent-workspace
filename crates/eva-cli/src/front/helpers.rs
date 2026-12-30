@@ -787,6 +787,7 @@ pub(crate) struct TurnTaskParams {
     /// Interactive folder tools remain available unless a preset is offering read-only checks.
     pub(crate) folder_tools: bool,
     pub(crate) plugins: Option<Arc<crate::plugin_bridge::PluginBridge>>,
+    pub(crate) routes: eva_helpers::presets::Routes,
     pub(crate) connection_lane: eva_router::Lane,
     pub(crate) helper_options: eva_turns::LaneModelOptions,
     pub(crate) conversation_model: String,
@@ -810,7 +811,7 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         planner,
         folder_tools,
         plugins,
-        connection_lane,
+        connection_lane, routes,
         helper_options,
         conversation_model,
         window_tokens,
@@ -848,6 +849,7 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         secrets,
         |_| {},
     )
+    .with_routes(routes)
     .with_windows(ContextWindowStore::for_turns(eva_data_dir()))
     .with_window_tokens(window_tokens)
     .with_observer(Arc::clone(&observer) as Arc<dyn HelperObserver>)
@@ -927,6 +929,7 @@ pub(crate) fn for_folder_turn(
         planner: false,
         folder_tools,
         plugins,
+        routes: connection.routes.clone(),
         connection_lane: connection.helper_lane(),
         helper_options: connection.helper_options(),
         conversation_model: connection.model.clone(),
@@ -1232,6 +1235,7 @@ mod tests {
             let settings = crate::settings_cmd::load_settings(&Default::default()).unwrap();
             let _ = eva_worklevel::set(data, eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer);
             build_turn_task_tool(TurnTaskParams {
+                routes: Default::default(),
                 planner: false,
                 folder_tools: true,
                 plugins: None,

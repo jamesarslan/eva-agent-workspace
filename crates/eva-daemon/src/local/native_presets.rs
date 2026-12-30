@@ -29,7 +29,7 @@ fn catalog(cfg: &EvaConfig, db: &EvaDb, body: Option<Bytes>) -> Result<Value, St
                 request.change,
                 |list| revision(list) == request.revision,
                 |p| {
-                    for id in std::iter::once(&p.primary).chain(&p.worker) {
+                    for id in std::iter::once(&p.primary).chain(&p.worker).chain(p.routes.values()) {
                         if lanes.iter().filter(|l| l.id == *id).count() != 1 {
                             return Err(format!(
                                 "Native model {id} is unavailable. Choose a ready model."
@@ -46,7 +46,7 @@ fn catalog(cfg: &EvaConfig, db: &EvaDb, body: Option<Bytes>) -> Result<Value, St
         .map(|l| json!({"id": l.id, "label": l.display_label(&l.id)}))
         .collect();
     Ok(json!({
-        "revision":revision(&list), "active":list.active, "presets":list.presets, "lanes":choices
+        "revision":revision(&list), "active":list.active, "presets":list.presets, "lanes":choices, "roles":presets::ROLES, "tools":presets::TOOLS
     }))
 }
 

@@ -156,13 +156,16 @@ function presetPicker(options, sources, main) {
       const details = el("div", {role:"status"});
       const copy = action("Copy models", apply, "primary");
       function preview() {
-        const { primary, worker } = presets.find(p => p.name === picker.value);
+        const { primary, worker, routes } = presets.find(p => p.name === picker.value);
         const first = lane(primary);
         const separate = !!worker && worker !== primary;
         const other = separate && lane(worker);
         copy.disabled = !first || (separate && !other);
         details.replaceChildren(sub("Main · " + describe(primary, first)),
           sub("Worker · " + (separate ? describe(worker, other) : "Same as main")));
+        if (Object.keys(routes || {}).length) {
+          details.append(sub("Copy models pins only the main and worker. Leave this agent on Automatic to follow all roles and tools in the default preset."));
+        }
         if (copy.disabled) return;
         const promoted = options.fallbacks.findIndex(m => matchesModel(m, first.model));
         if (promoted >= 0) {

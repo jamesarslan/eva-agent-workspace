@@ -43,13 +43,30 @@ export function openNativePresets(onSelection) {
       data.lanes.map(lane => el("option", { value: lane.id, text: laneName(lane) })));
     const main = picker("primary", "Choose a model");
     const worker = picker("worker", "Same as main");
+    const choices = new Map();
+    const group = (title, keys) => {
+      if (!keys?.length) return null;
+      const fields = keys.map(key => {
+        const input = picker(key, "Use worker");
+        choices.set(key, input);
+        const label = key[0].toUpperCase() + key.slice(1).replaceAll("_", " ");
+        return libraryField(label, input);
+      });
+      return el("details", {}, el("summary", { text: title }), el("div", { class: "stack" },
+        hint(title === "Tools" ? "For a delegated task that needs just one tool. Direct calls stay with the main model." :
+          "Each specialist receives its task and the files it reads."), ...fields));
+    };
     const form = el("form", { id: "native-preset-form", class: "stack" },
       libraryField("Preset name", name), libraryField("Main model", main), libraryField("Worker model", worker),
+      group("Roles", data.roles), group("Tools", data.tools),
       hint("Saving leaves the default unchanged."));
     form.addEventListener("submit", event => {
       event.preventDefault();
       const preset = { name: name.value.trim(), primary: main.value };
       if (worker.value && worker.value !== main.value) preset.worker = worker.value;
+      for (const [key, input] of choices) {
+        if (input.value) (preset.routes ||= {})[key] = input.value;
+      }
       change({ action: "add", preset }, "Saved “" + preset.name + "”.", preset.name);
     });
     ui.status.textContent = "";
@@ -83,12 +100,15 @@ export function openNativePresets(onSelection) {
     const details = el("div", { class: "library-name" });
     ui.body.append(libraryField("Saved preset", picker), details);
     const review = () => {
-      const { name, primary, worker } = presets.find(p => p.name === picker.value);
+      const { name, primary, worker, routes = {} } = presets.find(p => p.name === picker.value);
       const lookup = id => lanes.find(l => l.id === id);
       const label = id => lookup(id) ? laneName(lookup(id)) : id + " (unavailable)";
       details.replaceChildren(hint("Main · " + label(primary)),
         hint("Worker · " + (worker && worker !== primary ? label(worker) : "Same as main")));
-      if (worker && worker !== primary) details.append(hint("The worker’s account receives its assigned task and the files it reads."));
+      for (const [key, id] of Object.entries(routes)) {
+        details.append(hint(key + " · " + label(id)));
+      }
+      if (Object.keys(routes).length || (worker && worker !== primary)) details.append(hint("The worker’s account receives its assigned task and the files it reads."));
       ui.status.textContent = "";
       ui.actions.replaceChildren();
       if (lanes.length) ui.actions.append(button("New preset", () => create(name)));
@@ -96,7 +116,7 @@ export function openNativePresets(onSelection) {
         ui.actions.append(button("Clear default", () => change({ action: "clear" }, "Native will choose automatically.", name)));
       } else {
         ui.actions.append(button("Remove", () => remove(name), "quiet danger"));
-        if (lookup(primary) && (!worker || lookup(worker))) ui.actions.append(button("Use as default",
+        if (lookup(primary) && (!worker || lookup(worker)) && Object.values(routes).every(lookup)) ui.actions.append(button("Use as default",
           () => change({ action: "use", name }, "Default updated."), "primary"));
       }
     };

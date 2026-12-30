@@ -9506,8 +9506,10 @@ function chatDestination() {
   if (near && !screenQuestion && (!project || projectTools)) {
     if (assigned && !nearModel(agent, assigned.profile, assigned.model, null, space)) {
       outsideWorker = routes.worker;
-    } else if (preset?.worker && preset.worker !== preset.primary && !nearModel(agent, "", "lane:" + preset.worker, null, space)) {
-      outsideWorker = preset.worker;
+    } else if (preset) {
+      const helpers = new Set([preset.worker, ...Object.values(preset.routes || {})]);
+      outsideWorker = [...helpers].filter(id => id && id !== preset.primary &&
+        !nearModel(agent, "", "lane:" + id, null, space)).join(", ");
     }
   }
   const local = near && !standIn && !outsideWorker;

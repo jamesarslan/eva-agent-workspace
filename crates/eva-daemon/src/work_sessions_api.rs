@@ -361,6 +361,9 @@ async fn api_presets(
                 if let Some(p) = &lineup {
                     agent.label = format!("Native preset · {}", p.name);
                     agent.detail = format!("Main {} · Worker {}", p.primary, p.worker.as_ref().unwrap_or(&p.primary));
+                    for (key, id) in &p.routes {
+                        agent.detail.push_str(&format!(" · {key} → {id}"));
+                    }
                     if native_local_uses_preset {
                         auto.label = agent.label.clone();
                         auto.detail = format!("Uses {} for text only.", p.primary);

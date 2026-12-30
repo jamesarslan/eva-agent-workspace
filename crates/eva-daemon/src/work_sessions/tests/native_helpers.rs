@@ -217,7 +217,7 @@ async fn native_preset_work_uses_primary_and_helper_and_preserves_a_pin() {
     ).collect();
     let cfg = Arc::new(cfg);
     crate::fake_model::with_room(&cfg, &db);
-    let preset = Preset { name: "daily".into(), primary: "lead".into(), worker: Some("helper".into()) };
+    let preset = Preset { name: "daily".into(), primary: "lead".into(), worker: Some("helper".into()), routes: Default::default() };
     let data = db.data_dir();
     update(&data, Change::Add { preset }, |_| Ok(())).unwrap();
     update(&data, Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
@@ -257,7 +257,7 @@ async fn native_preset_work_rechecks_the_reviewed_route_on_send_and_resume() {
             ..native_request(&project)
         };
         let before = mgr.create_session("owner", request.clone()).await.unwrap().id;
-        let active = Preset { name: "daily".into(), primary: "desk".into(), worker: Some("helper".into()) };
+        let active = Preset { name: "daily".into(), primary: "desk".into(), worker: Some("helper".into()), routes: Default::default() };
         let data = db.data_dir();
         update(&data, Change::Add { preset: active.clone() }, |_| Ok(())).unwrap();
         update(&data, Change::Use { name: active.name.clone() }, |_| Ok(())).unwrap();

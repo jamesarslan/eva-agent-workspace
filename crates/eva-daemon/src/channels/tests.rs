@@ -1017,7 +1017,7 @@ async fn phone_preset_selects_only_the_primary_and_never_redirects_history() {
     let preset = Preset {
         name: "daily".into(),
         primary: "lead".into(),
-        worker: Some("helper".into()),
+        worker: Some("helper".into()), routes: Default::default(),
     };
     let data = h.st.db.data_dir();
     update(&data, Change::Add { preset }, |_| Ok(())).unwrap();

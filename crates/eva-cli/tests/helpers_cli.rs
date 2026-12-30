@@ -157,12 +157,14 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
         });
         json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
     } else if has_task && !has_tool_result && user_text.to_ascii_lowercase().contains("spawn") {
-        let args = json!({
+        let args = if user_text.contains("specialists") {
+            json!({"tasks":[{"task":"Inspect alpha","route":"read_file"},{"task":"Inspect beta","route":"reviewer"}]})
+        } else {json!({
             "tasks": [
                 {"name": "Alpha", "task": "Inspect alpha"},
                 {"name": "Beta", "task": "Inspect beta"}
             ]
-        })
+        })}
         .to_string();
         let call = json!({"index": 0, "id": "call_task", "type": "function", "function": {"name": "task", "arguments": args}});
         json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
@@ -808,4 +810,22 @@ fn independent_test_is_frozen_before_edits_and_never_touches_the_real_project() 
     assert_eq!(report["verification"]["after"], json!(["inconclusive"]));
     assert!(report["verification"]["detail"].as_str().unwrap().contains("128 MiB"));
     assert_eq!(report["checks"][0]["passed"], true);
+}
+
+#[test]
+fn preset_dispatches_each_assignment_to_its_own_model() {
+    let primary = ScriptedServer::start(3, vec![]);
+    let worker = ScriptedServer::start(1, vec![]);
+    let place = Place::new();
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
+    for invalid in ["run_command=fast", "read_file=missing", "reviewer=fast"] {
+        assert!(!place.cli(&["native", "add", "bad", "--primary", "main", "--tool", invalid]).0);
+    }
+    assert!(place.cli(&["native", "add", "split", "--primary", "main", "--role", "reviewer=main", "--tool", "read_file=fast"]).0);
+    let (ok, out, err) = place.cli(&["run", "--preset", "split", "--output-format", "json", "spawn specialists"]);
+    assert!(ok, "{out} {err}");
+    assert_eq!(worker.requests().len(), 1);
+    assert_eq!(tool_names(&worker.requests()[0]), ["read_file"]);
+    assert_eq!(primary.requests().len(), 3);
+    assert!(primary.requests()[1]["messages"].to_string().contains("Independently check"));
 }

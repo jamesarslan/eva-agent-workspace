@@ -974,7 +974,9 @@ impl PlainRun {
                 Arc::new(move || ask_on_plain_terminal(cancel.clone()).map(|ask| taken.ask(ask)))
                     as Arc<dyn Fn() -> Option<AskPerson> + Send + Sync>
             });
-            let lane = self.connection.helper_lane();
+            let lane = if planning {
+                self.connection.routes.get("planner").cloned().unwrap_or_else(|| self.connection.helper_lane())
+            } else { self.connection.helper_lane() };
             let plan = planning.then(|| planning::Planner::new(&lane));
             let mut usage = self.extra_usage.clone();
             if let Some(plan) = &plan {
@@ -989,6 +991,7 @@ impl PlainRun {
                 planner: planning,
                 folder_tools: !self.args.sandbox_commands && (directives.workers || !self.connection.preset_active),
                 plugins: self.plugins.0.clone(),
+                routes: if planning { Default::default() } else { self.connection.routes.clone() },
                 connection_lane: lane,
                 helper_options: self.connection.helper_options(),
                 conversation_model: self.connection.model.clone(),

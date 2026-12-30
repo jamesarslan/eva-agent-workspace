@@ -1018,7 +1018,7 @@ Use the exact IDs of enabled model lanes in `eva.toml`, as shown by `eva lanes`.
 For example, with lanes named `main` and `fast` you can save a preset and try it once.
 
 ```sh
-eva native add coding --primary main --worker fast
+eva native add coding --primary main --worker fast --role reviewer=main --tool read_file=fast
 eva native list
 eva --preset coding
 eva run --preset coding "Review the parser and the formatter"
@@ -1027,6 +1027,20 @@ eva run --preset coding "Review the parser and the formatter"
 `eva native use coding` makes it the default on this computer. `eva native clear` unsets
 the default and keeps all saved presets. `eva native remove coding` removes an inactive
 preset. A preset leaves your permissions, plugins and workspace alone.
+
+In Models → Native presets, expand Roles or Tools before saving. In the CLI repeat
+`--role` for `planner`, `reviewer` or `researcher` and `--tool` for `list_dir`,
+`read_file`, `search_files`, `read_page` or `search_web`. These choices appear on
+delegated tasks. Each task can pick one specialist. A tool specialist gets only that
+tool and cannot use it if the session does not provide it. Ordinary workers keep
+their usual model. Direct calls stay with the main model. A planning pass in
+`eva run` uses the planner when assigned.
+
+Automatic Native bots and eligible routines follow the active preset. A pinned
+agent keeps its own models. Copying models into an agent copies only main and
+worker. Private and free-search routines do not use specialist workers.
+
+![A saved Native preset assigns a reviewer and a file reader](images/native-role-preset.png)
 
 A plain `eva run` works alone unless you request a team or select a Native
 preset. Selecting a preset lets the main model assign independent checks to

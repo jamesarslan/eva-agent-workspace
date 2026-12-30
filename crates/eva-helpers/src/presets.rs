@@ -31,6 +31,32 @@ pub struct Preset {
     pub primary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routes: std::collections::BTreeMap<String, String>,
+}
+
+pub const ROLES: &[&str] = &["planner", "reviewer", "researcher"];
+pub const TOOLS: &[&str] = &[
+    "list_dir",
+    "read_file",
+    "search_files",
+    "search_web",
+    "read_page",
+];
+
+/// Resolved only after the owner has selected a matching primary.
+pub type Routes = std::collections::BTreeMap<String, eva_router::Lane>;
+
+impl Preset {
+    pub fn resolve<E>(
+        &self,
+        mut lane: impl FnMut(&str) -> Result<eva_router::Lane, E>,
+    ) -> Result<Routes, E> {
+        self.routes
+            .iter()
+            .map(|(key, id)| Ok((key.clone(), lane(id)?)))
+            .collect()
+    }
 }
 
 impl Preset {
@@ -41,6 +67,11 @@ impl Preset {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        for name in self.routes.keys() {
+            if !ROLES.contains(&name.as_str()) && !TOOLS.contains(&name.as_str()) {
+                return Err("Choose a supported Native role or read tool.".into());
+            }
+        }
         let valid = |s: &str| {
             !s.is_empty()
                 && s.len() <= 128
@@ -50,6 +81,7 @@ impl Preset {
         };
         if !valid(&self.name)
             || !valid(&self.primary)
+            || self.routes.values().any(|id| !valid(id))
             || self.worker.as_deref().is_some_and(|s| !valid(s))
         {
             return Err("Use a short preset name and exact lane IDs with letters, digits, dots, underscores or hyphens.".into());
@@ -200,6 +232,7 @@ mod tests {
             name: "coding".into(),
             primary: "main".into(),
             worker: Some("fast".into()),
+            routes: Default::default(),
         }
     }
     #[test]

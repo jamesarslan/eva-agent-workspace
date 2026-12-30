@@ -12,7 +12,7 @@ use std::time::Duration;
 
 /// The model of a connection, as the decision knows it.
 pub(crate) struct Target {
-    lane: Lane,
+    pub(super) lane: Lane,
     options: LaneModelOptions,
 }
 

@@ -84,6 +84,7 @@ pub(crate) struct Connection {
     pub(super) target: Target,
     /// Even a same-model preset is a deliberate choice. A pinned or resumed lane isn't.
     pub(crate) preset_active: bool,
+    pub(crate) routes: eva_helpers::presets::Routes,
     /// Separate target only when the selected preset matches the primary.
     pub(super) worker: Option<Target>,
     /// What the start found out about that, for whoever asks next.
@@ -254,11 +255,16 @@ pub(crate) fn connect(
     primary.target.check_primary()?;
     primary.preset_active = preset.is_some();
     if let Some(preset) = preset.filter(|_| !args.no_workers) {
-        if let Some(worker) = primary.keep.get("lane").and_then(|id| preset.worker_for(id)) {
+        if primary.keep.get("lane") == Some(&preset.primary) {
             let (lanes, _) = load_resume_lanes(&eva_data_dir())?;
             let configured = preset_lane(&lanes, "primary", &preset.primary)?;
             // A one-off model on the same account is a different choice.
             if configured.reach.model.is_empty() || configured.reach.model == primary.model {
+                primary.routes = preset.resolve(|id| {
+                    let lane = preset_lane(&lanes, "specialist", id)?;
+                    worker_target(lane, listens).map(|target| target.lane)
+                })?;
+                let Some(worker) = preset.worker_for(&preset.primary) else {return Ok(primary)};
                 let lane = preset_lane(&lanes, "worker", worker)?;
                 primary.worker = Some(worker_target(lane, listens)
                     .map_err(|why| Failure { message: format!("Could not use worker {worker}. {}", why.message), ..why })?);
@@ -1021,6 +1027,7 @@ fn ready(
         keep.insert("lane".into(), lane.id.clone());
     }
     Ok(Connection {
+        routes: Default::default(),
         preset_active: false,
         worker: None,
         client: Arc::from(model.model),
@@ -1207,6 +1214,7 @@ fn on_vertex(
         .called(models::called(lane, &model));
     let effort = target.hosted_effort(&model);
     Ok(Connection {
+        routes: Default::default(),
         preset_active: false,
         worker: None,
         client: Arc::new(client),
