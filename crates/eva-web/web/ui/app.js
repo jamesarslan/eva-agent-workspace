@@ -6196,13 +6196,14 @@ function planChatWork(rawText, project) {
   }});
 }
 
-// Only a direct draft can open the schedule editor. Never turn a queued reply,
+// The local schedule editor has its own Native model choice, independent
+// of the main chat's selected model. Never turn a queued reply,
 // a request for a plan or the contents of an attachment into a recurring task.
 function canSchedule() {
   return healthHasFeature("chat_schedule") && askingOff.state?.chat_mode_here !== false && !state.needsSignIn && !isThere() && state.route.name === "chat"
-    && !state.chatEdit && !state.chatRetry && !state.chatReview && !state.chatConnection
+    && !state.chatEdit && !state.chatRetry && !state.chatReview
     && !state.chatStreaming && !state.chatCreatingThread && !state.chatQueue.length
-    && activeChatMode() === "chat" && !movingChat() && ["harness", "classic"].includes(chatDestination().agent);
+    && activeChatMode() === "chat" && !movingChat();
 }
 
 function planSchedule(raw, project, manual = false) {

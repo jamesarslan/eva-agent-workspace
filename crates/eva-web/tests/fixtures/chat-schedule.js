@@ -20,7 +20,11 @@
   const text = "okey use free web searches to look at important news around the world and summarize it to me every morning";
   expect(scheduleIntent(text), "news request");
   expect(scheduleIntent("Every Tuesday at 7:15 pm, prepare a progress report"), "weekly request");
-  for (const other of ["Why does this report run every morning?", "Cancel my daily report", "/team check reports every day",
+  for (const request of ["Track failed builds on weekdays at 8", "On Fridays email me an update", "Make a bot for a weekly digest"]) {
+    expect(scheduleIntent(request), request);
+  }
+  for (const other of ["Write a script to check logs daily", "Don’t check the news every day", "I run the report every morning",
+    "Should we check this daily?", "Check daily sales just once", 'Translate "send me headlines every day"',"Why does this report run every morning?", "Cancel my daily report", "/team check reports every day",
     "Summarize the article", "Example: check news each day", "My alarm rings every morning"]) {
     expect(!scheduleIntent(other), other);
   }
@@ -28,7 +32,12 @@
   let sends = 0, conflict = true;
   window.fetch = async (input, init = {}) => {
     const u = new URL(input?.url || input, location.href);
-    if (u.pathname === "/api/routines/custom/draft") return Response.json({routine:{schedule:{kind:"daily",time:"08:00"}}});
+    if (u.pathname === "/api/routines/custom/draft") {
+      const data = JSON.parse(init.body);
+      expect(data.suggest_owner && data.free_search, "chat draft must ask for a web-capable agent");
+      return Response.json({routine:{schedule:{kind:"daily",time:"08:00"}},
+        suggestion:{id:"scout",routine:{id:"brief",name:"News <digest>",same_time:true,enabled:true}}});
+    }
     if (u.pathname === "/api/local/model-menu") return menuKit.answer({ accounts:[
       menuKit.account("desk","Computer",["harness","Eva Native"],[menuKit.row("desk","Desk",
         {engine:"harness",model:"lane:desk",work:{harness:"eva",preset:"lane:desk",model_connection:"",model:""}})],{local:true})]}, u, init);
@@ -59,6 +68,9 @@
   send();
   await wait(() => dialog()?.querySelector("input[type=time]"), "no schedule");
   expect(!calls.length && !sends, "no automatic start");
+  const suggestion = dialog().querySelector(".schedule-guidance");
+  expect(suggestion.textContent.includes("Scout") && suggestion.textContent.includes("News <digest>") &&
+    suggestion.textContent.includes("at this time") && button("View existing routine"), "suggest the matched agent and show a similar schedule");
   expect(dialog().querySelector("input[type=time]").value === "08:00" && dialog().querySelector("input[type=checkbox]").checked, "time and search");
   expect(dialog().scrollWidth <= dialog().clientWidth + 1, "horizontal overflow");
   dialog().close();
@@ -68,7 +80,7 @@
   await wait(() => dialog()?.querySelector("textarea"), "second review");
   button("Review schedule").click();
   await wait(() => button("Schedule"), "existing owner review");
-  expect(calls[0].agent_id && !calls[0].new_name && !calls[0].confirm && calls[0].request === text, "existing agent");
+  expect(calls[0].agent_id === "scout" && !calls[0].new_name && !calls[0].confirm && calls[0].request === text, "existing agent");
   button("Back").click();
   button("New agent").click();
   type(dialog().querySelector("input[type=time]"), "07:15");
@@ -88,6 +100,14 @@
   expect(!draft().value && !sends && calls.length === 5 && calls[4].was.revision === 4 && calls[4].time === "07:15", "must confirm exactly once after review");
   button("Done").click();
   await wait(() => !q("#chat-schedule"), "close");
+  type(draft(), "Create a new bot to check news every morning");
+  send();
+  await wait(() => dialog()?.querySelector("textarea"), "explicit new bot");
+  expect(button("New agent").getAttribute("aria-pressed") === "true", "respect explicit creation");
+  expect(calls.length === 5 && !sends, "opening a suggestion must not create anything");
+  dialog().close();
+  await wait(() => !q("#chat-schedule"), "dismiss new agent");
+  type(draft(), "");
   q("#chat-plus").click();
   (await wait(() => boxKit.row("chat-plus","schedule"), "manual schedule")).click();
   await wait(dialog, "manual editor");
