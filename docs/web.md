@@ -123,6 +123,12 @@ With the message, the model gets the title and the ID of what you mentioned. For
 
 A mentioned file is written as `@path` in the text. The coding agents read it from there. Eva Native can open it with its own file tools.
 
+### Give an agent a main model and a worker
+
+In **Agents**, open **Edit → Models → Copy a Native preset**. Choose a [saved preset](models-and-lanes.md#native-presets) and review both models. **Copy models** puts the choices in the editor. Adjust the main model, worker or reasoning level and choose **Save changes**. The saved preset and other agents stay as they were. Later edits to the preset do not change these copies.
+
+The worker handles read-only tasks when the agent can delegate. Copying a preset grants no new access. If either model is unavailable, choose another preset or check **Models**. Agents pinned to a single local model keep their own picker.
+
 ### Create a local agent from a chat
 
 In **Chat** on the computer running Eva, open **…** beside a conversation and choose **New local agent…**. Name the agent, edit the task and choose a model on this computer or your local network. For example, ask it to turn meeting notes into a list of decisions and open questions.
@@ -352,6 +358,8 @@ The Coding Sessions view (`#/sessions`) lists active and recent coding sessions 
 On the computer running Eva, try “Use free web search to summarize important world news every morning.” In Classic or Native Chat, **Review schedule** opens a draft. You can also use **+ → Schedule a routine…** for any wording. The shortcut recognizes simple recurring requests in English. For other schedules, use the Routines page.
 
 Choose an existing agent or name a new read-only one. Check the instructions, time on this computer and model. The default follows the agent’s model choices, including an eligible Native preset and its worker. A pinned model handles this routine alone. A new agent also uses that selection in its chats. Choosing an existing agent leaves its settings alone. **Send as chat** sends the original message once without saving a schedule.
+
+![Choosing a new agent, time and model for a morning briefing](images/schedule-from-chat.png)
 
 **Use free web search only** limits the routine to public search sources that need no API key and direct page reads. It cannot use connected apps, a signed-in browser or other agents. The model itself may cost money. A new agent created with this option has internet access in its own chats, which use your usual web settings. If the run finds no public sources, Eva reports a failure instead of publishing an unsupported briefing.
 
