@@ -27,14 +27,17 @@ pub(crate) enum Action {
     /// Return to automatic model selection without removing any presets.
     Clear,
     /// Pin a complete preset to one agent's automatic Native chats and routines.
+    #[cfg(feature = "full")]
     Pin { agent: String, name: String },
     /// Return one agent to the shared default.
+    #[cfg(feature = "full")]
     Unpin { agent: String },
     /// Remove an inactive preset.
     Remove { name: String },
 }
 
 // Use the running owner's catalog so a typo cannot create a pin for a future bot.
+#[cfg(feature = "full")]
 fn pin(agent: &str, name: Option<&str>, json: bool) -> io::Result<ExitCode> {
     use crate::chat::{daemon, talk};
     use serde_json::json;
@@ -78,7 +81,9 @@ pub(crate) fn run(action: Option<Action>, json: bool) -> io::Result<ExitCode> {
     let data = eva_data_dir();
     let change = match action.unwrap_or(Action::List) {
         Action::List => None,
+        #[cfg(feature = "full")]
         Action::Pin { agent, name } => return pin(&agent, Some(&name), json),
+        #[cfg(feature = "full")]
         Action::Unpin { agent } => return pin(&agent, None, json),
         Action::Add {
             name,
