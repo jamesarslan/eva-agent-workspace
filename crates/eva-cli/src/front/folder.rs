@@ -895,7 +895,10 @@ impl FolderSide {
         // What was typed for this start counts more than what the chat had.
         // A different explicit `--workspace` resets to the folder's usual mode and never inherits
         // permissions saved for the original folder.
-        if self.args.ask.is_none() && self.args.allow.is_none() {
+        if self.args.ask.is_some() {
+            // A /permissions choice in the previous chat belongs to that chat alone.
+            self.asking.start_with(self.args.ask);
+        } else if self.args.allow.is_none() {
             if self.saved.current().is_some_and(|session| crate::harness_cmd::session_matches_folder(session, &self.root)) {
                 self.asking.come_back(&file);
             } else {

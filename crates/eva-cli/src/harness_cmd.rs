@@ -162,7 +162,7 @@ pub struct HarnessCommonArgs {
     #[arg(long, visible_alias = "effort")]
     pub thinking: Option<String>,
 
-    /// Skip approval prompts for files or for everything.
+    /// Override --ask for file edits (files) or edits and commands (all).
     #[arg(long, value_enum)]
     pub allow: Option<AllowArg>,
 

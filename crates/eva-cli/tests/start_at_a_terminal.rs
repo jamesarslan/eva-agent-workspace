@@ -627,6 +627,18 @@ fn full_access_is_asked_once_on_a_computer_and_always_on_the_screen() {
 }
 
 #[test]
+fn a_folder_chat_can_start_with_an_ask_mode_instead_of_saved_full_access() {
+    let model = Model::start();
+    let place = Place::new(&lane("demo", "Demo 32B", &model.url));
+    place.full_access(json!({ "understood": true, "always": true }));
+    let seat = Seat::new(&place, &["--ask=edits"]);
+    let text = seat.until("Accept edits · Demo 32B");
+    assert!(!text.contains("Full access"), "{text}");
+    seat.leave();
+    Seat::new(&place, &[]).until("Full access · Demo 32B");
+}
+
+#[test]
 fn full_access_is_chosen_with_mode_and_can_be_the_start_of_a_folder() {
     let model = Model::start();
     let place = Place::new(&lane("demo", "Demo 32B", &model.url));

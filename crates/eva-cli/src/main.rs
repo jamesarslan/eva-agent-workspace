@@ -479,7 +479,8 @@ Start:
   eva -m MODEL       Use this model
   eva --preset NAME  Use a Native model preset
   eva --no-workers   Work alone
-  eva --yolo         Full access: Eva asks nothing
+  eva --ask WHEN     Choose when Eva asks (smart, edits, changes, everything)
+  eva --yolo         Full access for this start
   eva --add-dir DIR  Open another folder too
 
 Chat (start here):
@@ -560,7 +561,8 @@ Start:
   eva -m MODEL       Use this model
   eva --preset NAME  Use a Native model preset
   eva --no-workers   Work alone
-  eva --yolo         Full access: Eva asks nothing
+  eva --ask WHEN     Choose when Eva asks (smart, edits, changes, everything)
+  eva --yolo         Full access for this start
   eva --add-dir DIR  Open another folder too
 
 Chat (start here):

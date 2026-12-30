@@ -64,7 +64,8 @@ Exit codes:{exits}
 Fields of --json:{fields}
 
 eva -p \"TASK\" does the same as eva run \"TASK\", with the same output and exit codes, but takes only
-the options that eva help all lists for eva alone: -r ID for --session ID, and no --lane or --ask."
+the options that eva help all lists for eva alone. Use --ask to choose when Eva asks and -r ID
+for --session ID. To use --lane, start with eva run."
     )
 }
 
