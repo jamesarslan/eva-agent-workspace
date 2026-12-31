@@ -444,6 +444,61 @@
       "triggers": false
     },
     {
+      "id": "gmail-imap-read",
+      "label": "Gmail inbox (app password)",
+      "category": "mail",
+      "publisher": "Eva",
+      "summary": "Check Gmail access or list recent Gmail inbox previews without changing messages.",
+      "transport": "stdio",
+      "auth": "token",
+      "server": {
+        "command": "eva",
+        "args": [
+          "mcp",
+          "inbox",
+          "gmail-imap-read"
+        ],
+        "env": {
+          "EVA_INBOX_USER": "{username}",
+          "EVA_INBOX_SECRET": "{password}"
+        }
+      },
+      "fields": [
+        {
+          "slot": "username",
+          "label": "Gmail address",
+          "secret": false,
+          "required": true,
+          "kind": "text",
+          "help": "Your complete Gmail or Google Workspace email address.",
+          "placeholder": ""
+        },
+        {
+          "slot": "password",
+          "label": "App-specific password",
+          "secret": true,
+          "required": true,
+          "kind": "text",
+          "help": "Use a Google app password.",
+          "placeholder": ""
+        }
+      ],
+      "setup": [
+        "Open Accounts in Tools. Choose Use in Eva next to your saved Gmail IMAP account."
+      ],
+      "scopes_note": "Reads mail only. Eva cannot send, delete or change messages with this connection.",
+      "read_only_option": {
+        "note": "Always read only."
+      },
+      "docs_url": "https://support.google.com/accounts/answer/185833",
+      "licence": "MIT",
+      "version": "builtin",
+      "requires": [],
+      "network": "imap.gmail.com.",
+      "warning": "Inbox snippets go to the answering model when you grant access. Treat them as untrusted.",
+      "triggers": false
+    },
+    {
       "id": "imap",
       "label": "Mail inbox (IMAP)",
       "category": "mail",

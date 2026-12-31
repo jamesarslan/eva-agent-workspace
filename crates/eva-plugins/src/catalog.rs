@@ -1017,7 +1017,7 @@ fn check_server(
             let inbox = entry.get("id").and_then(Value::as_str).is_some_and(|id| {
                 let env = match id {
                     "gmail-read" | "outlook-read" => serde_json::json!({"EVA_INBOX_SECRET":"{grant}"}),
-                    "icloud-read" => serde_json::json!({"EVA_INBOX_USER":"{username}","EVA_INBOX_SECRET":"{password}"}),
+                    "gmail-imap-read" | "icloud-read" => serde_json::json!({"EVA_INBOX_USER":"{username}","EVA_INBOX_SECRET":"{password}"}),
                     _ => return false,
                 };
                 args == Some(&serde_json::json!(["mcp","inbox",id])) && obj.get("env") == Some(&env)

@@ -26,6 +26,19 @@ pub(crate) enum Action {
     Check {
         account: String,
     },
+    GmailPassword {
+        label: String,
+        username: String,
+        password: String,
+    },
+    GmailFromImap {
+        account: String,
+        label: String,
+    },
+    UseInEva {
+        account: String,
+        enabled: bool,
+    },
     Begin {
         provider: String,
         label: String,
@@ -157,6 +170,85 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
                 .map_err(|_| "Check the account name and vault.")?
                 .id
         }
+        Action::GmailPassword {
+            label,
+            username,
+            password,
+        } => {
+            let label = label_of(label)?;
+            let user = username.trim().to_owned();
+            let password = password.replace(' ', "");
+            if !user.contains('@')
+                || user.chars().any(char::is_control)
+                || password.len() != 16
+                || !password.bytes().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Err("Enter the full Gmail address and a 16-character Google app password.");
+            }
+            Inbox::new("gmail-imap-read", user.clone(), password.clone())?.verify()?;
+            store
+                .save_unassigned_account(
+                    "gmail-imap-read",
+                    &label,
+                    &[("username".into(), user)].into(),
+                    &[("password".into(), password)].into(),
+                )
+                .map_err(|_| "Check the account label and vault.")?
+                .id
+        }
+        Action::GmailFromImap { account, label } => {
+            let label = label_of(label)?;
+            let source = store.account(&account).map_err(|_| AGAIN)?;
+            if source.id != account
+                || source.service != "imap"
+                || source.enabled.paused
+                || source.fields.get("host").map(String::as_str) != Some("imap.gmail.com")
+                || source.fields.get("port").map(String::as_str) != Some("993")
+            {
+                return Err("Choose an active Gmail IMAP account on port 993.");
+            }
+            let user = source.fields.get("username").ok_or(AGAIN)?.to_owned();
+            let password = store.secret(&account, "password").map_err(|_| AGAIN)?;
+            Inbox::new(
+                "gmail-imap-read",
+                user.clone(),
+                password.expose().to_owned(),
+            )?
+            .verify()?;
+            store
+                .save_unassigned_account(
+                    "gmail-imap-read",
+                    &label,
+                    &[("username".into(), user)].into(),
+                    &[("password".into(), password.expose().to_owned())].into(),
+                )
+                .map_err(|_| "Check the account label and vault.")?
+                .id
+        }
+        Action::UseInEva { account, enabled } => {
+            let a = store.account(&account).map_err(|_| AGAIN)?;
+            if a.id != account
+                || !matches!(
+                    a.service.as_str(),
+                    "gmail-read" | "gmail-imap-read" | "icloud-read" | "outlook-read"
+                )
+            {
+                return Err("Choose a read-only inbox connection.");
+            }
+            if enabled {
+                store.verify_inbox_account(&account)?;
+            }
+            set_reader(&store, &account, enabled)?;
+            st.db.append_audit(
+                &actor,
+                "inbox_access",
+                &format!("account={account} enabled={enabled}"),
+            );
+            eva_local::invalidate_plugins_cache();
+            return Ok(
+                json!({"message":if enabled {"Verified. Eva can check access and read recent inbox previews. No mail was opened."} else {"Inbox tools are off for Eva."}}),
+            );
+        }
         Action::Check { account } => {
             let message = store.verify_inbox_account(&account)?;
             st.db
@@ -168,9 +260,41 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
         .append_audit(&actor, "account_connected", &format!("account={id}"));
     eva_local::invalidate_plugins_cache();
     Ok(
-        json!({"account":id,"message":"Connected and verified. Choose who may use this account in Plugins."}),
+        json!({"account":id,"message":"Connected and verified. Choose access under Accounts in Tools."}),
     )
 }
+// Restrict the audience before enabling the native engine. Never broaden
+// an existing grant to another assistant or program.
+fn set_reader<V: eva_plugins::Vault>(
+    store: &PluginStore<V>,
+    id: &str,
+    enabled: bool,
+) -> Result<(), &'static str> {
+    use eva_plugins::OnlyFor;
+    let a = store.account(id).map_err(|_| AGAIN)?;
+    let owner = OnlyFor::Agents(vec!["eva".into()]);
+    if !matches!(
+        a.service.as_str(),
+        "gmail-read" | "gmail-imap-read" | "icloud-read" | "outlook-read"
+    ) || a.enabled.paused
+        || a.enabled.only_for.as_ref().is_some_and(|who| who != &owner)
+        || a.enabled.harnesses.values().any(|&on| on)
+        || a.enabled.freehand_chat_only
+        || a.enabled.eva != Some(false) && a.enabled.only_for.is_none()
+    {
+        return Err("Use Manage access for an account with other sharing choices.");
+    }
+    if enabled {
+        store.set_only_for(id, Some(owner)).map_err(|_| AGAIN)?;
+        store
+            .set_allowed_tools(id, &["check_mail_access", "list_recent_mail"])
+            .map_err(|_| AGAIN)?;
+    }
+    store
+        .set_account_engines(id, enabled, &Default::default())
+        .map_err(|_| AGAIN)
+}
+
 pub(crate) async fn handle(
     State(st): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -207,6 +331,37 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_can_share_only_the_read_only_inbox_with_eva_then_turn_it_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            PluginStore::with_default_catalog(tmp.path(), eva_plugins::MemoryVault::new()).unwrap();
+        let id = store
+            .save_unassigned_account(
+                "gmail-imap-read",
+                "Demo",
+                &[("username".into(), "demo@example.com".into())].into(),
+                &[("password".into(), "example-password".into())].into(),
+            )
+            .unwrap()
+            .id;
+        assert_eq!(store.account(&id).unwrap().enabled.eva, Some(false));
+        set_reader(&store, &id, true).unwrap();
+        let a = store.account(&id).unwrap();
+        assert_eq!(a.enabled.eva, Some(true));
+        assert!(a.enabled.includes("eva", None));
+        assert!(!a.enabled.includes("other", None));
+        assert_eq!(a.allowed_tools, ["check_mail_access", "list_recent_mail"]);
+        set_reader(&store, &id, false).unwrap();
+        assert_eq!(store.account(&id).unwrap().enabled.eva, Some(false));
+        store
+            .set_only_for(
+                &id,
+                Some(eva_plugins::OnlyFor::Agents(vec!["other".into()])),
+            )
+            .unwrap();
+        assert!(set_reader(&store, &id, true).is_err());
+    }
     #[test]
     fn provider_reply_requires_the_initiating_tab_origin_and_actor_once() {
         let tmp = tempfile::tempdir().unwrap();

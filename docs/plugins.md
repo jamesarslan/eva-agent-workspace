@@ -637,10 +637,11 @@ Before starting a `stdio` plugin, Eva checks `PATH` for the required local progr
 
 ## Add mail and Slack accounts
 
-Open Tools and select Plugins. The owner can add a named account from Accounts.
+Open **Tools → Accounts**. The owner can add a named account here or in Plugins.
 Use a different label for each mailbox or workspace. **Check access** contacts
-the provider without fetching message bodies. It checks the current sign-in,
-not access to every channel or folder. Choose **Manage access** to decide
+the provider without fetching message bodies. It checks the current sign-in.
+Choose **Use in Eva** to share an inbox with the default Eva assistant
+and **Turn off for Eva** to stop sharing it. Choose **Manage access** to decide
 which assistants can use a new connection. Remove the connection in Plugins
 and revoke access at the provider when you stop using it.
 
@@ -648,6 +649,15 @@ Gmail and Outlook offer up to ten recent inbox previews. Parts of messages
 can be missing. iCloud uses a read-only IMAP mailbox and may show encoded text.
 These readers cannot send mail. A reply prepared by a routine is a draft in Eva.
 Slack can read public channels available to its bot.
+
+Use **Add Gmail** to sign in with Google or provide a dedicated
+[app password](https://support.google.com/accounts/answer/185833) if Google allows it.
+For a saved Gmail mail trigger, choose **Connect to chat** and review the
+account first. Approval saves a separate inbox connection in the same vault
+using the saved app password. The trigger keeps its own settings. Remove the
+two connections separately. Revoking the shared app password affects both.
+The selected chat model can see requested previews. Connecting an inbox
+does not schedule any checks.
 
 For iCloud, enter the mail username and an [Apple app-specific password](https://support.apple.com/en-la/102525)
 in the account form. Never put the password in a chat.

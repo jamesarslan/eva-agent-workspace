@@ -24,7 +24,10 @@ const AGAIN: &str = "Start sign-in again from Accounts.";
 const SLOW: Duration = Duration::from_secs(12);
 
 pub(crate) fn private_reader(id: &str) -> bool {
-    matches!(id, "gmail-read" | "outlook-read" | "icloud-read")
+    matches!(
+        id,
+        "gmail-read" | "gmail-imap-read" | "outlook-read" | "icloud-read"
+    )
 }
 
 trait Service {
@@ -127,7 +130,11 @@ pub struct Inbox {
 }
 impl Inbox {
     pub fn new(provider: &str, user: String, key: String) -> Checked<Self> {
-        if !matches!(provider, "gmail-read" | "outlook-read" | "icloud-read") || key.is_empty() {
+        if !matches!(
+            provider,
+            "gmail-read" | "gmail-imap-read" | "outlook-read" | "icloud-read"
+        ) || key.is_empty()
+        {
             return Err(AUTH);
         }
         Ok(Self {
@@ -140,8 +147,14 @@ impl Inbox {
         self.query(&Direct, false).map(|_| ())
     }
     pub fn read(&self, tool: &str, args: &Value) -> Checked<Value> {
+        if tool == "check_mail_access" && args == &json!({}) {
+            self.verify()?;
+            return Ok(
+                json!({"access":"verified","scope":"Read recent inbox previews only","messages_read":0,"can_send":false}),
+            );
+        }
         if tool != "list_recent_mail" || args != &json!({}) {
-            return Err("Only list_recent_mail without parameters is supported.");
+            return Err("Use check_mail_access or list_recent_mail without parameters.");
         }
         Ok(
             json!({"coverage":"Up to ten recent inbox messages. Previews can be incomplete or encoded.","messages":self.query(&Direct,true)?}),
@@ -149,6 +162,7 @@ impl Inbox {
     }
     fn query(&self, api: &dyn Service, read: bool) -> Checked<Value> {
         match self.provider.as_str() {
+            "gmail-imap-read" => api.mail("imap.gmail.com", &self.user, &self.key, read),
             "icloud-read" => api.mail("imap.mail.me.com", &self.user, &self.key, read),
             "gmail-read" => {
                 let base = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -232,8 +246,8 @@ impl<V: Vault> PluginStore<V> {
                 }
                 Direct.mail(host, &user, key("password")?.expose(), false)?;
             }
-            "gmail-read" | "outlook-read" | "icloud-read" => {
-                let slot = if a.service == "icloud-read" {
+            "gmail-read" | "gmail-imap-read" | "outlook-read" | "icloud-read" => {
+                let slot = if matches!(a.service.as_str(), "icloud-read" | "gmail-imap-read") {
                     "password"
                 } else {
                     "grant"

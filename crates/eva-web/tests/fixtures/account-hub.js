@@ -9,10 +9,12 @@
     if (!String(url).endsWith("/api/accounts")) return original(url, opts);
     const data = JSON.parse(opts.body);
     calls.push(data);
-    return Promise.resolve(new Response(JSON.stringify(data.action === "list" ? {configured:[]} : {message:"Verified read"}), {headers:{"Content-Type":"application/json"}}));
+    return Promise.resolve(new Response(JSON.stringify(data.action === "list" ? {configured:[]} : {account:"reader",message:"Verified read"}), {headers:{"Content-Type":"application/json"}}));
   };
   try {
-    const box=accountHub([{id:"slack",accounts:[{id:"demo",label:"Team"}]}],{plugins:[]});
+    const box=accountHub([{id:"slack",accounts:[{id:"demo",label:"Team"}]},
+      {id:"imap",accounts:[{id:"mail",label:"Saved",fields:{host:"imap.gmail.com",username:"demo@example.com"}}]}],
+      {plugins:[],changed:()=>{}});
     box.style.cssText="position: fixed; inset: 0 auto auto 0; width: 100%; max-width: 100%";
     document.body.prepend(box);
     const click=name=>[...box.querySelectorAll("button")].find(b=>b.textContent===name).click();
@@ -20,9 +22,19 @@
     click("Check access");
     await wait(()=>box.textContent.includes("Verified read"));
     if(calls[0].account!=="demo")errors.push("wrong account");
+    const button = name => [...document.querySelectorAll("button")].find(b => b.textContent === name);
+    click("Connect to chat");
+    await wait(()=>button("Allow read access"));
+    if(calls.length!==1)errors.push("used saved sign-in without consent");
+    button("Allow read access").click();
+    await wait(()=>calls.length>=3 && button("Close"));
+    if(calls[1].action!=="gmail_from_imap" || calls[1].account!=="mail" ||
+       calls[2].action!=="use_in_eva" || calls[2].account!=="reader" || calls[2].enabled!==true)
+      errors.push("wrong mail grant");
+    button("Close").click();
     click("Add Gmail");
     await wait(()=>document.body.textContent.includes("account-clients.json"));
-    if(calls.length!==2 || calls[1].action!=="list")errors.push("unexpected sign-in");
+    if(calls.length!==4 || calls[3].action!=="list")errors.push("unexpected sign-in");
     if(box.scrollWidth>box.clientWidth+2)errors.push("accounts overflow "+box.scrollWidth+"/"+box.clientWidth+" "+[...box.querySelectorAll("*")].filter(e=>e.getBoundingClientRect().right>box.clientWidth+2).map(e=>e.className).join(","));
     box.remove();
     return errors;

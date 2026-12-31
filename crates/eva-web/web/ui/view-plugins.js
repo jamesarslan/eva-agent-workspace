@@ -607,7 +607,7 @@ function buildPluginsSection({
 
   // "Your apps" above already shows the connected ones.
   const listed = query || scope ? filtered : filtered.filter(p => !p.accounts?.length || expandedPluginIds?.has(p.id));
-  for (const [category, items, quick] of pluginGroups(listed.filter(p => !["gmail-read","outlook-read","icloud-read"].includes(p.id) || p.accounts?.length), !query && !scope)) {
+  for (const [category, items, quick] of pluginGroups(listed.filter(p => !["gmail-read","gmail-imap-read","outlook-read","icloud-read"].includes(p.id) || p.accounts?.length), !query && !scope)) {
     const rows = el("div", { class: category === "Quick picks" ? "rows plugin-quick-tasks" : "rows" });
     catalog.append(el("section", { class: "plugin-group" },
       el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));

@@ -43,6 +43,7 @@ impl McpServerHandler for Reader {
                 (firecrawl_local::READ, "Read a public page from one HTTP or HTTPS website URL as a Markdown excerpt. No JavaScript, login, search or cloud fallback. Only send public URLs without credentials."),
             ]),
             Self::Inbox(inbox) => inbox.verify().map(|_|vec![
+                ("check_mail_access", "Verify inbox access. Reads no messages. Use this alone for questions about whether mail is connected."),
                 ("list_recent_mail", "List up to ten recent inbox messages with short previews. Coverage is limited. Never infer there is no other mail."),
             ]),
             Self::GitHub(repository)=>repository.verify().map(|_|vec![
