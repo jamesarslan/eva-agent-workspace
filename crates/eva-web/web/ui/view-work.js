@@ -5625,6 +5625,13 @@ function lastRouting() {
   return route;
 }
 
+// An idle session has no more events to repaint the header after the agent list arrives.
+export function refreshWorkAgents() {
+  if (state.mode === "session" && state.sessionSlots?.manageSlot?.isConnected && state.session?.project_id) {
+    renderSessionHeader();
+  }
+}
+
 function renderSessionHeader() {
   const slots = state.sessionSlots;
   if (!slots) return;

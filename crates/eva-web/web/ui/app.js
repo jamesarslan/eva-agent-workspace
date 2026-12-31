@@ -248,7 +248,7 @@ import { closeDesktopReview, desktopStream, isDesktopCommand, openDesktopChat } 
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
 import { renderToday, stopToday, refreshToday } from "./view-today.js";
-import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, renderWork, routeFromChat, stopWork } from "./view-work.js";
+import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, refreshWorkAgents, renderWork, routeFromChat, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
   detachTerminalObservers,
@@ -1435,6 +1435,7 @@ function keepAgents(asked, settings, dots = null) {
   state.agentsKnown = true;
   if (settings) state.agentSettings = settings;
   if (dots) state.dots = dots;
+  if (state.route.name === "work") queueMicrotask(refreshWorkAgents);
   if (!state.chatPickerChanged && !state.chatTarget && !state.chatMessages.length) {
     restoreAgentSelector(state.chatDotId);
   }
@@ -2314,16 +2315,7 @@ function ensureProjects() {
 // Names of agents and projects for the side list and Search when the page does not start on Chat.
 function loadSideNames() {
   if (state.needsSignIn || state.route.name === "chat") return;
-  const session = currentSessionRevision();
-  if (!state.dots.length && !agentsReading) {
-    request("/api/agents").catch(() => null).then((index) => {
-      if (state.needsSignIn || session !== currentSessionRevision() || state.dots.length) return;
-      if (Array.isArray(index?.dots) && index.dots.length) {
-        state.dots = index.dots;
-        drawList();
-      }
-    });
-  }
+  if (!state.dots.length && !agentsReading) void refreshAgents();
   void ensureProjects();
 }
 
