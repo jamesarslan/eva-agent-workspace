@@ -168,7 +168,16 @@ const ofBrowser = () => languagesOf(app?.languages?.length ? app.languages : nav
 const forPage = () => "?for=" + ofBrowser().join();
 const hasChosen = () => Boolean(chosen || eva?.languages?.length);
 const languages = () => (hasChosen() ? chosen || eva.languages : ofBrowser());
-const pick = () => choose({ languages: languages(), mac: app, eva });
+let preferTiny = false;
+try { preferTiny = localStorage.getItem("eva.voice.tiny") === "yes"; } catch { /* This tab only. */ }
+const offersTiny = () => eva?.tiny_installed && languages().length && languages().every(code => ["en","sv","tr"].includes(code));
+function pick() {
+  const choice = choose({ languages: languages(), mac: app, eva });
+  if (offersTiny() && (preferTiny || (eva.tiny_default && choice?.ear === "eva"))) {
+    return { ear: "eva", tiny: true, language: "", languages: languages(), missing: [] };
+  }
+  return choice;
+}
 
 function writeLanguages(list) {
   const others = list.join() !== languages().join();
@@ -194,6 +203,13 @@ function openLanguages(trigger) {
       const missing = others.filter((language) => !macHas(app, language) && (setup || !macCanFetch(app, language))).map(languageName).join(", ");
       return {
         languages: languages(), mac: languagesOnMac(),
+        engine: offersTiny() && { id: "tinyasr", text: "Prefer TinyASR", on: preferTiny, stay: true,
+          line: "On this browser, starting with the next recording. Stop to see the transcript.",
+          pick: () => {
+            preferTiny = !preferTiny;
+            try { localStorage.setItem("eva.voice.tiny", preferTiny ? "yes" : "no"); } catch { /* This tab only. */ }
+            paint();
+          } },
         place: choice?.ear && placeName(choice),
         knows: eva?.knows?.length ? eva.knows : [...new Set([...(app?.ready || []), ...(app?.can_fetch || [])].map(baseOf))],
         missing: (missing || (others.length && setup)) && { text: missing ? "Not written down yet: " + missing : "Write down all of them at once",
@@ -274,7 +290,7 @@ function hearWith(mine, choice) {
   const ear = mine.ear = choice.ear === "mac" ? macEar() : evaEar();
   const names = (mine.place.hints?.() || []).filter(Boolean).map((name) => String(name).slice(0, 40));
   ear.start({
-    languages: choice.languages, language: choice.language, hints: [...new Set(names)].slice(0, 60),
+    languages: choice.languages, language: choice.language, tiny: choice.tiny, hints: [...new Set(names)].slice(0, 60),
     onWords: ({ committed, live, final }) => {
       if (mine.ear !== ear || mine.phase === "over") return;
       Object.assign(mine, { committed, live });
@@ -345,7 +361,10 @@ async function wordsOf(mine) {
 
 function land(mine, words) {
   const { waits, place } = mine;
-  if (!words && mine.first) return trouble(mine, { text: "No words understood.", again: true });
+  if (!words && mine.first) return trouble(mine, {
+    text: mine.choice?.tiny && mine.choice.languages.length > 1
+      ? "No words understood. Choose one language and try again." : "No words understood.", again: true,
+  });
   drop(mine);
   if (words) {
     write(mine, words);
@@ -530,7 +549,7 @@ async function setup(method) {
   paint();
 }
 
-const placeName = (choice) => (choice?.ear === "mac" ? "this Mac" : eva?.computer);
+const placeName = (choice) => choice?.tiny ? "TinyASR · " + eva.computer : (choice?.ear === "mac" ? "this Mac" : eva?.computer);
 const setupWords = (what, better) => (better ? "Eva hears English better with another speech model on " : "Speaking needs a speech model on ")
   + eva.computer + ": " + formatSize(what.bytes).replace(/\.\d+ MB/, " MB") + ", once.";
 
@@ -618,7 +637,7 @@ function wire(place) {
   });
 }
 
-const onPage = () => [...places.values()].find(({ nodes }) => nodes.button.isConnected);
+const onPage = () => [...places.values()].find(({ nodes }) => nodes.button.isConnected && !nodes.button.parentElement?.closest("[hidden]"));
 const onScreen = () => (onPage()?.nodes.button.hidden ? null : onPage());
 const covered = () => Boolean(document.querySelector("dialog[open], .box-card"));
 // Where somebody types something else, the key is not ours.

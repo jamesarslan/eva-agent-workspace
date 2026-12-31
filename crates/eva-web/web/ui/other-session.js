@@ -2,6 +2,8 @@
 // it, write into it, answer what it asks and stop it. While it is open and visible, Eva waits for
 // news on that computer. Text from there is only shown. No link, picture or command in it does
 // anything here.
+import { voiceButton, voiceLeaves, voiceLine, voiceListens, voiceSends } from "./voice.js";
+import { joinWords } from "./voice-line.js";
 import { announce, el } from "./dom.js";
 import { copyButton } from "./chat-actions.js";
 import { renderMarkdown } from "./markdown.js";
@@ -73,6 +75,7 @@ let pane = null;
 export function placeThere(viewHost, { there = "", kind = "", id = "", agent = "" } = {}) {
   const key = there && JSON.stringify([there, kind, id, agent]);
   const chat = viewHost?.querySelector(".chat-view:not(.there)");
+  if ((pane?.key || "") !== key || (pane && !chat)) voiceLeaves();
   if (pane && (pane.key !== key || !chat)) {
     pane.stop.abort();
     pane.node.remove();
@@ -315,13 +318,15 @@ function writer(page, put, { then = () => {}, halt = null, queues = false, extra
   const out = () => outbox.get(key);
   const go = roundButton({ type: "button", id: "there-send", name: "Send", on: { click: () => void press() } });
   // A session takes a message while it works, and a chat does not.
-  const stops = () => busy && halt && !(queues && box.value.trim());
+  const mic = "there-voice";
+  const hasText = () => box.value.trim() || voiceListens(mic);
+  const stops = () => busy && halt && !(queues && hasText());
   const paint = () => {
     const off = away(there);
     picker?.lock(Boolean(out()?.going));
     for (const part of extra) part.inert = Boolean(out()?.going);
     if (stops()) return go.say({ sign: "stop", name: "Stop", disabled: off || halting });
-    go.say({ name: "Send", title: off ? whyOff(there) : "Send", disabled: off || !ready() || (picker && !picker.ready()) || Boolean(out()?.going) || !box.value.trim() });
+    go.say({ name: "Send", title: off ? whyOff(there) : "Send", disabled: off || !ready() || (picker && !picker.ready()) || Boolean(out()?.going) || !hasText() });
   };
   const picker = models ? peerModels(page, model, models, position, paint) : null;
   /** What became of the message that was sent last. */
@@ -357,7 +362,7 @@ function writer(page, put, { then = () => {}, halt = null, queues = false, extra
     if (boxes.get(key) === changed) boxes.delete(key);
   });
   async function press() {
-    if (go.disabled) return;
+    if (signal.aborted || go.disabled) return;
     said.replaceChildren();
     if (stops()) {
       halting = true;
@@ -369,6 +374,8 @@ function writer(page, put, { then = () => {}, halt = null, queues = false, extra
       halting = false;
       return paint();
     }
+    // Resolve the words before issuing a ticket. A changed destination needs another Send.
+    if (voiceSends(mic, about()) || !box.value.trim()) return;
     const fields = picker?.fields() || {};
     const text = box.value.trim(), all = text + about() + JSON.stringify(fields), before = out();
     // The other Eva does one ticket once, so the same message keeps it.
@@ -390,8 +397,16 @@ function writer(page, put, { then = () => {}, halt = null, queues = false, extra
     announce(why);
   });
   const where = el("span");
-  const form = el("div", { class: "chat-composer message-box" }, ...extra, picker?.notice, box,
-    boxRow({ plus: el("span", { class: "there-chip" }, icon("computer"), where), model, send: go, id: "there-row" }));
+  const voice = voiceButton({
+    id: mic, input: box, draft: () => key,
+    late: (draft, words) => keepMessage(draft, joinWords(keptMessage(draft) || "", words)),
+    changed: () => { if (!signal.aborted) paint(); },
+    send: destination => {
+      if (!signal.aborted && !stops() && destination === about() && box.isConnected && !node.hidden) void press();
+    },
+  });
+  const form = el("div", { class: "chat-composer message-box" }, ...extra, picker?.notice, voiceLine(mic), box,
+    boxRow({ plus: el("span", { class: "there-chip" }, icon("computer"), where), model, voice, send: go, id: "there-row" }));
   node.append(el("div", { class: "chat-composer-wrap" }, sent, said, form));
   const draw = () => { where.textContent = page.name; where.parentNode.title = "This message goes to " + page.name; picker?.sync(); tell(); paint(); };
   draw();

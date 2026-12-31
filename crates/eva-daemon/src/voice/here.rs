@@ -76,6 +76,11 @@ pub(super) struct Here {
 }
 
 impl Here {
+    pub(super) fn tiny_installed(data: &Path) -> bool {
+        let folder = folder(data);
+        PACKS.into_iter().all(|file| is_whole(&folder, file))
+    }
+
     /// `languages` may be spoken. None means that nobody said which. `no_english` says that the
     /// engine for English did not start here, so whisper writes or is offered, where it can come.
     pub(super) fn look(machine: &dyn Machine, data: &Path, url: &str, languages: &[String], no_english: bool) -> Self {

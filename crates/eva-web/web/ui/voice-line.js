@@ -75,11 +75,12 @@ export function showLanguages(trigger, { read, write }) {
   showList("voice-languages", trigger, {
     label: "Languages you speak", side: "right",
     entries: () => {
-      const { languages, mac, knows, missing, place } = read();
+      const { languages, mac, knows, missing, place, engine } = read();
       const full = languages.length >= MOST;
       const rest = knows.filter((code) => !once.includes(code)).map((code) => ({ id: code, text: languageName(code), pick: () => add(code) }))
         .sort((a, b) => a.text.localeCompare(b.text));
       return [
+        ...(engine ? [engine, "-"] : []),
         ...once.map((code) => {
           const on = languages.includes(code), last = on && languages.length === 1;
           return { id: code, text: languageName(code), on, stay: true, disabled: last || (!on && full), reason: last ? "One language has to stay." : "Five are the most.",

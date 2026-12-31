@@ -135,6 +135,20 @@ async fn without_an_engine_eva_says_that_speech_is_not_set_up() {
 }
 
 #[tokio::test]
+async fn tiny_choice_is_for_one_take_and_never_uses_another_server_by_mistake() {
+    let server = Server::start();
+    let eva = Eva::start(&server.url(), Desk::default()).await;
+    let asked = json!({"languages":["sv"]}).to_string();
+    let route = "/api/voice/takes?engine=tiny";
+    assert_eq!(code(&eva.page("POST", route, asked).await), (409, "not_ready"));
+    let other = json!({"languages":["fr"]}).to_string();
+    assert_eq!(code(&eva.page("POST", route, other).await), (400, "bad_languages"));
+    assert_eq!(eva.status().await.words, Words::Live);
+    let id = eva.begin().await;
+    eva.page("DELETE", &id, "").await;
+}
+
+#[tokio::test]
 async fn speech_becomes_words_while_it_comes_in_and_nothing_of_it_is_kept() {
     let server = Server::start();
     let eva = Eva::start(&server.url(), Desk::default()).await;

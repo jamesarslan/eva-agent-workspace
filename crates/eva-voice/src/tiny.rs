@@ -128,14 +128,15 @@ impl Engine for Tiny {
                 cache.detector = Some(lid);
             }
             let lid = cache.detector.as_ref().ok_or(Trouble::Away)?;
-            let probs = lid.predict(&pcm[..pcm.len().min(16000 * 30)], lid::Mode::Fast);
-            let ranked = lid.restrict(&probs, &allowed);
-            lid.top(&ranked, 1)
-                .first()
-                .filter(|(l, _)| allowed.contains(l))
-                .ok_or(Trouble::Unclear)?
-                .0
-                .to_string()
+            // The raw ranking includes “other” even after restriction. On
+            // short takes it can win. Ask for a recognizer language directly.
+            let Some((candidate, probability)) = lid.detect(&pcm, &allowed) else {
+                return Ok(Heard::default());
+            };
+            if !probability.is_finite() || probability <= 0.0 {
+                return Ok(Heard::default());
+            }
+            candidate
         };
         if stop.is_stopped() {
             return Err(Trouble::Stopped);
