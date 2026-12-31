@@ -6,7 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-31
+
+**Public beta** · [Install Eva](docs/getting-started.md) · [Create an assistant](docs/web.md#project-assistants-and-dream-mode) · [Connect an account](docs/plugins.md#add-mail-and-slack-accounts)
+
 ### Added
+
+- Open a project’s assistant from Work or create a read-only agent in Chat. Review its project, reply style, model and access before saving. Work keeps its own history.
+- Turn on automatic Dream for an agent to learn reply preferences after a correction or a difficult task. Choose Gemini 4 Neon High on Vertex AI or local Muse. See the source chat and undo individual changes. A local-only agent stays local.
+- Add Gmail, Outlook, iCloud Mail and Slack accounts in Tools. Check the connection and choose which agents can use it. Provider sign-in requires a configured OAuth client. Mail access is read-only.
+- Dictate in English, Swedish and Turkish with optional TinyASR packs. Use the microphone in paired chats and Work, then edit the transcript before sending.
+- Review recent exchanges with a local chat recap and find routine results in the briefing inbox.
+- On Windows, installations made with the new Setup program can use the built-in updater.
 
 - Chat shows active routines on the same schedule before you save another one for an existing agent.
 

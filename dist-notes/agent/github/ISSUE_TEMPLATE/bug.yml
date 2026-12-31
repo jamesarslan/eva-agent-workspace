@@ -22,6 +22,6 @@ body:
     id: where
     attributes:
       label: Version, system and terminal
-      placeholder: "eva 0.29.0, Fedora 44, tmux in Ghostty"
+      placeholder: "eva 0.30.0, Fedora 44, tmux in Ghostty"
     validations:
       required: true

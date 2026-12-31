@@ -1,10 +1,12 @@
-# Eva 0.29.0 (public beta)
+# Eva 0.30.0 (public beta)
 
-[Connect an MCP server](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.29.0/docs/plugins.md#native-tool-calls) to use it from Eva Native. Open a tool step in Work to inspect its saved input and output.
+[Create an assistant and choose a Dream reviewer](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#project-assistants-and-dream-mode) · [Add mail or Slack](https://jamesarslan.github.io/eva-agent-workspace/docs/plugins/#add-mail-and-slack-accounts) · [Use TinyASR dictation](https://jamesarslan.github.io/eva-agent-workspace/docs/voice/#english-swedish-and-turkish-with-tinyasr)
+
+[Connect an MCP server](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.30.0/docs/plugins.md#native-tool-calls) to use it from Eva Native. Open a tool step in Work to inspect its saved input and output.
 
 Give Eva a bug and a test. When the model says the work is done, Eva runs the test. If it fails, Eva sends the result back to the model and tries again. If the last check fails, Eva tells you.
 
-[Download v0.29.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.29.0) · [Install on macOS, Windows or Linux](https://jamesarslan.github.io/eva-agent-workspace/guide/) · [Watch the 36-second example](https://jamesarslan.github.io/eva-agent-workspace/#film)
+[Download v0.30.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.30.0) · [Install on macOS, Windows or Linux](https://jamesarslan.github.io/eva-agent-workspace/guide/) · [Watch the 36-second example](https://jamesarslan.github.io/eva-agent-workspace/#film)
 
 ## Why a separate test helps
 
@@ -43,12 +45,12 @@ For optional text chats, the owner can [connect Telegram or WhatsApp Business](h
 
 - Eva normally works with your user permissions. The operating system sandbox is optional. [Permission rules](https://jamesarslan.github.io/eva-agent-workspace/docs/safety/) can miss risky steps. In a December test of the fixed rules, 60 of 254 known dangerous steps and 7 of 40 previously unseen ones ran without a question. [Read the results](https://jamesarslan.github.io/eva-agent-workspace/docs/results/).
 - Hosted models can receive prompts, history and tool output. Built-in web search can send search terms outside your computer even when the model runs locally. `--no-web` turns off the built-in web tools for one CLI run or chat. [Web settings](https://jamesarslan.github.io/eva-agent-workspace/docs/web-reading/#web-search) · [Privacy details](https://jamesarslan.github.io/eva-agent-workspace/docs/privacy-and-security/)
-- Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.29.0/LICENSE). Other software, model weights and provider services retain their own terms.
-- The public beta can still change. Unsigned downloads can trigger system warnings. [Check the download](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.29.0/SHA256SUMS) · [Update or remove Eva](https://jamesarslan.github.io/eva-agent-workspace/docs/maintenance/)
+- Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.30.0/LICENSE). Other software, model weights and provider services retain their own terms.
+- The public beta can still change. Unsigned downloads can trigger system warnings. [Check the download](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/SHA256SUMS) · [Update or remove Eva](https://jamesarslan.github.io/eva-agent-workspace/docs/maintenance/)
 
 ## What was measured
 
-Two development builds of Eva passed 95 and 90 of 112 attempts on 56 public tasks. Goose 1.64.0 passed 93. All three used the same local 30B model on one RTX 5090. The differences are too small to establish a winner. The study did not test v0.29.0. [Every task and how it was measured](https://jamesarslan.github.io/eva-agent-workspace/docs/results/)
+Two development builds of Eva passed 95 and 90 of 112 attempts on 56 public tasks. Goose 1.64.0 passed 93. All three used the same local 30B model on one RTX 5090. The differences are too small to establish a winner. The study did not test v0.30.0. [Every task and how it was measured](https://jamesarslan.github.io/eva-agent-workspace/docs/results/)
 
 [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/) · [Reading guide for agents](https://jamesarslan.github.io/eva-agent-workspace/AGENTS.md) · [Short index](https://jamesarslan.github.io/eva-agent-workspace/llms.txt) · [Full reference](https://jamesarslan.github.io/eva-agent-workspace/llms-full.txt)
 

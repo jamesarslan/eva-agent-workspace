@@ -123,6 +123,22 @@ With the message, the model gets the title and the ID of what you mentioned. For
 
 A mentioned file is written as `@path` in the text. The coding agents read it from there. Eva Native can open it with its own file tools.
 
+### Project assistants and Dream mode
+
+Open a project in **Work** and choose **Create agent**. Give the assistant a name and a job. Choose the reply style and model, check the project and access, then save. You can also start from **Agents → New agent**. A new read-only assistant gets its own conversation. Your Work history, attachments and connected accounts stay separate.
+
+To set up automatic learning in Eva Native Chat, open **Agents** and choose **Dream mode** on the agent card. On a simple read-only assistant, open **Personality** instead. Turn on Dream, choose the reviewer and save once. This choice leaves the answering model alone.
+
+- **Automatic · Gemini 4 Neon High** uses Vertex AI to review new requests from eligible cloud chats. This is the first choice for general agents. Provider charges can apply.
+- **Automatic · Local Muse** uses a configured Muse Glimmer server on the computer running Eva. A local-only assistant cannot choose Vertex. If Muse is unavailable, the review cannot run. There is no cloud fallback.
+- **Review first** on a read-only assistant uses the answering model to propose drafts. Choose **Add to instructions**, edit the text and save the personality to keep a draft.
+
+Try saying “From now on I prefer a single practical check with every plan.” Let the conversation go quiet for at least 30 seconds. Open the agent again and choose **Refresh changes**. Start another chat with the same agent in the same project and ask for a plan. The answer can now include a way to verify the result. **Source chat** opens the evidence. **Undo** restores the previous choice for that kind of change.
+
+A correction, a standing preference or a difficult task can trigger a review. The automatic reviewer sees recent eligible user requests, the reason for the review and the existing choices. It receives no tools, chat attachments or tool output. Eva saves at most two choices per review from a fixed set of habits covering language, detail, examples, verification, troubleshooting, planning and summaries. A later correction can replace one of them. The reviewer can also leave everything unchanged.
+
+Choices apply to future replies in that agent and project. Automatic Dream cannot grant access, send messages, edit files or change model weights. Turning it off pauses those defaults. The learning setting in **Skills** must be **On** for automatic changes. Desktop skill learning in Work has its own controls.
+
 ### Give an agent a main model and a worker
 
 In **Agents**, open **Edit → Models → Copy a Native preset**. Choose a [saved preset](models-and-lanes.md#native-presets) and review both models. **Copy models** puts the choices in the editor. Adjust the main model, worker or reasoning level and choose **Save changes**. The saved preset and other agents stay as they were. Later edits to the preset do not change these copies.

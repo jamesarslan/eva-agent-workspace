@@ -2,7 +2,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 
 PackageIdentifier: EvaContributors.Eva
-PackageVersion: 0.29.0
+PackageVersion: 0.30.0
 PackageLocale: en-US
 Publisher: Eva contributors
 PublisherUrl: https://jamesarslan.github.io/eva-agent-workspace/
@@ -17,7 +17,7 @@ UpgradeBehavior: install
 MinimumOSVersion: 10.0.0.0
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.29.0/Eva-0.29.0-windows-x86_64-setup.exe
+    InstallerUrl: https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/Eva-0.30.0-windows-x86_64-setup.exe
     InstallerSha256: REPLACE_WITH_WINDOWS_SETUP_SHA256
     ProductCode: '{CFC9EE56-8BBE-4101-B766-DBB12B7E449A}_is1'
 ManifestType: singleton
