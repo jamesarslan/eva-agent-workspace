@@ -3995,17 +3995,21 @@ export function renderChat(
     // The welcome card already says that a model is missing, with the same link.
     || (missing && thread.querySelector?.("#chat-welcome")) ? null : buildNoModelBar(lanesData, lanesUnavailable, missing);
 
+  // Keep view navigation with the conversation. Only the editor needs to
+  // stay pinned when someone scrolls back through a long thread.
+  if (!locked && !chatConnection && onOpenChatWork) {
+    view.append(conversationSwitch("chat-work-switch", false, () => {
+      if (voiceListens("chat-voice")) return announce("Finish dictation before changing views.");
+      if (returnToWork) returnToWork(input.value);
+      else onOpenChatWork(input.value, projectId);
+    }, returnToWork ? "Return to your Work session with this text" : "Review this draft in Work"));
+  }
   view.append(
     el(
       "div",
       { class: "chat-composer-wrap" },
       history?.undoBar(),
       noModelBar,
-      !locked && !chatConnection && onOpenChatWork && conversationSwitch("chat-work-switch", false, () => {
-        if (voiceListens("chat-voice")) return announce("Finish dictation before changing views.");
-        if (returnToWork) returnToWork(input.value);
-        else onOpenChatWork(input.value, projectId);
-      }, returnToWork ? "Return to your Work session with this text" : "Review this draft in Work"),
       form,
     ),
   );
