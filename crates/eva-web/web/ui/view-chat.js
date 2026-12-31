@@ -11,6 +11,7 @@ import { nextSteps } from "./persistent.js";
 import { saysRefused } from "./plugin-key.js";
 
 import {
+  announce,
   clear,
   el,
   formatClockTime,
@@ -43,7 +44,7 @@ import { ownWords } from "./own-words.js";
 import { chatChangePlace, chatChangeTarget, isNativeChat, lastChange } from "./last-change.js";
 import { refreshMenu, writerName } from "./model-store.js";
 import { commandMenu, pageCommand } from "./chat-commands.js";
-import { boxRow, closeBox, listButton, roundButton } from "./message-box.js";
+import { boxRow, closeBox, conversationSwitch, listButton, roundButton } from "./message-box.js";
 import { modeButton } from "./box-mode.js";
 import { mentionMenu, mentionNodes, mentionRow } from "./chat-references.js";
 import { emptyChat, exampleQuestions, examplePicker, isMain } from "./chat-welcome.js";
@@ -3118,6 +3119,7 @@ export function renderChat(
     onEarlySend,
     onJumpLatest = null,
     onOpenChatWork = null,
+    returnToWork = null,
     onStop,
     onContinue,
     onNextStep = null,
@@ -3993,6 +3995,15 @@ export function renderChat(
     // The welcome card already says that a model is missing, with the same link.
     || (missing && thread.querySelector?.("#chat-welcome")) ? null : buildNoModelBar(lanesData, lanesUnavailable, missing);
 
+  // Keep view navigation with the conversation. Only the editor needs to
+  // stay pinned when someone scrolls back through a long thread.
+  if (!locked && !chatConnection && onOpenChatWork) {
+    view.append(conversationSwitch("chat-work-switch", false, () => {
+      if (voiceListens("chat-voice")) return announce("Finish dictation before changing views.");
+      if (returnToWork) returnToWork(input.value);
+      else onOpenChatWork(input.value, projectId);
+    }, returnToWork ? "Return to your Work session with this text" : "Review this draft in Work"));
+  }
   view.append(
     el(
       "div",

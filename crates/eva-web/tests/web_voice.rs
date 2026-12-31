@@ -50,6 +50,11 @@ fn spoken_words_stay_with_the_chat_where_they_began_and_nothing_is_kept_after_le
 }
 
 #[test]
+fn spoken_work_tasks_move_between_views_without_starting_a_session() {
+    run("speaking before a Work session", "/chat/eva/th-main", include_str!("fixtures/voice-launch.js"));
+}
+
+#[test]
 fn speaking_in_work_leaves_the_agent_alone_and_goes_out_as_queue_or_steer() {
     run("speaking in Work", "/work/s/ws_work1", include_str!("fixtures/voice-work.js"));
 }

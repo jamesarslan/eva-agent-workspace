@@ -4,7 +4,7 @@ import { workPluginLaunch, workPluginPicker, workPluginTool } from "./work-plugi
 import { keptImages, ompSession, planCard, workSkillPicker } from "./work-omp.js";
 import { draftHere, keepMessage, keptMessage, onResume, openDraft, restoreScroll, takeDraft } from "./drafts.js";
 import { handoff, relayCard } from "./watch-sources.js";
-import { boxIsOpen } from "./message-box.js";
+import { boxIsOpen, conversationSwitch } from "./message-box.js";
 import { chatModes, lastChosenMode, rememberMode, toWorkTrust } from "./box-mode.js";
 import { filesWent, goodFiles, sendWithSession, sentFiles, workFiles } from "./chat-attachments.js";
 import { takeFiles } from "./file-drop.js";
@@ -47,7 +47,7 @@ import { workModelView } from "./work-model-button.js";
 import { goalReport, nextSteps, persistence } from "./persistent.js";
 import { foldSteps, groupTime, groupWords, helperDetails, helperProgress, MODEL_WAIT } from "./step-groups.js";
 import { handleTemplateCommand, templateCommand, withTemplates } from "./template-picker.js";
-import { voiceLine, voiceListens, voiceSends } from "./voice.js";
+import { releaseVoice, voiceButton, voiceLine, voiceListens, voiceSends } from "./voice.js";
 import { joinWords } from "./voice-line.js";
 import {
   directChatAccounts, formatOmpProviderLabel, hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo,
@@ -591,6 +591,7 @@ function reportNeedsYou(count) {
 function closeOpenDialog() {
   if (state.openDialog) {
     const dlg = state.openDialog;
+    releaseVoice("work-launch-voice", dlg.querySelector("#work-launch-prompt"));
     state.openDialog = null;
     try {
       if (dlg.open) dlg.close();
@@ -796,6 +797,23 @@ function nativeChatPresetAvailable(report, preset) {
 }
 export function prepareWorkLaunch(projectId, prompt, choice = null) {
   preparedLaunch = { projectId: String(projectId || ""), prompt: String(prompt || ""), choice };
+}
+
+// Return to an existing session without submitting a turn or replacing a newer draft.
+export function returnWorkDraft(id, before, text) {
+  const same = state.sessionId === id;
+  const stored = keptMessage(id);
+  if ((same && state.composerDraft && state.composerDraft !== before) || (stored && stored !== before)) return false;
+  if (text.trim()) {
+    keepMessage(id, text);
+    if (keptMessage(id) !== text) {
+      keepMessage(id, stored);
+      return false;
+    }
+    if (same) { state.composerDraft = text; state.pendingSubmissionId = ""; }
+  }
+  navigateTo("#/work/s/" + encodeURIComponent(id));
+  return true;
 }
 
 export function discardWorkLaunch() {
@@ -2043,7 +2061,7 @@ function resumeLauncher(draft) {
     renderHubIntoSlots();
     return;
   }
-  openLauncherDialog(projectId, prompt, choice && { ...choice, onStarted: draft.held?.onStarted }, draft);
+  openLauncherDialog(projectId, prompt, choice && { ...choice, onStarted: draft.held?.onStarted, onChat: draft.held?.onChat }, draft);
 }
 
 // The first message of a new session with its files. When that fails, the session opens with the text
@@ -2883,7 +2901,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   // Let people type as soon as the dialog opens. Wait for the model, access and
   // plugin checks before a click or Enter can submit an older selection.
   function syncSubmit() {
-    submitBtn.disabled = submitting || refreshing || everything.pending() || files.reading() || launchCheckFailed || !folderRow.box.hidden || !state.presets || launchBlocked ||
+    submitBtn.disabled = submitting || voiceListens("work-launch-voice") || refreshing || everything.pending() || files.reading() || launchCheckFailed || !folderRow.box.hidden || !state.presets || launchBlocked ||
       !selectedTrust || primaryUnavailable() || presetUnavailable() ||
       needsNativeModel(selectedHarness, selectedPreset) || Boolean(conflict()) || Boolean(pluginPicker.waiting()) ||
       skillPicker.waiting();
@@ -3304,6 +3322,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   function syncLaunchLabel() {
     submitBtn.setAttribute("aria-busy", String(submitting || refreshing || files.reading()));
     submitBtn.textContent = submitting ? "Starting…" : refreshing ? "Checking setup…" : files.reading() ? "Reading files…"
+      : voiceListens("work-launch-voice") ? "Finish dictation first"
       : everything.chosen() ? "Start with everything allowed" : "Start session";
   }
 
@@ -3373,6 +3392,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     },
   });
 
+  const launchMic = voiceButton({
+    id: "work-launch-voice", input: promptInput, draft: () => promptInput,
+    hints: () => [findProject()?.name, harnessLabel(selectedHarness)],
+    changed: () => { if (dialog.open) syncSubmit(); },
+    // Starting a session always needs an explicit press after transcription.
+    send: () => {}, late: () => {},
+  });
+  dialog.addEventListener("close", () => releaseVoice("work-launch-voice", promptInput), { once: true });
+
   const files = workFiles({ id: "work-launch-files", changed: () => {
     addFiles.disabled = submitting;
     if (files.list().length) clear(errorSlot);
@@ -3391,6 +3419,21 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     class: "work-dialog-error",
     attrs: { role: "alert", "data-launcher-error": "true" },
   });
+  function switchToChat() {
+    if (submitting) return;
+    const problem = voiceListens("work-launch-voice") ? "Finish dictation before changing views."
+      : !folderRow.box.hidden || !findProject() ? "Choose a project first."
+      : files.reading() || files.list().length ? "Remove attachments before moving this text to Chat."
+      : choice?.fromChat ? choice.onChat?.(promptInput.value)
+      : state.ctx.workChat(findProject().id, promptInput.value);
+    if (problem !== true) {
+      errorSlot.replaceChildren(notice("warn", problem || "The original chat is unavailable. Your draft is still here."));
+      return;
+    }
+    if (choice?.fromChat) unfinished.done();
+    else park();
+    dialog.close();
+  }
   const submitBtn = el("button", {
     class: "btn primary",
     type: "submit",
@@ -3424,6 +3467,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       on: {
         submit: async (ev) => {
           ev.preventDefault();
+          if (voiceListens("work-launch-voice")) return;
           if (!submitting && handleTemplateCommand(promptInput, "Work")) return;
           if (submitting || submitBtn.disabled || !selectedTrust || presetUnavailable() || primaryUnavailable() || conflict() ||
               workConnectionInfo(connectionReport, selectedHarness, connection).blocked) return;
@@ -3546,12 +3590,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           projectPath,
         ),
         el("div", { class: "field work-launch-task" },
-          el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
-            "Task", el("span", { class: "work-task-optional", text: "Optional" })),
+          el("div", { class: "work-task-heading" },
+            el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
+              "Task", el("span", { class: "work-task-optional", text: "Optional" })),
+            state.ctx.workChat && conversationSwitch("work-launch-switch", true, switchToChat,
+              choice?.fromChat ? "Return this text to the original chat" : "Continue this text in Eva Chat for this project"),
+          ),
           files.row,
+          voiceLine("work-launch-voice"),
           withTemplates(promptInput, "Work"),
           promptSecrets,
-          el("div", {}, addFiles, files.chooser),
+          el("div", { class: "work-launch-tools" }, addFiles, files.chooser, launchMic),
         ),
         el("div", { class: "work-launch-settings" }, optionsPanel, pluginPicker.box, skillPicker.box, rememberRow),
       ),
@@ -3625,7 +3674,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     snapshot: draftValues,
     // Models and access can change while they load. Only a choice made here counts.
     compare: () => { const { open, scroll, ...values } = draftValues(); return { ...values, files: files.list().map((file) => file.name) }; },
-    held: () => ({ onStarted: choice?.onStarted, source: draftSource, files: files.list() }),
+    held: () => ({ onStarted: choice?.onStarted, onChat: choice?.onChat, source: draftSource, files: files.list() }),
   });
   dialog.addEventListener("close", unfinished.end, { once: true });
   if (saved) {
@@ -4141,6 +4190,14 @@ function mountSessionShell(host) {
     omp.row,
     files.row,
     files.chooser,
+    state.ctx.workChat && conversationSwitch("work-session-switch", true, () => {
+      const session = state.session;
+      if (!session?.project_id || session.id !== state.sessionId || state.composerBusy) return;
+      const problem = voiceListens("work-voice") ? "Finish dictation before changing views."
+        : files.list().length ? "Remove attachments before moving this text to Chat."
+        : state.ctx.workChat(session.project_id, composerInput.value, session.id);
+      if (problem !== true) { state.composerError = problem; syncComposerButtons(); }
+    }, "Continue this text in Eva Chat for this project"),
     voiceLine("work-voice"),
     templateCommand(composerInput, "Work"),
     box.row,

@@ -248,7 +248,7 @@ import { closeDesktopReview, desktopStream, isDesktopCommand, openDesktopChat } 
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
 import { renderToday, stopToday, refreshToday } from "./view-today.js";
-import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, refreshWorkAgents, renderWork, routeFromChat, stopWork } from "./view-work.js";
+import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, refreshWorkAgents, renderWork, returnWorkDraft, routeFromChat, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
   detachTerminalObservers,
@@ -2825,6 +2825,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onJumpLatest: scrollViewToBottom,
       onReviewSwitch: reviewChatSwitch,
       onOpenChatWork: (text, project) => openChatTask(text, project, destination),
+      returnToWork: linkedWork() ? returnToWork : null,
       retryReview: state.chatRetry,
       onReviewRetry: reviewChatRetry,
       onCancelRetry: cancelChatRetry,
@@ -3008,6 +3009,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "work") {
     updatePageChrome(params?.session ? "Session" : params?.project ? "Project" : "Work", "Work");
     renderWork(host, {
+      workChat: openWorkChat,
       quickAgent: healthHasFeature("chat_schedule") ? quickAgent : null,
       projectAgents: project => state.dots.filter(d => d.enabled && !state.agentSettings[d.id]?.archived
         && state.agentSettings[d.id]?.options?.project === project),
@@ -6115,6 +6117,43 @@ async function readsDone() {
   return false;
 }
 
+// Only the unsent text crosses views. Keep a way back to the same Work session in this tab.
+let workLink = null;
+function linkedWork() {
+  return workLink && currentSessionRevision() === workLink.revision && composerKey() === workLink.key &&
+    activeChatProjectId() === workLink.project;
+}
+
+function openWorkChat(project, raw, session = "") {
+  if (state.needsSignIn || state.chatCreatingThread || state.route.name !== "work") return "Wait for Chat to finish opening.";
+  const key = composerKey("eva", "", true, project);
+  const saved = state.chatComposers.get(key);
+  const text = protectedDraftText(raw);
+  const inUse = composerKey() === key
+    ? state.chatFiles.length || state.chatEdit || state.chatRetry || state.chatQueue.length || state.chatDraft && state.chatDraft !== text
+    : saved && (saved.files?.length || saved.edit || saved.retry || saved.queue?.length || saved.draft && saved.draft !== text);
+  if (text && inUse) return "There’s already a Chat draft for this project. Finish it first. Your Work draft is still here.";
+  state.firstStepsChecked = true;
+  startNewChat(project, "eva");
+  if (text) state.chatDraft = text;
+  workLink = session && !inUse ? { key, session, project, before: text, revision: currentSessionRevision() } : null;
+  state.setupChatFocus = key;
+  window.location.hash = "#/";
+  return true;
+}
+
+function returnToWork(text) {
+  if (!linkedWork() || state.needsSignIn || state.chatCreatingThread || state.chatStreaming || state.chatRetry) return;
+  if (state.chatFiles.length || !returnWorkDraft(workLink.session, workLink.before, protectedDraftText(text))) {
+    state.chatSendIssue = state.chatFiles.length ? "Remove attachments before changing views."
+      : "Couldn’t move this text safely. Check the draft in your Work session.";
+    renderKeepingFocus();
+    return;
+  }
+  state.chatDraft = "";
+  workLink = null;
+}
+
 // This is an explicit handoff of the editor contents, never of the previous
 // turns, tool permissions or a saved Work profile. No session starts here.
 async function openChatTask(rawText, project, rendered) {
@@ -6185,6 +6224,12 @@ async function openChatTask(rawText, project, rendered) {
         : null;
     prepareWorkLaunch(folder.id, text, {
       ...match, fromChat: true, allowEverything, chatPlugins: Boolean(refreshed.plugins?.length), files,
+      onChat: edited => {
+        if (!current()) return "The original chat changed. Your Work draft is still here.";
+        state.chatDraft = protectedDraftText(edited);
+        window.location.hash = "#/";
+        return true;
+      },
       onStarted: sent => {
         if (sent !== text || draft.trim() !== text || !current()) return;
         state.chatDraft = "";
@@ -7158,8 +7203,10 @@ function enterCreatedThread(from, created) {
   }
   const key = chatModeKey();
   const mode = state.chatAccess.get(key) || (chatDestination().modeChosen ? lastChosenMode() : "");
+  const followsWork = linkedWork();
   state.chatThreadId = created.id;
   state.chatNewDraft = false;
+  if (followsWork && created.project_id === workLink.project) workLink.key = composerKey();
   state.chatThreads = [created, ...state.chatThreads.filter((t) => t.id !== created.id)];
   keepChatChoices(from);
   persistChatSelection();

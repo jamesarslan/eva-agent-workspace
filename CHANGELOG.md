@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Switch between Chat and Work with an unsent draft and dictate the initial task in the session dialog.
 - Open a project’s assistant from Work or create a read-only agent in Chat. Review its project, reply style, model and access before saving. Work keeps its own history.
 - Turn on automatic Dream for an agent to learn reply preferences after a correction or a difficult task. Choose Gemini 4 Neon High on Vertex AI or local Muse. See the source chat and undo individual changes. A local-only agent stays local.
 - Add Gmail, Outlook, iCloud Mail and Slack accounts in Tools. Check the connection and choose which agents can use it. Provider sign-in requires a configured OAuth client. Mail access is read-only.

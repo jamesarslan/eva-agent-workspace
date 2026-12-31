@@ -48,6 +48,56 @@
 .box-file-remove:hover { background: var(--surface-hover); color: var(--text); }
 .box-file-remove .icon { width: 14px; height: 14px; }
 .work-launch-task .box-file-row { margin-bottom: var(--space-3); }
+.composer-switch.segmented {
+  align-self: flex-start;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--surface-control);
+}
+.composer-switch.segmented .seg-btn {
+  min-height: 32px;
+  padding: 4px 12px;
+  margin: 0;
+  font-size: var(--text-base);
+  border: 0;
+  border-radius: 999px;
+  white-space: nowrap;
+  color: var(--text-muted);
+  background: transparent;
+}
+.composer-switch.segmented .seg-btn:hover { color: var(--text); background: var(--surface-hover); }
+.composer-switch.segmented .seg-btn[aria-pressed="true"] { color: var(--text); background: var(--surface); box-shadow: var(--shadow-1); }
+.chat-view > .composer-switch {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  margin-block-end: calc(-1 * var(--space-4));
+}
+@media (max-width: 640px) {
+  .chat-view > .composer-switch .seg-btn { min-height: 44px; }
+  .chat-composer-wrap .chat-composer.message-box { padding-block: var(--space-4); }
+}
+.work-task-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-block-end: var(--space-2);
+}
+.work-launch-task .work-task-heading .field-label { margin: 0; }
+@media (max-width: 380px) {
+  .work-task-heading .composer-switch.segmented .seg-btn { padding-inline: var(--space-4); }
+}
+.work-launch-tools { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-block-start: var(--space-2); }
+.work-launch-tools .btn { white-space: normal; text-align: start; }
+.work-launch-tools .box-pick.is-voice { background: var(--surface-control); }
+.work-launch-task .voice-line { flex-wrap: wrap; margin-block-end: var(--space-3); }
+@media (pointer: coarse) {
+  .composer-switch.segmented .seg-btn { min-height: 40px; }
+}
 .box-file-problem { color: var(--text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .box-file-problem .btn { display: inline; min-height: 0; padding: 0; white-space: normal; text-align: start; }
 /* First, because its reason must be seen without scrolling. */
