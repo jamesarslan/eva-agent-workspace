@@ -296,16 +296,26 @@ fn choices(reply: &str) -> Vec<String> {
     let Ok(answer) = serde_json::from_str::<Answer>(raw) else {
         return vec![];
     };
-    let mut seen = BTreeSet::new();
-    if answer.choices.len() > 2
-        || !answer
-            .choices
-            .iter()
-            .all(|s| habit(s).is_some_and(|(slot, _)| seen.insert(slot)))
-    {
+    if answer.choices.len() > 2 {
         return vec![];
     }
-    answer.choices
+    let mut chosen = Vec::new();
+    let mut seen = BTreeSet::new();
+    for token in &answer.choices {
+        // Muse sometimes repeats the complete menu entry. Only accept its
+        // prefix if it names the actual slot of this exact choice.
+        let (prefix, code) = token
+            .split_once('/')
+            .map_or((None, token.as_str()), |(slot, code)| (Some(slot), code));
+        let Some((slot, _)) = habit(code) else {
+            return vec![];
+        };
+        if prefix.is_some_and(|p| p != slot) || !seen.insert(slot) {
+            return vec![];
+        }
+        chosen.push(code.to_owned());
+    }
+    chosen
 }
 
 fn active(c: &Connection, id: &str, project: Option<&str>) -> Result<Vec<Value>, String> {
@@ -431,6 +441,17 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_only_matching_slot_names_in_a_local_review() {
+        assert_eq!(
+            choices(r#"{"choices":["language/swedish","verify"]}"#),
+            ["swedish", "verify"]
+        );
+        assert!(choices(r#"{"choices":["length/swedish"]}"#).is_empty());
+        assert!(choices(r#"{"choices":["language/swedish","english"]}"#).is_empty());
+        assert!(choices(r#"{"choices":["language/"]}"#).is_empty());
+    }
 
     #[test]
     fn dream_respects_local_only_and_sets_vertex_to_high() {
