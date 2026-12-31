@@ -5,6 +5,7 @@ pub(crate) mod apps;
 pub(crate) mod audience;
 pub(crate) mod copy;
 pub(crate) mod files;
+pub(crate) mod dream;
 pub(crate) mod guide;
 pub(crate) mod learning;
 pub(crate) mod own_skills;
@@ -142,6 +143,9 @@ pub(crate) struct Options {
     pub shared_memory: bool,
     pub recall: bool,
     pub disable_learning: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hosted_dream: bool,
+    pub(crate) dream_mode: dream::Mode,
     pub ask_changes: bool,
     pub full: bool,
     pub full_projects: Vec<String>,
@@ -206,6 +210,8 @@ impl Default for Options {
             recall: false,
             full: false,
             disable_learning: false,
+            hosted_dream: false,
+            dream_mode: dream::Mode::Review,
             ask_changes: false,
             full_projects: Vec::new(),
             workers: 4,
@@ -832,7 +838,7 @@ pub(super) async fn list(State(st): State<AppState>, headers: HeaderMap) -> Resp
                 .filter(|dot| !settings.get(&dot.id).is_some_and(|p| p.custom || p.archived))
                 .filter_map(|dot| dot.starter_help().map(|help| (dot.id.as_str(), help)))
                 .collect::<BTreeMap<_, _>>();
-            Json(json!({"dots":dots,"agent_settings":settings,"starters":starters,"machines":machines,"life":life,
+            Json(json!({"dots":dots,"agent_settings":settings,"learning":own_skills::Learning::chosen(&st.db),"starters":starters,"machines":machines,"life":life,
                 "linux":cfg!(target_os="linux"),"mac":cfg!(target_os="macos"),"level":eva_worklevel::current_level(&st.db.data_dir()).as_str()})).into_response()
         }
         _ => (

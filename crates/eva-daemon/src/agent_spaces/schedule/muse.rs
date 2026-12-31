@@ -21,37 +21,43 @@ struct Muse {
     model: String,
 }
 
+fn on_this_computer(lane: &eva_router::Lane) -> Option<Muse> {
+    if !lane.enabled || !lane.matches_purpose(ModelPurpose::FastTool) {
+        return None;
+    }
+    let LaneKind::OpenAi {
+        base_url,
+        model,
+        api_key,
+        service,
+        ..
+    } = &lane.kind
+    else {
+        return None;
+    };
+    let id = model.rsplit('/').next()?.to_ascii_lowercase();
+    if !(id == "muse-glimmer" || id.starts_with("muse-glimmer-"))
+        || !api_key.is_empty()
+        || !service.is_empty()
+    {
+        return None;
+    }
+    let base = eva_local::server_models::loopback_base(base_url).ok()?;
+    // Never consult a resolver for localhost or send through a configured proxy.
+    let base = base.replacen("http://localhost:", "http://127.0.0.1:", 1);
+    let host = url::Url::parse(&base).ok()?;
+    if !matches!(host.host_str(), Some("127.0.0.1" | "[::1]")) {
+        return None;
+    }
+    Some(Muse { base, model: model.clone() })
+}
+
 fn local(cfg: &EvaConfig) -> Option<Muse> {
-    cfg.effective_lanes().into_iter().find_map(|lane| {
-        if !lane.enabled || !lane.matches_purpose(ModelPurpose::FastTool) {
-            return None;
-        }
-        let LaneKind::OpenAi {
-            base_url,
-            model,
-            api_key,
-            service,
-            ..
-        } = lane.kind
-        else {
-            return None;
-        };
-        let id = model.rsplit('/').next()?.to_ascii_lowercase();
-        if !(id == "muse-glimmer" || id.starts_with("muse-glimmer-"))
-            || !api_key.is_empty()
-            || !service.is_empty()
-        {
-            return None;
-        }
-        let base = eva_local::server_models::loopback_base(&base_url).ok()?;
-        // Never consult a resolver for localhost or send through a configured proxy.
-        let base = base.replacen("http://localhost:", "http://127.0.0.1:", 1);
-        let host = url::Url::parse(&base).ok()?;
-        if !matches!(host.host_str(), Some("127.0.0.1" | "[::1]")) {
-            return None;
-        }
-        Some(Muse { base, model })
-    })
+    cfg.effective_lanes().iter().find_map(on_this_computer)
+}
+
+pub(in crate::agent_spaces) fn reviewer(cfg: &EvaConfig) -> Option<eva_router::Lane> {
+    cfg.ready_lanes().into_iter().find(|lane| on_this_computer(lane).is_some())
 }
 
 pub(crate) fn available(cfg: &EvaConfig) -> bool {

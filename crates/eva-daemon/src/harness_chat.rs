@@ -4679,6 +4679,15 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     }
     // Only a direct chat that its owner can review teaches something.
     let learning = if can_set_up { Learning::of(db, db.agent.as_ref()) } else { Learning::Off };
+    let dream_project = project.as_ref().map(|p| p.id.as_str()).unwrap_or_default();
+    let auto_dream = (can_set_up || db.hub_dream) && !desktop && !reference
+        && !project.as_ref().is_some_and(|p|p.sandbox_enabled)
+        && db.agent.as_ref().is_some_and(|p| p.options.automatic()
+            && (p.options.project.is_empty() || p.options.project == dream_project)
+            && Learning::of(db, Some(p)) == Learning::On);
+    if auto_dream {
+        words.say(&crate::agent_spaces::dream::context(db, dot_id, dream_project));
+    }
     let keeps_skills = learning != Learning::Off && cap.allows(crate::policy::ActionKind::WriteSpace).is_ok();
     if keeps_skills {
         words.about("manage_skill", crate::agent_spaces::own_skills::tool::PROMPT);
@@ -5513,8 +5522,21 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         }
     }
 
-    if let Some(lane) = lanes.iter().find(|lane| learning != Learning::Off && lane.id == outcome.lane_id) {
-        db.trace.answered(lane.clone(), purpose, suggested.any());
+    // Record only the answering lane, never enable setup or desktop tools on the hub.
+    let draft_after = db.hub_dream && dot.capability == "read_only"
+        && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
+        && db.agent.as_ref().is_some_and(|p| p.custom && p.options.hosted_dream
+            && p.options.project == project.as_ref().map(|p| p.id.as_str()).unwrap_or_default()
+            && Learning::of(db, Some(p)) != Learning::Off);
+    let automatic = db.agent.as_ref().is_some_and(|p| p.options.automatic());
+    let learn = if automatic { auto_dream && db.files.is_empty() && !thread_id.is_empty() }
+        else { learning != Learning::Off || draft_after };
+    if let Some(lane) = lanes.iter().find(|lane| learn && lane.id == outcome.lane_id) {
+        // Never send a local conversation to Vertex for a background review.
+        let local = crate::model_catalog::classify_lane(lane).0 == crate::model_catalog::CATEGORY_LOCAL;
+        if !(automatic && local && db.agent.as_ref().is_some_and(|p| p.options.dream_mode == crate::agent_spaces::dream::Mode::Neon)) {
+            db.trace.answered(lane.clone(), purpose, !automatic && suggested.any());
+        }
     }
     let publish = suggested.any() && !was_cancelled && outcome.turn.stop_reason==StopReason::Completed && !final_text.trim().is_empty();
     if publish {

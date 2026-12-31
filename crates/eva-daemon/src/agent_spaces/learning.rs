@@ -1,8 +1,7 @@
 //! A quiet look back after useful work of Eva Native, in Chat and in Work. When a turn took many
 //! steps, was corrected, stated a standing wish, or found a way after a first one failed, the model
-//! that answered may keep the lesson: in a skill of its own, which it writes and improves by itself,
-//! or as a note that waits for the person. It asks no other model, never delays an answer, and stops
-//! at once when the person writes.
+//! that answered can draft a note or improve its skills. Automatic Dream uses the owner's chosen
+//! reviewer for a single tool-free pass over new user requests instead. Neither delays an answer.
 use super::own_skills::{Change, Learning};
 use super::*;
 use eva_harness::Message;
@@ -28,6 +27,7 @@ const LINES: usize = 40;
 const LINE: usize = 700;
 
 pub(crate) fn init(c: &Connection) -> Result<(), String> {
+    dream::init(c)?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS learning_runs(
             id INTEGER PRIMARY KEY AUTOINCREMENT, dot_id TEXT NOT NULL, thread_id TEXT NOT NULL,
@@ -256,6 +256,8 @@ struct Running {
 #[derive(Clone)]
 struct Waiting {
     ticket: u64,
+    // Only IDs, never the text. Do not mix chats from before a change of reviewer.
+    dream_turns: Vec<(i64, String)>,
     reason: Reason,
     lines: Vec<Line>,
     unknown_text: bool,
@@ -398,7 +400,7 @@ fn plain(text: &str) -> String {
 /// look back is worthwhile and counts against the skills that answer used.
 fn corrects(text: &str) -> bool {
     const STARTS: &[&str] = &[
-        "no,", "no.", "no ", "nope", "wrong", "actually", "stop ", "don't ", "do not ", "please don't", "please do not",
+        "nej,", "fel,", "hayır,", "yanlış", "correction:", "no,", "no.", "no ", "nope", "wrong", "actually", "stop ", "don't ", "do not ", "please don't", "please do not",
         "that's not", "that is not", "not like that", "again,", "i said", "i asked", "i told you",
     ];
     const ANYWHERE: &[&str] = &[
@@ -420,7 +422,9 @@ fn corrects(text: &str) -> bool {
 fn wishes(text: &str) -> bool {
     const ANYWHERE: &[&str] = &[
         "i hate ", "i don't like", "i do not like", "i prefer", "next time", "from now on", "in future", "in the future",
-        "always ", "never ", "remember that", "instead of",
+        "always ", "never ", "remember that", "instead of", "every time", "going forward",
+        "jag föredrar", "från och med nu", "nästa gång", "alltid ", "hädanefter",
+        "bundan sonra", "her zaman ", "tercih ediyorum", "bir dahaki",
     ];
     let text = plain(text);
     ANYWHERE.iter().any(|s| text.contains(s))
@@ -460,13 +464,20 @@ fn finished(cfg: &EvaConfig, db: &EvaDb, chat: Chat, actor: &str, question: &str
         let first = earlier.as_ref().map(|wait| wait.reason);
         if let Some(reason) = first.filter(|r| r.urgent()).or(reason).or(first) {
             let unknown_text = work.unknown_text || earlier.as_ref().is_some_and(|wait| wait.unknown_text);
+            let mut dream_turns = Vec::new();
+            if let Some(p) = db.agent.as_ref().filter(|p| matches!(place, Place::Chat) && p.options.automatic()) {
+                dream_turns = earlier.as_ref().map(|wait| wait.dream_turns.clone()).unwrap_or_default();
+                dream_turns.retain(|(revision, _)| *revision == p.revision);
+                dream_turns.push((p.revision, db.turn_id_for(&chat.0, &chat.1)));
+                dream_turns.drain(..dream_turns.len().saturating_sub(6));
+            }
             let mut lines: Vec<Line> = earlier.into_iter().flat_map(|wait| wait.lines).chain(work.lines).collect();
             lines.drain(..lines.len().saturating_sub(LINES));
             state.tickets += 1;
             let ticket = state.tickets;
-            state.waiting.insert(chat.clone(), Waiting { ticket, reason, lines: lines.clone(), unknown_text, since: Instant::now(), ended: false });
+            state.waiting.insert(chat.clone(), Waiting { ticket, dream_turns:dream_turns.clone(), reason, lines: lines.clone(), unknown_text, since: Instant::now(), ended: false });
             job = Some(Job {
-                cfg: cfg.clone(), db: db.clone(), actor: actor.to_owned(), chat, ticket, reason, lines, unknown_text, lane, purpose,
+                cfg: cfg.clone(), db: db.clone(), actor: actor.to_owned(), chat, ticket, dream_turns, reason, lines, unknown_text, lane, purpose,
                 skills: work.skills.union(&before).cloned().collect(), offered: work.offered, place,
             });
         }
@@ -479,7 +490,11 @@ fn finished(cfg: &EvaConfig, db: &EvaDb, chat: Chat, actor: &str, question: &str
         crate::agent_usage::skill_results(db, &dot, &before, "corrected");
     }
     let Some(job) = job else { return };
-    let local = matches!(&job.lane.kind, LaneKind::OpenAi { base_url, service, .. } if service.is_empty() && base_url.starts_with("http://"));
+    let local = if !job.dream_turns.is_empty() {
+        db.agent.as_ref().is_some_and(|p| p.options.dream_mode == dream::Mode::Muse)
+    } else {
+        matches!(&job.lane.kind, LaneKind::OpenAi { base_url, service, .. } if service.is_empty() && base_url.starts_with("http://"))
+    };
     let _ = std::thread::Builder::new().name("eva-learning".into()).spawn(move || {
         let queue = Arc::clone(&job.db.learning);
         // A new message can stop a pass. Try again when it is quiet, but not forever.

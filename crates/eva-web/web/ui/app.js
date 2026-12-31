@@ -248,7 +248,7 @@ import { closeDesktopReview, desktopStream, isDesktopCommand, openDesktopChat } 
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
 import { renderToday, stopToday, refreshToday } from "./view-today.js";
-import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, renderWork, routeFromChat, stopWork } from "./view-work.js";
+import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, refreshWorkAgents, renderWork, routeFromChat, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
   detachTerminalObservers,
@@ -1435,6 +1435,7 @@ function keepAgents(asked, settings, dots = null) {
   state.agentsKnown = true;
   if (settings) state.agentSettings = settings;
   if (dots) state.dots = dots;
+  if (state.route.name === "work") queueMicrotask(refreshWorkAgents);
   if (!state.chatPickerChanged && !state.chatTarget && !state.chatMessages.length) {
     restoreAgentSelector(state.chatDotId);
   }
@@ -2314,16 +2315,7 @@ function ensureProjects() {
 // Names of agents and projects for the side list and Search when the page does not start on Chat.
 function loadSideNames() {
   if (state.needsSignIn || state.route.name === "chat") return;
-  const session = currentSessionRevision();
-  if (!state.dots.length && !agentsReading) {
-    request("/api/agents").catch(() => null).then((index) => {
-      if (state.needsSignIn || session !== currentSessionRevision() || state.dots.length) return;
-      if (Array.isArray(index?.dots) && index.dots.length) {
-        state.dots = index.dots;
-        drawList();
-      }
-    });
-  }
+  if (!state.dots.length && !agentsReading) void refreshAgents();
   void ensureProjects();
 }
 
@@ -3016,6 +3008,17 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "work") {
     updatePageChrome(params?.session ? "Session" : params?.project ? "Project" : "Work", "Work");
     renderWork(host, {
+      quickAgent: healthHasFeature("chat_schedule") ? quickAgent : null,
+      projectAgents: project => state.dots.filter(d => d.enabled && !state.agentSettings[d.id]?.archived
+        && state.agentSettings[d.id]?.options?.project === project),
+      projectChat: async (dot, project, current) => {
+        const session = currentSessionRevision();
+        const { threads } = await fetchThreads(dot.id);
+        if (!current() || session !== currentSessionRevision() || state.needsSignIn) return;
+        const chat = threads.find(t => t.project_id === project && !t.archived_at);
+        if (chat) openChatThread(dot.id, chat.id);
+        else startAgentChat(dot, { options:{ project } });
+      },
       ompWorkPlugins: healthHasFeature("omp_work_plugins"),
       onWorkLevel: (report) => {
         if (state.needsSignIn || state.workLevelSaving || state.route.name !== "work") return;
@@ -3574,6 +3577,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "agents") {
     updatePageChrome("Agents", "Agents");
     renderAgents(host, {
+      quickAgent: healthHasFeature("chat_schedule") ? quickAgent : null,
+      desktop: desktopChatHere(),
       params: state.route.params,
       updated: ({dots,agent_settings}) => keepAgents(askAgents(), agent_settings, dots),
       onChat: startAgentChat,
@@ -6230,6 +6235,20 @@ function planChatWork(rawText, project) {
 // The local schedule editor has its own Native model choice, independent
 // of the main chat's selected model. Never turn a queued reply,
 // a request for a plan or the contents of an attachment into a recurring task.
+function quickAgent(project, active, saved) {
+  const session = currentSessionRevision();
+  const current = () => session === currentSessionRevision() && !state.needsSignIn && active();
+  if (!current()) return;
+  openSchedule({
+    project, assistant:true, text:"", thread:"", source:"eva", current,
+    agents:state.dots.filter(d => d.enabled && !state.agentSettings[d.id]?.archived),
+    created:id => {
+      if (current() && saved) saved(id);
+      else if (session === currentSessionRevision()) refreshAgents(true);
+    },
+  });
+}
+
 function canSchedule() {
   return healthHasFeature("chat_schedule") && (desktopChatHere() || askingOff.state?.chat_schedule_here === true) && !state.needsSignIn && !isThere() && state.route.name === "chat"
     && !state.chatEdit && !state.chatRetry && !state.chatReview
