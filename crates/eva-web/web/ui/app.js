@@ -1033,6 +1033,12 @@ function isLoopbackHost(hostname = window.location.hostname) {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
 }
 
+// A hosted tab can reach the same daemon and see its feature list. Only
+// desktop Chat can send a reviewed agent route with its backups and worker.
+function desktopChatHere() {
+  return isLoopbackHost() && askingOff.state?.chat_mode_here !== false;
+}
+
 function syncSignInRememberDefault() {
   const box = $("signin-remember");
   if (box) box.checked = !trialPage && isLoopbackHost();
@@ -6200,7 +6206,7 @@ function planChatWork(rawText, project) {
 // of the main chat's selected model. Never turn a queued reply,
 // a request for a plan or the contents of an attachment into a recurring task.
 function canSchedule() {
-  return healthHasFeature("chat_schedule") && askingOff.state?.chat_mode_here !== false && !state.needsSignIn && !isThere() && state.route.name === "chat"
+  return healthHasFeature("chat_schedule") && desktopChatHere() && !state.needsSignIn && !isThere() && state.route.name === "chat"
     && !state.chatEdit && !state.chatRetry && !state.chatReview
     && !state.chatStreaming && !state.chatCreatingThread && !state.chatQueue.length
     && activeChatMode() === "chat" && !movingChat();
@@ -9365,7 +9371,7 @@ function outsideStandIn(agent, profile, target, selector, space) {
   if (own?.model?.engine) {
     const unnamed = !profile && !target;
     const asked = unnamed || activeRoutes({ ...own, worker_model: null }, agent, profile, state.chatNativeModel, state.chatAccounts);
-    if (!asked || (!unnamed && state.pausedAgentRoutes.has(state.chatDotId))) return null;
+    if (!asked || (!unnamed && (!desktopChatHere() || state.pausedAgentRoutes.has(state.chatDotId)))) return null;
     for (const m of own.fallbacks || []) {
       const found = findRow({ engine: m.engine, profile: m.profile || "", model: selectorOf(m) });
       if (found?.account?.local !== true) return { name: found ? rowName(found.row) : "one of its backups" };
@@ -9506,7 +9512,7 @@ function chatDestination() {
     (localTaskModels(state.chatAccounts).some(c => matchesModel(c.model, space.options.model)) &&
       findRow({engine:agent,profile,model:target})?.account?.local !== false));
   const standIn = near ? outsideStandIn(agent, profile, target, selector, space) : null;
-  const routes = !state.chatConnection && space && healthHasFeature("native_agent_routes") &&
+  const routes = desktopChatHere() && !state.chatConnection && space && healthHasFeature("native_agent_routes") &&
     (!project || state.projects?.some(p=>p.id===project && !p.sandbox_enabled))
     ? activeRoutes(space.options,agent,profile,state.chatNativeModel,state.chatAccounts) : null;
   if (routes) routes.paused = state.pausedAgentRoutes.has(state.chatDotId);
@@ -9613,7 +9619,7 @@ function chatDestination() {
   // level and the agent's settings are the limit.
   const level = state.workLevel?.level;
   const trusted = projectTools && level === "turbo" && (space?.options?.full || space?.options?.full_projects?.includes(project));
-  const hosted = nativeAccess && askingOff.state?.chat_mode_here === false;
+  const hosted = nativeAccess && !desktopChatHere();
   const choices = nativeAccess && level && healthHasFeature("native_project_access")
     ? chatModes(space?.options?.ask_changes ? "This agent is set to ask before changes. Change it in Agents."
       : level === "safe" ? "This computer is at the Safe level. Raise it at the computer with: " + workLevelRaiseCommand(state.workLevel, "balanced") : "")

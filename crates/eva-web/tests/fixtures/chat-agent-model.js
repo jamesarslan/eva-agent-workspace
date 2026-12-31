@@ -50,9 +50,13 @@
   const none = { engine: "", profile: "", model: "", effort: "" };
   const own = { revision: 3, custom: false, archived: false, options: { color: "#9085f8", avatar: "orbit", style: "default", project: "",
     model: { ...none, engine: "harness", model: "lane:desk" }, worker_model: none, fallbacks: [], screen: "off", machine: "", tools: null, full_projects: [] } };
-  const posts = [];
+  const posts = [], routing = [];
+  let hosted = false;
   window.fetch = async (target, options = {}) => {
     const url = new URL(target, location.href), get = (options.method || "GET") === "GET";
+    if (hosted && get && url.pathname === "/api/asking-off") {
+      return Response.json({ chat_mode_here: false, asking_off: false, offered: false });
+    }
     const listed = menuKit.answer(menu, url, options);
     if (listed) return listed;
     if (["/api/agents", "/api/overview"].includes(url.pathname) && get) {
@@ -99,6 +103,7 @@
         { id: 2, thread_id: id, sender: "assistant", content: "Answer in " + id }] });
     }
     if (url.pathname.startsWith("/api/dots/eva/chat/")) {
+      routing.push(new Headers(options.headers).get("X-Eva-Agent-Routing"));
       posts.push(JSON.parse(options.body));
       return Response.json({ error: "That is all for this check." }, { status: 409 });
     }
@@ -117,13 +122,16 @@
       chat(id).click();
     };
     location.hash = "#/";
+    own.options.fallbacks = [{ ...none, engine: "harness", model: "lane:cloud" }];
     await wait(() => $("#chat-input"), "Chat");
     $("#refresh-btn").click();
     await wait(() => chat("telegram") && chat("named"), "the chats");
     for (const [id, name, model] of [["telegram", "Demo Desk", "lane:desk"], ["before", "Demo Desk", "lane:desk"], ["named", "Demo Cloud", "lane:cloud"]]) {
+      hosted = id === "before";
       await openChat(id);
       await wait(() => $(".chat-thread")?.textContent.includes("Answer in " + id), "the chat " + id);
       await wait(() => shown().startsWith(name), () => id + " shows " + shown());
+      if (hosted) await wait(() => boxKit.text("chat-composer-mode") === "Extra checks", "hosted Chat");
       const input = $("#chat-input"), before = posts.length;
       input.value = "Go on";
       input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -136,7 +144,10 @@
       }
       await wait(() => posts.length > before, "nothing was sent in " + id);
       check(posts.at(-1).chat_model === model, id + " asked " + posts.at(-1).chat_model);
+      if (id === "telegram") check(routing.at(-1) === "reviewed", "local agent lost its backups");
+      if (hosted) check(!routing.at(-1), "hosted Chat requested desktop-only routing");
     }
+    own.options.fallbacks = [];
     own.options.model = none;
     first = "desk";
     chatDefault = { engine: "harness", account_id: "shared:demo", preset: "lane:demo" };

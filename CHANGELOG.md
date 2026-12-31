@@ -34,6 +34,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Hosted Chat can send to the selected Eva Native model when the agent also has backups or a worker. Those agent options stay available in desktop Chat.
+
 - If a model runs out of space while writing a file, Eva discards the cut-off call. In writable folders it can retry with smaller edits up to twice within the remaining step limit.
 
 - When Chat loads slowly, the access selector appears as soon as permissions arrive without disturbing your draft. The folder menu waits for the conversation to load so your selection carries over to Work.
