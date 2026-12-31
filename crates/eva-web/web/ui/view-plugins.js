@@ -5,6 +5,7 @@ import { pluginSetupButton } from "./plugin-start.js";
 import { desktopEntry, desktopRow } from "./plugin-desktop.js";
 import { browserControls, browserState } from "./plugin-browser.js";
 import { MY_CHROME, myChromeBody } from "./plugin-my-chrome.js";
+import { accountHub } from "./account-hub.js";
 import { appsChanged, connectBox } from "./plugin-connect.js";
 import { appHref, yourPlugins } from "./plugin-rows.js";
 import { appPage, leaveAppPage, noSuchApp } from "./app-page.js";
@@ -606,7 +607,7 @@ function buildPluginsSection({
 
   // "Your apps" above already shows the connected ones.
   const listed = query || scope ? filtered : filtered.filter(p => !p.accounts?.length || expandedPluginIds?.has(p.id));
-  for (const [category, items, quick] of pluginGroups(listed, !query && !scope)) {
+  for (const [category, items, quick] of pluginGroups(listed.filter(p => !["gmail-read","outlook-read","icloud-read"].includes(p.id) || p.accounts?.length), !query && !scope)) {
     const rows = el("div", { class: category === "Quick picks" ? "rows plugin-quick-tasks" : "rows" });
     catalog.append(el("section", { class: "plugin-group" },
       el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));
@@ -1477,6 +1478,9 @@ export function renderPlugins(root, props) {
     nav.children[target].focus();
     nav.children[target].click();
   });
+  if (pluginsData && props.canUseAccounts && !trialPage && activeTab === "plugins") {
+    page.append(accountHub(plugins, hub));
+  }
   for (const node of hubNodes) if (node) page.append(node);
   page.append(videoAbility());
   page.append(el("div", { class: "plugin-nav" }, nav,

@@ -1,4 +1,12 @@
 /* The box that connects any app, and the short rows of connected apps. */
+.account-hub { margin-bottom: var(--space-7); min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.account-hub strong { overflow-wrap: anywhere; min-width: 0; }
+.account-hub .studio-row { flex-wrap: wrap; }
+.account-hub .studio-row > .studio-action:first-of-type:not(:first-child) { margin-inline-start: auto; }
+@media (max-width: 550px) {
+  .account-hub > .studio-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .account-hub .studio-action { min-height: 44px; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+}
 .connect-box { display: grid; gap: var(--space-5); margin-bottom: var(--space-7); }
 .plugin-group .connect-box { margin-bottom: 0; }
 .connect-line { display: flex; align-items: flex-start; gap: var(--space-4); }

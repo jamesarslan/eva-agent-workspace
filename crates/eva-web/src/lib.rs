@@ -1428,6 +1428,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/account-hub.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/account-hub.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/plugin-connect.js",
         Asset {
             bytes: include_bytes!("../web/ui/plugin-connect.js"),

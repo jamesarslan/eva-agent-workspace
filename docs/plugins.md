@@ -634,3 +634,55 @@ Each entry in the catalogue uses one of three transports:
 | Not a tool server (`none`) | 1 | Used by mail triggers rather than MCP (`imap`). | An IMAP account and key. |
 
 Before starting a `stdio` plugin, Eva checks `PATH` for the required local program and returns a clear error if it is not installed.
+
+## Add mail and Slack accounts
+
+Open Tools and select Plugins. The owner can add a named account from Accounts.
+Use a different label for each mailbox or workspace. **Check access** contacts
+the provider without fetching message bodies. It checks the current sign-in,
+not access to every channel or folder. Choose **Manage access** to decide
+which assistants can use a new connection. Remove the connection in Plugins
+and revoke access at the provider when you stop using it.
+
+Gmail and Outlook offer up to ten recent inbox previews. Parts of messages
+can be missing. iCloud uses a read-only IMAP mailbox and may show encoded text.
+These readers cannot send mail. A reply prepared by a routine is a draft in Eva.
+Slack can read public channels available to its bot.
+
+For iCloud, enter the mail username and an [Apple app-specific password](https://support.apple.com/en-la/102525)
+in the account form. Never put the password in a chat.
+
+### Set up browser sign-in once per host
+
+The operator registers a web app for each provider used on this host.
+Use the exact return address shown in Accounts, for example
+`https://example.com/app/`, including the last slash. Use the same tab and
+finish within ten minutes. Hosted setup requires the configured chat owner.
+
+* Enable the Gmail API and create a [Google web client](https://developers.google.com/identity/protocols/oauth2/web-server)
+  with the Gmail read-only scope. Google may require verification before distribution.
+* For [Microsoft](https://learn.microsoft.com/en-us/graph/auth-v2-user), allow work,
+  school and personal accounts. Use a Web redirect and delegated Graph
+  `Mail.Read` and `offline_access`.
+* Create a dedicated [Slack app](https://docs.slack.dev/authentication/installing-with-oauth/)
+  with only the bot scopes `channels:read`, `channels:history` and `users:read`.
+  This flow supports bots without token rotation. Keep an existing rotating app separate.
+
+Save the registrations in `account-clients.json` in the host's Eva data folder.
+Omit unused providers. Use the exact site origin without a trailing slash.
+Only the service account should be able to read it. Use permissions `0600` on
+Unix or a private file ACL on Windows. Keep this file out of backups shared
+with other machines and outside agent work folders.
+
+```json
+{
+  "origin": "https://example.com",
+  "gmail": { "id": "<client id>", "secret": "<client secret>" },
+  "outlook": { "id": "<client id>", "secret": "<client secret>" },
+  "slack": { "id": "<client id>", "secret": "<client secret>" }
+}
+```
+
+Sign in on the provider's page. Eva keeps the resulting grant in its vault.
+Each installation uses its own registrations. Installing Eva does not carry
+over somebody else's accounts.

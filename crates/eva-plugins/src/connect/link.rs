@@ -206,6 +206,9 @@ impl<V: Vault> PluginStore<V> {
     /// What a server gets for a saved private field. For a sign-in that is only the present
     /// token, renewed when it is about to end. Everything that reads a field to send it comes here.
     pub(crate) fn to_send(&self, record: &AccountRecord, slot: &str, saved: String) -> Result<String, Error> {
+        if slot == "grant" && matches!(record.service.as_str(), "gmail-read" | "outlook-read") {
+            return self.inbox_token(record, saved);
+        }
         if slot != sign_in::SLOT {
             return Ok(saved);
         }

@@ -67,6 +67,8 @@ pub(crate) enum McpAction {
     Browser,
     /// Serve read-only GitHub CLI checks for one saved login and repository.
     Github,
+    /// Serve read-only inbox summaries for a single saved account.
+    Inbox { provider: String },
     /// Serve read-only Notion CLI checks for one saved workspace and page.
     Notion,
     /// Run the installed NeptuneMemory server for one registered graph alias.
@@ -1434,6 +1436,7 @@ pub(crate) fn run_mcp(action: McpAction, json: bool) -> io::Result<ExitCode> {
         McpAction::Serve(args) => run_mcp_serve(args),
         #[cfg(feature = "full")]
         McpAction::Browser => crate::browser_mcp::serve(),
+        McpAction::Inbox { provider } => crate::vendor_mcp::inbox(&provider),
         McpAction::Github => crate::vendor_mcp::github(),
         McpAction::Notion => crate::vendor_mcp::notion(),
         McpAction::Neptune => eva_plugins::neptune::serve(),

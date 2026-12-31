@@ -3,6 +3,19 @@
 // one-time code leaves the address, and all that the page keeps goes with its tab.
 (function () {
   "use strict";
+  // Remove a provider reply before loading the rest of the app. A response
+  // is usable only with the matching tab and a pending owner sign-in.
+  const reply = new URLSearchParams(location.search);
+  if (reply.get("state")?.startsWith("eva-account-")) {
+    history.replaceState(null, "", location.pathname + "#/plugins");
+    const state = reply.get("state");
+    try {
+      const key = "eva.pending." + state;
+      const browser = sessionStorage.getItem(key);
+      sessionStorage.removeItem(key);
+      window.evaAccountReply = { state, browser, code: reply.get("code") };
+    } catch { window.evaAccountReply = {}; }
+  }
   // The same ports as in crates/eva-daemon/src/open_eva/door.rs.
   const FIRST = 24300, LAST = 24339, KEPT = "eva.visit";
   const port = Number(location.port);

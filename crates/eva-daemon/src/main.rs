@@ -17,6 +17,7 @@ mod agent_profiles;
 mod agent_screen;
 mod agent_spaces;
 mod agent_usage;
+mod accounts;
 mod asking_off;
 mod work_access;
 mod caller;
@@ -469,6 +470,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("model_menu");
     f.push("plugin_project_access");
     f.push("plugin_connect");
+    f.push("account_hub");
     f.push("desktop_review");
     f.push("omp_work_plugins");
     #[cfg(unix)]
@@ -2666,6 +2668,7 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/api/agents/plugin-access", post(agent_spaces::apps::set))
         .route("/api/agents/readiness", post(agent_spaces::readiness::handle))
         .route("/api/agents/{id}/schedule", post(agent_spaces::schedule::handle))
+        .route("/api/accounts", post(accounts::handle))
         .route("/api/agents/{id}/memory/recap", post(agent_spaces::schedule::muse::recap))
         .route("/api/agents/{id}/schedule/suggest", post(agent_spaces::schedule::muse::handle))
         .route("/api/agents/{id}/suggestions", post(agent_spaces::suggestions::handle))
