@@ -118,13 +118,14 @@ function identity(edit) {
   };
   redraw();
   const instructions=input(edit.instructions,"Describe what good work looks like. Leave passwords and keys in Tools.",16000,v=>edit.instructions=v,7);
-  return stack(portrait,
+  return stack(
     field("Name",input(edit.name,"Give your agent a name",100,v=>{edit.name=v;update();})),
     field("Specialty",input(edit.role,"What does this agent help with?",260,v=>edit.role=v)),
     field("Conversation style",select("Conversation style", styles, o.style, v => { o.style = v; })),
     field("Instructions",instructions),
     markdownActions("SOUL.md",()=>edit.instructions,text=>{edit.instructions=instructions.value=text;},16000,true),
-    check("Pin in Chats",o.pinned,v=>o.pinned=v));
+    check("Pin in Chats",o.pinned,v=>o.pinned=v),
+    el("details", {}, el("summary", { text:"Picture and color" }), portrait));
 }
 
 function choiceSet(items, key, label, active, change, hint = () => "") {
@@ -590,7 +591,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     }
     memory.append(
       row(edit.id && action("Review suggestions",()=>reviewSuggestions(dot,{edit:preview}))),
-      check("Let this agent learn by itself",!o.disable_learning,v=>o.disable_learning=!v,
+      check("Dream mode · Let this agent learn by itself",!o.disable_learning,v=>o.disable_learning=!v,
         "After a correction, a stated wish, a problem it solved or long work, Eva Native looks back once the conversation is quiet, in direct chats and in Work. It asks the same model again, in up to eight short requests. What it learns goes into skills of its own, which you see, undo and lock under Skills. Notes and instructions stay drafts until you review them."),
       check("Let Eva Native search previous chats",o.recall,v=>o.recall=v,
         "A search gives up to four matching excerpts, and a day gives the beginning and the last answer of each of its chats. Only from this agent in this project. Results go to the model. Applies only to direct chats on this computer."),
@@ -816,8 +817,65 @@ function activity(dot, life) {
   return list;
 }
 
-export function renderAgents(host, { params = {}, updated, onChat }) {
-  const identity = JSON.stringify([params.id,params.section,params.skill,params.new]);
+function personality(dot, prefs, learning, done) {
+  const ui = sheet(dot.name + " · Personality", { center:true });
+  const o = prefs.options;
+  const body = { revision:prefs.revision, role:dot.role, instructions:dot.instructions || "",
+    style:o.style || "default", dream:!o.disable_learning };
+  const problem = stack();
+  const instructions = input(body.instructions, "What should it do, and what should it avoid?", 16000, v=>body.instructions=v, 6);
+  const review = stack();
+  const refresh = async () => {
+    try {
+      const result = await send("/api/agents/" + encodeURIComponent(dot.id) + "/personality", {review:true});
+      if (!ui.dialog.open) return;
+      const drafts = result.items || [];
+      review.replaceChildren(sub(result.last ? "Last review · " + new Date(result.last.created * 1000).toLocaleString()
+        + " · " + result.last.model : "No background review yet."));
+      for (const item of drafts) {
+        const d = item.draft;
+        const add = action("Add to instructions", () => {
+          const next = [instructions.value.trimEnd(), d.text].filter(Boolean).join("\n");
+          if (next.length > instructions.maxLength) return problem.replaceChildren(note("Shorten the instructions first.","warn"));
+          instructions.value = body.instructions = next;
+          add.disabled = true;
+          instructions.focus();
+        });
+        const discard = action("Dismiss", async () => {
+          try {
+            await send("/api/agents/" + encodeURIComponent(dot.id) + "/personality", { review:true, dismiss:item.id });
+            await refresh();
+          } catch (e) { problem.replaceChildren(note(failure(e),"error")); }
+        }, "quiet");
+        review.append(el("details", {}, el("summary", { text:d.title }), el("p", { text:d.text }),
+          row(link("Source chat",chatHref(dot.id,item.thread)), isNote(d) && add, discard)));
+      }
+    } catch { review.replaceChildren(sub("Could not load Dream reviews.")); }
+  };
+  const save = action("Save personality", async () => {
+    if (save.disabled) return;
+    save.disabled = ui.body.inert = true;
+    try {
+      await send("/api/agents/" + encodeURIComponent(dot.id) + "/personality", body);
+      ui.close();
+      done(dot.id, "Personality saved");
+    } catch (e) { problem.replaceChildren(note(failure(e),"error")); }
+    finally { save.disabled = ui.body.inert = false; }
+  }, "primary");
+  ui.body.append(field("Role", input(body.role, "What does this agent help with?", 260, v=>body.role=v)),
+    field("How should it reply?", select("Conversation style", styles, body.style, v=>body.style=v)),
+    field("Instructions", instructions, "These apply to every chat with this agent."),
+    learning === "off" ? sub("Dream mode is off in Skills.") :
+      check("Dream mode", body.dream, v=>body.dream=v,
+        (o.local_model_only ? "Local model only. " : "") +
+        "After a correction or difficult chat, the answering model can suggest improvements. Extra model calls may cost money. Only Save personality changes your instructions."),
+    review, problem);
+  ui.foot.append(action("Cancel", ui.close, "quiet"), save);
+  void refresh();
+}
+
+export function renderAgents(host, { params = {}, updated, onChat, quickAgent, desktop = true }) {
+  const identity = JSON.stringify([params.id,params.section,params.skill,params.new,params.focus]);
   if (host.querySelector(".agents-page")?.dataset.route===identity) return;
   const root=el("section",{class:"studio studio-page agents-page"});
   root.dataset.route=identity;
@@ -850,7 +908,9 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
   };
   const top=el("header",{class:"studio-mast"},
     row(el("h1",{text:"Agents"}),refresh,status),
-    row(file,link("Usage","#/usage"),action("Import template",()=>file.click()),action("New agent",()=>editor(),"primary","plus")));
+    row(file,link("Usage","#/usage"),desktop && action("Import template",()=>file.click()),
+      desktop && quickAgent && action("Quick setup",()=>quickAgent(null,ready,id=>load(id))),
+      action("New agent",()=>quickAgent && !desktop ? quickAgent(null,ready,id=>load(id)) : editor(),"primary","plus")));
   async function done(id,message) {
     flash(message);
     if (!ready()) return;
@@ -866,7 +926,10 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
     const p = record.agent_settings[dot.id];
     const starter = starterFor(dot);
     const o = p?.options || defaults(dot);
-    const title = el("button",{class:"agent-open",type:"button",on:{click:()=>editor(dot)},disabled:!!p?.archived},
+    const simple = record.learning && p?.custom && dot.enabled && dot.capability==="read_only" && !o.full &&
+      !o.full_projects?.length && o.screen==="off" && o.tools && !Object.values(o.tools).some(items=>items.length);
+    const open = () => simple ? personality(dot,p,record.learning,done) : editor(dot);
+    const title = el("button",{class:"agent-open",type:"button",on:{click:open},disabled:!!p?.archived},
       avatar(dot,p),stack(el("h3",{},dot.name,o.pinned && chip("Pinned"),!p?.archived && !dot.enabled && chip("Disabled")),sub(dot.role)));
     const folder=projects.find(a=>a.id===o.project);
     const trusted=o.full || o.full_projects?.length;
@@ -875,7 +938,8 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
       o.project && (folder ? "Works in "+folder.name : projectsOk ? "Its project folder is unavailable" : "Could not check the project"),
       o.ask_changes ? "Asks before every change" : abilities[dot.capability],
       o.screen==="browser" ? "Has its own browser" : o.screen==="desktop" && "Has its own Linux desktop",
-      o.model?.engine && "Uses "+engineLabel(o.model.engine),
+      o.local_model_only ? "Local model only" : o.model?.engine && "Uses "+engineLabel(o.model.engine),
+      simple && !o.disable_learning && record.learning!=="off" && "Dream mode",
       number(o.tools?.skills) > 0 && number(o.tools.skills)+" chosen skill"+(number(o.tools.skills)===1?"":"s"),
       trusted && record.level==="turbo" && (o.full ? "Full access" : number(o.full_projects)+" trusted folders"),
       trusted && record.level!=="turbo" && "Full access is switched off",
@@ -886,14 +950,15 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
     } else {
       if (dot.enabled) actions.append(action(skill?"Review skill":"Chat",()=>skill ? editor(dot) : onChat(dot,p),"primary",skill?"packs":"chat"));
       if (!skill) {
-        actions.append(action("Edit",()=>editor(dot)));
-        actions.append(action("Native preset",()=>openNativePresets(null, {
+        if (simple) actions.append(action("Personality",open));
+        if (desktop || !simple) actions.append(action("Edit",()=>editor(dot)));
+        if (desktop || !simple) actions.append(action("Native preset",()=>openNativePresets(null, {
           id:dot.id, name:dot.name, explicit:!!o.model?.engine
         }),"quiet"));
       }
       if (dot.enabled && o.screen!=="off" && screensHere) actions.append(action("Screen",()=>openScreen(dot,p),"","computer"));
       if (!skill) actions.append(copyAction(dot));
-      if (p?.custom) actions.append(action("Archive",()=>archiveAgent(dot,p,done),"quiet"));
+      if (p?.custom && (desktop || !simple)) actions.append(action("Archive",()=>archiveAgent(dot,p,done),"quiet"));
     }
     return el("article",{class:"agent-card",attrs:{"data-agent":dot.id,"aria-label":dot.name}},
       title,
@@ -973,6 +1038,10 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
       updated(record);
       projectsOk=!!folders;
       projects=folders?.projects||[];
+      if (initial && params.focus && record.dots.some(d=>d.id===params.focus)) {
+        tab="active";
+        filter.value=record.dots.find(d=>d.id===params.focus).name;
+      }
       if (currentId) {
         tab=record.agent_settings[currentId]?.archived?"archived":"active";
         filter.value="";

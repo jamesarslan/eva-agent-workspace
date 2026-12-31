@@ -832,7 +832,7 @@ pub(super) async fn list(State(st): State<AppState>, headers: HeaderMap) -> Resp
                 .filter(|dot| !settings.get(&dot.id).is_some_and(|p| p.custom || p.archived))
                 .filter_map(|dot| dot.starter_help().map(|help| (dot.id.as_str(), help)))
                 .collect::<BTreeMap<_, _>>();
-            Json(json!({"dots":dots,"agent_settings":settings,"starters":starters,"machines":machines,"life":life,
+            Json(json!({"dots":dots,"agent_settings":settings,"learning":own_skills::Learning::chosen(&st.db),"starters":starters,"machines":machines,"life":life,
                 "linux":cfg!(target_os="linux"),"mac":cfg!(target_os="macos"),"level":eva_worklevel::current_level(&st.db.data_dir()).as_str()})).into_response()
         }
         _ => (

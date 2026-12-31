@@ -703,6 +703,7 @@ fn turn(
     let online = crate::agent_spaces::may_use_internet(worker.prefs.as_ref());
     let mut words = Words::new(WAITING);
     words.say(SYSTEM);
+    words.say("For a bot or agent request, settle the outcome first. If unclear, ask before writing files whether the person wants an Eva agent in Agents, a standalone program, or both. Files alone never register an Eva agent. Guide them to Create agent in Work when available, or Agents. Only claim creation after verifying the saved agent. For ‘what now’ give one next action and how to tell it worked.");
     words.about("task", HELPERS);
     words.say(&format!(
         "{}\n\n{}{}",

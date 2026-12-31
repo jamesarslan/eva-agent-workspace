@@ -155,7 +155,17 @@ impl Job {
             ).map_err(|_| STORE.to_owned())
         };
         match load(&self.db, &self.chat.0) {
-            Ok(prefs) if used().is_ok_and(|n| n < DAILY_LIMIT) => Learning::of(&self.db, prefs.as_ref()),
+            Ok(prefs) if used().is_ok_and(|n| n < DAILY_LIMIT) => {
+                let mode = Learning::of(&self.db, prefs.as_ref());
+                // A background pass cannot turn a read-only chat into a skill writer.
+                if mode == Learning::On && matches!(self.place, Place::Chat) {
+                    match self.db.get_dot(&self.chat.0) {
+                        Ok(Some(dot)) if dot.capability == "read_only" => Learning::Ask,
+                        Ok(Some(_)) => mode,
+                        _ => Learning::Off,
+                    }
+                } else { mode }
+            }
             _ => Learning::Off,
         }
     }

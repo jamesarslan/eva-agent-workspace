@@ -14,6 +14,10 @@ pub(crate) struct Request {
     agent_id: String,
     new_name: String,
     role: String,
+    style: Option<Style>,
+    project: String,
+    local_only: bool,
+    dream: bool,
     name: String,
     request: String,
     time: String,
@@ -133,6 +137,29 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
         input.role.trim().to_owned()
     };
     edit.instructions = input.request.trim().to_owned();
+    edit.options.style = input.style.unwrap_or(Style::Concise);
+    if input.local_only {
+        if input.free_search {
+            return Err("Turn off web access to keep this assistant local.".into());
+        }
+        let local = local_task::new_agent(cfg, db, json!({
+            "name":edit.name, "instructions":edit.instructions, "local_task_model":edit.options.model
+        }))?;
+        edit.options = Options { style: edit.options.style, ..local.options };
+    }
+    edit.options.disable_learning = !input.dream;
+    if input.dream && own_skills::Learning::chosen(db) == own_skills::Learning::Off {
+        return Err("Learning is off in Skills. Enable it there before turning on Dream mode.".into());
+    }
+    let project = if input.project.is_empty() {
+        None
+    } else {
+        let p = crate::projects::get_project(db, &input.project).map_err(|_| STORE)?
+            .filter(|p| p.shown && p.folder_exists && !p.sandbox_enabled)
+            .ok_or("Choose an available project outside the sandbox.")?;
+        edit.options.project = p.id.clone();
+        Some(p)
+    };
     validate(db, &edit)?;
     let source = active(db, chat)?;
     let (lanes, purpose, _, _) = routes::routine_routes(cfg, db, &source, None, &input.model, false, false)
@@ -144,6 +171,8 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
         "agent":edit.name, "role":edit.role, "new_agent":true, "request":edit.instructions,
         "model":input.model,"model_label":if input.model.is_empty() { "Automatic".to_string() }
             else { db.secrets_vault.scrub_output(model.display_label(&model.id)) },
+        "dream":input.dream, "style":edit.options.style, "local_only":edit.options.local_model_only,
+        "project":project.as_ref().map(|p| json!({"id":p.id,"name":p.name,"folder":p.folder})),
         "web_available":edit.options.internet
     });
     if !input.confirm {
@@ -154,11 +183,22 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
     }
     let mut c = db.open_conn().map_err(|_| STORE)?;
     let t = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| STORE)?;
+    // A rename, folder change or sandbox switch invalidates the review even
+    // if it happens between resolving the project and opening this transaction.
+    if let Some(p) = &project {
+        let same: bool = t.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND name=?2 AND folder=?3 AND shown=1 AND sandbox_enabled=0)",
+            params![p.id, p.name, p.folder], |row| row.get(0),
+        ).map_err(|_| STORE)?;
+        if !same {
+            return Err(CHANGED.into());
+        }
+    }
     let id = write_agent(&t, edit, eva_worklevel::current_level(&db.data_dir()))?;
     let thread = uuid::Uuid::new_v4().to_string();
     t.execute(
-        "INSERT INTO threads (id,dot_id,title,created_at,updated_at) VALUES (?1,?2,?3,?4,?4)",
-        params![thread, id, preview["agent"].as_str().unwrap_or_default(), db::now_iso()],
+        "INSERT INTO threads (id,dot_id,title,created_at,updated_at,project_id) VALUES (?1,?2,?3,?4,?4,?5)",
+        params![thread, id, preview["agent"].as_str().unwrap_or_default(), db::now_iso(), project.map(|p| p.id)],
     ).map_err(|_| STORE)?;
     t.commit().map_err(|_| STORE)?;
     Ok(json!({"done":{"agent":{"id":id,"name":preview["agent"]},"thread_id":thread}}))
@@ -185,7 +225,7 @@ fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Val
         }
         return assistant(cfg, db, chat, input);
     }
-    if !input.role.is_empty() {
+    if !input.role.is_empty() || input.style.is_some() || !input.project.is_empty() || input.local_only || input.dream {
         return Err("Roles can only be set for new chat assistants.".into());
     }
     let edit = new.then(|| new_agent(db, &input)).transpose()?;
@@ -336,6 +376,92 @@ fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Val
     }}))
 }
 
+// Only a standalone read-only assistant may change its writing style here.
+// Access, model, tools and workspace always come from the saved revision.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Personality {
+    revision: i64,
+    role: String,
+    instructions: String,
+    style: Style,
+    dream: bool,
+}
+
+fn revise(db: &EvaDb, id: &str, body: Personality) -> Result<String, String> {
+    let dot = active(db, id)?;
+    let prefs = load(db, id)?.ok_or(STALE)?;
+    let mut options = prefs.options;
+    if prefs.revision != body.revision || !prefs.custom || prefs.archived
+        || dot.capability != "read_only" || options.full || !options.full_projects.is_empty()
+        || options.screen != Screen::Off || options.tools.as_ref().is_none_or(|t|
+            !t.skills.is_empty() || !t.servers.is_empty() || !t.accounts.is_empty())
+    {
+        return Err("Refresh Agents or use the full editor on the host computer.".into());
+    }
+    if body.dream && options.disable_learning && own_skills::Learning::chosen(db) == own_skills::Learning::Off {
+        return Err("Learning is off in Skills. Enable it there before turning on Dream mode.".into());
+    }
+    options.style = body.style;
+    options.disable_learning = !body.dream;
+    apply(db, Edit {
+        id:id.into(), revision:body.revision, name:dot.name, role:body.role,
+        instructions:body.instructions, read_only:true, archived:false, confirm_full:false,
+        memory:None, options,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ProfileAction {
+    Edit(Personality),
+    Review(Review),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Review {
+    review: bool,
+    dismiss: Option<String>,
+}
+
+pub(crate) async fn personality(
+    State(st): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    axum::extract::Path(chat): axum::extract::Path<String>,
+    Json(body): Json<ProfileAction>,
+) -> Response {
+    let actor = match crate::check_cf_access(&st.cfg, &headers) {
+        Ok(actor) => actor,
+        Err(e) => return e.into_response(),
+    };
+    if !crate::asking_off::owner_here(&st.cfg, peer.clone(), &headers, &actor)
+        && !crate::work_access::chat_owner(&st, peer, &headers, true).await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let body = match body {
+        ProfileAction::Edit(body) => body,
+        ProfileAction::Review(review) => {
+            if !review.review {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            return match suggestions::dreams(&st.db, &chat, review.dismiss) {
+                Ok(data) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
+                Err(message) => (StatusCode::CONFLICT, Json(json!({"error":message}))).into_response(),
+            };
+        }
+    };
+    match revise(&st.db, &chat, body) {
+        Ok(id) => {
+            st.db.append_audit(&actor, "assistant_personality", &format!("agent={id}"));
+            Json(json!({"ok":true})).into_response()
+        }
+        Err(message) => (StatusCode::CONFLICT, Json(json!({"error":message}))).into_response(),
+    }
+}
+
 pub(crate) async fn handle(
     State(st): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -410,6 +536,53 @@ model = "demo"
             schedule: "daily".into(),
             ..Request::default()
         }
+    }
+
+    #[test]
+    fn work_assistant_opens_in_the_reviewed_project_with_its_own_style() {
+        let (_home, db, cfg) = fixture();
+        let folder = tempfile::tempdir().unwrap();
+        let crate::projects::AddOutcome::Added(p) =
+            crate::projects::add_project(&db, folder.path(), Some("Demo")).unwrap() else { panic!() };
+        let draft = || Request {
+            project: p.id.clone(), style: Some(Style::Teacher), local_only: true,
+            schedule: "manual".into(), name: String::new(), time: String::new(),
+            free_search: false, ..request()
+        };
+        let run = |input| review(&cfg, &db, "eva", input);
+        let preview = run(draft()).unwrap()["preview"].clone();
+        assert_eq!(preview["project"]["name"], "Demo");
+        let save = || Request { was: Some(preview.clone()), confirm: true, ..draft() };
+        assert!(run(Request { style: None, ..save() }).is_err());
+        assert!(run(Request { project: String::new(), ..save() }).is_err());
+        assert!(run(Request { model: String::new(), ..save() }).is_err());
+        let done = run(save()).unwrap()["done"].clone();
+        let thread = db.get_thread(done["thread_id"].as_str().unwrap()).unwrap().unwrap();
+        let profile = routine_profile(&db, &thread.dot_id, &[]).unwrap().unwrap();
+        assert_eq!(thread.project_id.as_ref(), Some(&p.id));
+        assert_eq!(profile.options.project, p.id);
+        assert_eq!(profile.options.style, Style::Teacher);
+        assert!(profile.options.local_model_only);
+        let change = || Personality {
+            revision: profile.revision, role:"Coach".into(), instructions:"Use examples.".into(),
+            style:Style::Friendly, dream:true,
+        };
+        assert!(revise(&db, "eva", change()).is_err());
+        revise(&db, &thread.dot_id, change()).unwrap();
+        assert!(revise(&db, &thread.dot_id, change()).is_err());
+        let profile = load(&db, &thread.dot_id).unwrap().unwrap();
+        assert!(profile.options.local_model_only && !profile.options.disable_learning);
+        assert_eq!(profile.options.project, p.id);
+        assert_eq!(profile.options.style, Style::Friendly);
+        let id = &thread.dot_id;
+        let msg = db.append_message_in_thread(id, &thread.id, "assistant", "", "Updated").unwrap();
+        let draft = suggestions::learned(&db, "fact", "Review".into(), "Review a short example.".into(), None).unwrap();
+        assert_eq!(suggestions::publish_learned(&db, id, &p.id, msg.id, &[draft]).unwrap(), 1);
+        let waiting = suggestions::dreams(&db, id, None).unwrap();
+        let key = waiting["items"][0]["id"].as_str().unwrap();
+        assert!(suggestions::dreams(&db, "eva", Some(key.into())).is_err());
+        assert_eq!(suggestions::dreams(&db, id, Some(key.into())).unwrap()["items"], json!([]));
+        assert!(!profile.options.internet);
     }
 
     #[test]

@@ -5672,10 +5672,29 @@ function renderSessionHeader() {
 
   access.follow(s, isLiveSession(s));
   renderSessionNow();
-  const manageKey = s ? [s.live, s.archived, s.title].join("/") : "";
+  const project = s?.project_id && !s.archived && !s.sandbox_enabled && state.ctx.quickAgent
+    ? { id:s.project_id, name:s.project_name || "Project" } : null;
+  const assistants = project ? state.ctx.projectAgents(project.id) : [];
+  const manageKey = s ? JSON.stringify([s.id, s.live, s.archived, s.title, project, assistants.map(d=>[d.id,d.name])]) : "";
   if (slots.manageKey !== manageKey) {
     slots.manageKey = manageKey;
-    slots.manageSlot.replaceChildren(...(s ? [...sessionActions(s, sessionTitle(s, sortedEvents()), {
+    const current = () => state.sessionSlots === slots && slots.manageKey === manageKey && slots.manageSlot.isConnected;
+    const actions = [];
+    if (project) {
+      for (const dot of assistants) {
+        const chat = el("button", { class:"studio-action", type:"button", text:"Chat with " + dot.name });
+        chat.onclick = async () => {
+          chat.disabled = true;
+          try { await state.ctx.projectChat(dot, project.id, current); }
+          catch { if (current()) chat.textContent = "Retry chat with " + dot.name; }
+          finally { chat.disabled = false; }
+        };
+        actions.push(chat);
+      }
+      actions.push(el("button", { class:"studio-action", type:"button", text:"Create agent",
+        on:{ click:() => state.ctx.quickAgent(project, current) } }));
+    }
+    slots.manageSlot.replaceChildren(...actions, ...(s ? [...sessionActions(s, sessionTitle(s, sortedEvents()), {
       onRename: (saved) => {
         if (state.sessionSlots !== slots) return;
         state.session = { ...state.session, title: saved.title };

@@ -1,6 +1,8 @@
 // A draft from the Chat composer. It stays in the tab until Review, and
 // the second click is bound to the exact setup the owner saw.
-import { draftCustomRoutine, request } from "./api.js";
+import { localTaskModels } from "./agent-model.js";
+import { styles } from "./companions.js";
+import { draftCustomRoutine, fetchModelConnections, request } from "./api.js";
 import { chatHref } from "./chat-references.js";
 import { icon } from "./components.js";
 import { el } from "./dom.js";
@@ -12,7 +14,7 @@ const repeat = /\b(?:every|each)\s+(day|morning|evening|night|weekday|monday|tue
 
 // Leave questions about routines, changes to saved work and quoted examples
 // to normal Chat. The + menu offers the editor for any other wording.
-const makeBot = /^(?:(?:can|could|would) you )?(?:please )?(?:create|make|set up) (?:me )?(?:(?:a|an) )?(?:new )?(?:bot|assistant|agent)\b/i;
+const makeBot = /^(?:(?:can|could|would) you )?(?:please )?(?:create|make|set ?up) (?:me )?(?:(?:a|an) )?(?:new )?(?:bot|assistant|agent)\b/i;
 export function assistantIntent(text) {
   text = text.trim();
   return text.length <= 1600 && makeBot.test(text) && !repeat.test(text)
@@ -37,7 +39,7 @@ const hint = text => el("small", { class:"hint", text });
 const field = (text, node) => el("label", {}, el("span", { text }), node);
 const option = (value, text) => el("option", { value, text });
 
-export function openSchedule({ text, source, thread, agents, current, sendOnce, created, useAgent, assistant = false, localAdvice = false, paired = [] }) {
+export function openSchedule({ text, source, thread, agents, current, sendOnce, created, useAgent, assistant = false, localAdvice = false, paired = [], project = null }) {
   if (document.querySelector("#chat-schedule")) return;
   const news = /\b(?:news|headlines)\b/i.test(text);
   const title = el("h2", { id:"schedule-title", class:"dialog-title", text:"Who should run this?" });
@@ -53,8 +55,9 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   const owner = el("select", {}, agents.map(a => option(a.id, a.name || a.id)));
   owner.value = source;
   const taken = new Set(agents.map(a => a.name?.toLowerCase()));
-  let suggestedName = news ? "News desk" : "";
-  for (let n = 2; suggestedName && taken.has(suggestedName.toLowerCase()); n++) suggestedName = "News desk " + n;
+  let suggestedName = project ? (project.name + " helper").slice(0, 64) : news ? "News desk" : "";
+  const base = suggestedName;
+  for (let n = 2; suggestedName && taken.has(suggestedName.toLowerCase()); n++) suggestedName = base.slice(0, 56) + " " + n;
   if (!owner.value && agents.length) owner.selectedIndex = 0;
   const fresh = el("input", { type:"text", value:suggestedName, maxLength:64, placeholder:"Agent name" });
   const saved = button("Existing agent", () => choose(false));
@@ -80,17 +83,69 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   }
   const role = el("input", { type:"text", maxLength:64, placeholder:"What this assistant handles",
     value:assistant ? task.value.split(/[.!?]/)[0].slice(0, 60).trim() : "" });
+  if (project) {
+    role.value = "Project assistant";
+    task.value = "Use the project notes to help me decide what to do next. Respect the latest corrections. Give one practical next step and how to verify it.";
+  }
+  const dream = el("input", { type:"checkbox" });
+  const tone = el("select", {}, styles.map(([id, label]) => option(id, label)));
+  tone.value = "concise";
+  const local = el("input", { type:"checkbox", checked:!!project });
+  const localModels = el("select");
   const days = el("select", {}, option("daily", "Every day"), option("weekdays", "Weekdays"),
     weekdays("long").map(([id, label]) => option(id, label)));
   days.value = "daily";
   const clock = el("input", { type:"time", value:time });
   const free = el("input", { type:"checkbox", checked:news || /\b(?:web|search|internet|online)\b/i.test(text) });
   const modelField = routineModel({ compact:true, value:model, onChange:value => { model = value; } });
+  const modelBox = el("div", {}, el("span", { text:assistant ? "Chat model" : "Eva Native model for this routine" }), modelField);
+  const localBox = field("Local model", localModels);
+  localBox.append(hint("Only this model on your computer or local network. No cloud fallback or web search."));
+  let loading = false;
+  let catalog;
+  const modelsHere = () => catalog ||= fetchModelConnections().catch(err => { catalog = null; throw err; });
+  const neon = button("Use Gemini 4 Neon · High", () => {
+    model = neon.dataset.route;
+    modelBox.replaceChildren(el("span", { text:"Chat model" }),
+      routineModel({ compact:true, value:model, onChange:value => { model = value; } }));
+  }, "quiet");
+  if (assistant) modelsHere().then(report => {
+    const ready = report.catalog?.find(c => c.kind === "lane" && c.engine === "harness" && c.ready &&
+      c.can_use_in_chat && c.model === "gemini-4-neon" && c.thinking_levels?.includes("high"));
+    if (!ready || !dialog.open) return;
+    neon.dataset.route = ready.selector + ":high";
+    modelBox.append(neon);
+  }).catch(() => {});
+
+  function showModels() {
+    localBox.hidden = !local.checked;
+    modelBox.hidden = local.checked;
+    free.disabled = local.checked;
+    if (!local.checked) return;
+    free.checked = false;
+    if (loading || localModels.value) return;
+    loading = true;
+    localModels.replaceChildren(option("", "Finding local models…"));
+    modelsHere().then(report => {
+      const models = localTaskModels(report);
+      const picks = models.map(c => option(c.model.model || "lane:" + c.model.profile.replace(/^shared:/, ""), c.label));
+      if (models.length !== 1) picks.unshift(option("", models.length ? "Choose a local model" : "No local model available"));
+      localModels.replaceChildren(...picks);
+    }).catch(() => localModels.replaceChildren(option("", "Could not load models")))
+      .finally(() => { loading = false; });
+  }
+  local.onchange = showModels;
+  if (assistant) showModels();
   const form = el("div", { class:"schedule-fields" }, guidance,
+    project && el("div", {}, el("strong", { text:project.name }), hint("Uses this project’s notes. No Work messages or attachments are copied.")),
     !assistant && el("div", { class:"schedule-choices" }, saved, make),
     el("div", { class:"schedule-time" }, who, assistant ? field("Role shown to other chats", role) : field("Routine", name)), field("Instructions", task),
     !assistant && el("div", { class:"schedule-time" }, field("Repeat", days), field("Local time", clock)),
-    el("div", {}, el("span", { text:assistant ? "Chat model" : "Eva Native model for this routine" }), modelField),
+    assistant && field("How should it reply?", tone),
+    assistant && el("label", { class:"schedule-web" }, local, "Use a local model only"),
+    assistant && localBox, modelBox,
+    assistant && el("label", { class:"schedule-web" }, dream, el("span", {}, "Dream mode",
+      hint("After a correction or difficult chat, the answering model can review it again and suggest a lesson. You choose what to keep. Extra model calls may cost money."))),
     el("label", { class:"schedule-web" }, free, assistant ? "Allow web access in chat" : el("span", {}, "Use free web search only",
       hint("Search public sources without a paid search service. Model charges may still apply."))));
   const post = data => request("/api/agents/" + encodeURIComponent(source) + "/schedule",
@@ -131,7 +186,12 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       name:name.value.trim(), request:task.value.trim(), schedule:weekly ? "weekly" : days.value, on:weekly ? days.value : "",
       time:clock.value, model, free_search:free.checked };
     if (assistant) {
-      Object.assign(data, { role:role.value.trim(), name:"", schedule:"manual", time:"", on:"" });
+      Object.assign(data, { role:role.value.trim(), name:"", schedule:"manual", time:"", on:"",
+        style:tone.value, dream:dream.checked, project:project?.id || "", local_only:local.checked });
+      if (local.checked) {
+        data.model = localModels.value;
+        if (!data.model) throw new Error("Choose a local model first.");
+      }
       if (!data.new_name || !data.request) throw new Error("Enter a name and instructions for the assistant.");
     }
     if (referenceOnly && data.request === text) {
@@ -149,15 +209,21 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     if (assistant) {
       const create = button("Create assistant", () => run(async () => {
         const { done } = await post({ ...data, confirm:true, was:preview });
-        created();
+        created(done.agent.id);
         if (!dialog.open) return;
-        show("Assistant ready", hint(done.agent.name + " has an empty chat. No routine was scheduled."),
+        show("Assistant ready", hint(done.agent.name + " is saved in Agents" +
+          (preview.project ? " for " + preview.project.name : "") + ". No routine was scheduled."),
+          button("View in Agents", () => { dialog.close(); location.hash = "#/agents?focus=" + encodeURIComponent(done.agent.id); }, "quiet"),
           button("Done", () => dialog.close(), "quiet"),
           button("Open chat", () => { dialog.close(); location.hash = chatHref(done.agent.id, done.thread_id); }, "primary"));
       }), "primary");
       show("Review assistant", el("div", {}, el("dl", { class:"schedule-summary" },
-        line("Assistant", preview.agent), line("Role", preview.role), line("Model", preview.model_label), line("Instructions", preview.request),
+        line("Assistant", preview.agent), line("Role", preview.role), line("Style", tone.selectedOptions[0].textContent),
+        preview.project && line("Project", preview.project.name + " · " + preview.project.folder),
+        line("Model", preview.model_label + (preview.local_only ? " · Local only" : "")), line("Instructions", preview.request),
+        line("Dream mode", preview.dream ? "Review with the answering model · drafts only" : "Off"),
         line("Web", preview.web_available ? "Allowed" : "Off")),
+        preview.project && !preview.local_only && hint("The chat model may receive project notes outside this computer."),
         hint("Read-only. Starts with no connected apps, chat history or schedule.")),
         button("Back", edit, "quiet"), create);
       return;
@@ -302,7 +368,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   // Use exactly the same clock, weekday and time parser as the Routines page.
   // Never collapse a more complex schedule to a single day without asking.
   if (assistant) {
-    guidance.append(hint("This assistant runs when you chat with it. To automate a task, choose Schedule a routine from the + menu."));
+    if (!project) guidance.append(hint("This assistant runs when you chat with it. To automate a task, choose Schedule a routine from the + menu."));
     edit();
     dialog.showModal();
     if (text) askMuse(null, true);
