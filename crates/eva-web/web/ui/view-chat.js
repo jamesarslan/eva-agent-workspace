@@ -3952,11 +3952,6 @@ export function renderChat(
       project: chosenProject && !chosenProject.sandbox_enabled ? chosenProject.id : "", thread: activeThreadId }),
     queueBar,
     commands,
-    !locked && !chatConnection && onOpenChatWork && conversationSwitch("chat-work-switch", false, () => {
-      if (voiceListens("chat-voice")) return announce("Finish dictation before changing views.");
-      if (returnToWork) returnToWork(input.value);
-      else onOpenChatWork(input.value, projectId);
-    }, returnToWork ? "Return to your Work session with this text" : "Review this draft in Work"),
     voiceLine("chat-voice"),
     retryReview || creatingThread || movingProject || streaming ? input : templateCommand(input, "Chat", templateScope),
     el("div", { id: "chat-secret-paste-bar", class: "secret-paste-bar", hidden: true }),
@@ -4006,6 +4001,11 @@ export function renderChat(
       { class: "chat-composer-wrap" },
       history?.undoBar(),
       noModelBar,
+      !locked && !chatConnection && onOpenChatWork && conversationSwitch("chat-work-switch", false, () => {
+        if (voiceListens("chat-voice")) return announce("Finish dictation before changing views.");
+        if (returnToWork) returnToWork(input.value);
+        else onOpenChatWork(input.value, projectId);
+      }, returnToWork ? "Return to your Work session with this text" : "Review this draft in Work"),
       form,
     ),
   );
