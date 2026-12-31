@@ -2125,6 +2125,7 @@ Built-in single-purpose MCP servers over stdio:
 
 - `eva mcp browser`: serve browser checks for a local web app in an isolated Chromium profile.
 - `eva mcp github`: serve read-only GitHub CLI checks for one saved login and repository.
+- `eva mcp inbox <PROVIDER>` serves read-only inbox previews for an account launched by Plugins. Providers are `gmail-read`, `gmail-imap-read`, `outlook-read` and `icloud-read`. See [Accounts](plugins.md#add-mail-and-slack-accounts).
 - `eva mcp notion`: serve read-only Notion CLI checks for one saved workspace and page.
 - `eva mcp neptune`: run the installed NeptuneMemory server for one registered graph alias.
 - `eva mcp firecrawl-local`: read public web pages with the Firecrawl Local adapter installed from Plugins.

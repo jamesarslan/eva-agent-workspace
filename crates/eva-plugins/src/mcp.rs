@@ -238,6 +238,9 @@ impl<V: Vault> PluginStore<V> {
         let record = find_account(&accounts, account_id)?;
         let entry = record.entry(self.catalog()).ok_or_else(Error::no_service)?;
 
+        if direct && crate::inbox::private_reader(&entry.id) {
+            return Err(Error::validation("Use the Eva tool bridge to read mail. Direct program access is unavailable."));
+        }
         let reach = entry.reach(if direct { record.reads_only_elsewhere() } else { record.read_only });
         if matches!(reach, ServiceReach::NotAToolServer) {
             return Err(Error::not_tool_server(format!(

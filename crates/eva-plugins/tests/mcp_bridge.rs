@@ -62,7 +62,7 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 41);
+    assert_eq!(catalog.entries().len(), 45);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
@@ -92,7 +92,7 @@ fn catalogue_entries_classify_reachability_and_needs() {
                 assert!(!command.is_empty());
                 if command == "eva" {
                     match entry.id.as_str() {
-                        "eva-browser" => assert!(needs.is_empty()),
+                        "eva-browser" | "gmail-read" | "gmail-imap-read" | "outlook-read" | "icloud-read" => assert!(needs.is_empty()),
                         "github-cli" => assert_eq!(needs, ["gh"]),
                         "notion-cli" => assert_eq!(needs, ["ntn"]),
                         "neptune-memory" => assert_eq!(needs, ["neptune-memory"]),
@@ -125,7 +125,7 @@ fn catalogue_entries_classify_reachability_and_needs() {
     assert_eq!(local_node, 14);
     assert_eq!(local_uv, 6);
     assert_eq!(local_python, 4);
-    assert_eq!(local_eva, 5);
+    assert_eq!(local_eva, 9);
     assert_eq!(not_tool_server, 1);
     assert_eq!(
         hosted + local_node + local_uv + local_python + local_eva + not_tool_server,

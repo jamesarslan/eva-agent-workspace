@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod connect;
 pub mod firecrawl_local;
 pub mod github;
+pub mod inbox;
 pub mod known;
 pub mod launch;
 pub mod mcp;

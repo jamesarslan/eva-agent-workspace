@@ -3590,6 +3590,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       openPlugin: openPluginSettings,
       openMcp: () => openPluginSettings(""),
       canConnect: healthHasFeature("plugin_connect"),
+      canUseAccounts: healthHasFeature("account_hub"),
     });
   } else if (name === "market") {
     updatePageChrome("Skills", "Skills");
@@ -3713,6 +3714,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       searchQuery: state.pluginsSearch,
       openServers: params.from === "servers",
       transferredPlugins: state.transferredPlugins,
+      canUseAccounts: healthHasFeature("account_hub"),
       canConnect: healthHasFeature("plugin_connect"),
       projectSharing: healthHasFeature("plugin_project_access"),
       desktopReview: healthHasFeature("desktop_review"),

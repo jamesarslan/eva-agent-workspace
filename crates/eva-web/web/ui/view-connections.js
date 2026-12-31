@@ -4,6 +4,7 @@ import { el } from "./dom.js";
 import { currentSessionRevision, fetchCustomMcpServers, fetchLocalPlugins, request } from "./api.js";
 import { icon } from "./components.js";
 import { connectPlanner } from "./work-brief.js";
+import { accountHub } from "./account-hub.js";
 import { pluginAccountsList } from "./view-plugins.js";
 import { viewState } from "./drafts.js";
 import { appsChanged, connectBox } from "./plugin-connect.js";
@@ -35,7 +36,7 @@ function entry({ title, kind, description, status, tone, controls }) {
   return box;
 }
 
-export function renderConnections(host, { openPlugin, openMcp, canConnect }) {
+export function renderConnections(host, { openPlugin, openMcp, canConnect, canUseAccounts }) {
   if (host.querySelector(".connections-page")) return;
   const revision = currentSessionRevision();
   const seen=viewState("connections");
@@ -53,14 +54,14 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect }) {
   guide.setAttribute("aria-haspopup","dialog");
   const header=el("header",{class:"studio-mast"},
     el("h1",{text:"Tools"}),row(guide,canConnect ? null : action("Add MCP server",openMcp,"","plus")));
-  const native=stack();
+  const native=stack(), accountsBox=stack();
   const yours=el("div",{class:"tools-apps",tabIndex:-1},head("Your apps"),
     sub("Eva Native uses enabled MCP servers and apps your agent can access. Choose access in Agents."),native);
   const shortcuts=row(link("Agent access","#/agents","quiet"),link("Models","#/models","quiet"),
     link("Manage plugins","#/plugins","quiet"),action("Connect an assistant",connectPlanner,"quiet"),action("Refresh",()=>load(true),"quiet","refresh"));
   shortcuts.lastElementChild.id="refresh-connections";
   const box=canConnect ? connectBox({openOwnForm:openPlugin,changed:()=>load(true)}) : "";
-  root.append(header,toolsFront(()=>{yours.scrollIntoView({block:"start"});(box?.querySelector?.("input")||query).focus({preventScroll:true});}),yours,box,tabs,messages,groups,shortcuts);
+  root.append(header,accountsBox,toolsFront(()=>{yours.scrollIntoView({block:"start"});(box?.querySelector?.("input")||query).focus({preventScroll:true});}),yours,box,tabs,messages,groups,shortcuts);
   host.replaceChildren(root);
 
   function changeTab(next){ tab=next; show="all"; filters(); draw(); }
@@ -134,8 +135,13 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect }) {
 
   function apps(report){
     offerNative(report);
+    if (canUseAccounts) {
+      const plugins = report.plugins || [];
+      accountsBox.replaceChildren(accountHub(plugins, { plugins, open: plugin => openPlugin(plugin.id), changed: () => load(true) }));
+    }
     for(const plugin of report.plugins||[]){
       const accounts=pluginAccountsList(plugin);
+      if (canUseAccounts && ["gmail-read","gmail-imap-read","outlook-read","icloud-read"].includes(plugin.id)) continue;
       const saved=accounts.length>0 || plugin.added;
       const attention=accounts.some(a=>a.needs_key || a.ready===false);
       const labels=accounts.map(a=>a.label||a.name).filter(Boolean).join(", ");

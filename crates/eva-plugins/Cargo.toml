@@ -10,6 +10,9 @@ description = "Plugins: services an agent can use, named accounts, secrets in th
 publish = false
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
+imap = { version = "2.4.1", default-features = false }
 eva-acp = { path = "../eva-acp" }
 eva-approvals = { path = "../eva-approvals" }
 eva-mcp = { path = "../eva-mcp" }

@@ -962,7 +962,7 @@ impl<V: Vault> PluginStore<V> {
             let Some(entry) = record.entry(self.catalog()) else {
                 continue;
             };
-            if entry.transport == Transport::None || !on_project(record, &root) {
+            if entry.transport == Transport::None || crate::inbox::private_reader(&entry.id) || !on_project(record, &root) {
                 continue;
             }
             let mut server = build_server_spec(record, entry, self.native_root());

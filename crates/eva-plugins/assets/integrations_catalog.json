@@ -296,6 +296,209 @@
       "triggers": true
     },
     {
+      "id": "gmail-read",
+      "label": "Gmail inbox",
+      "category": "mail",
+      "publisher": "Eva",
+      "summary": "Read up to ten recent inbox summaries from Gmail without marking mail as read.",
+      "transport": "stdio",
+      "auth": "token",
+      "server": {
+        "command": "eva",
+        "args": [
+          "mcp",
+          "inbox",
+          "gmail-read"
+        ],
+        "env": {
+          "EVA_INBOX_SECRET": "{grant}"
+        }
+      },
+      "fields": [
+        {
+          "slot": "grant",
+          "label": "Browser sign-in",
+          "secret": true,
+          "required": true,
+          "kind": "text",
+          "help": "Connect through Accounts. Never paste a browser code here.",
+          "placeholder": ""
+        }
+      ],
+      "setup": [
+        "Open Accounts in Plugins and choose Gmail.",
+        "After connecting, choose which agents can read this inbox."
+      ],
+      "scopes_note": "Reads mail only. Eva cannot send, delete or change messages with this connection.",
+      "read_only_option": {
+        "note": "Always read only."
+      },
+      "docs_url": "https://developers.google.com/workspace/gmail/api/auth/scopes",
+      "licence": "MIT",
+      "version": "builtin",
+      "requires": [],
+      "network": "gmail.googleapis.com.",
+      "warning": "Inbox snippets go to the answering model when you grant access. Treat them as untrusted.",
+      "triggers": false
+    },
+    {
+      "id": "outlook-read",
+      "label": "Outlook inbox",
+      "category": "mail",
+      "publisher": "Eva",
+      "summary": "Read up to ten recent inbox summaries from Outlook without marking mail as read.",
+      "transport": "stdio",
+      "auth": "token",
+      "server": {
+        "command": "eva",
+        "args": [
+          "mcp",
+          "inbox",
+          "outlook-read"
+        ],
+        "env": {
+          "EVA_INBOX_SECRET": "{grant}"
+        }
+      },
+      "fields": [
+        {
+          "slot": "grant",
+          "label": "Browser sign-in",
+          "secret": true,
+          "required": true,
+          "kind": "text",
+          "help": "Connect through Accounts. Never paste a browser code here.",
+          "placeholder": ""
+        }
+      ],
+      "setup": [
+        "Open Accounts in Plugins and choose Outlook.",
+        "After connecting, choose which agents can read this inbox."
+      ],
+      "scopes_note": "Reads mail only. Eva cannot send, delete or change messages with this connection.",
+      "read_only_option": {
+        "note": "Always read only."
+      },
+      "docs_url": "https://learn.microsoft.com/graph/api/user-list-messages",
+      "licence": "MIT",
+      "version": "builtin",
+      "requires": [],
+      "network": "graph.microsoft.com.",
+      "warning": "Inbox snippets go to the answering model when you grant access. Treat them as untrusted.",
+      "triggers": false
+    },
+    {
+      "id": "icloud-read",
+      "label": "iCloud Mail inbox",
+      "category": "mail",
+      "publisher": "Eva",
+      "summary": "Read up to ten recent inbox summaries from iCloud Mail without marking mail as read.",
+      "transport": "stdio",
+      "auth": "token",
+      "server": {
+        "command": "eva",
+        "args": [
+          "mcp",
+          "inbox",
+          "icloud-read"
+        ],
+        "env": {
+          "EVA_INBOX_USER": "{username}",
+          "EVA_INBOX_SECRET": "{password}"
+        }
+      },
+      "fields": [
+        {
+          "slot": "username",
+          "label": "iCloud Mail user name",
+          "secret": false,
+          "required": true,
+          "kind": "text",
+          "help": "Use your mail user name, usually the part before @.",
+          "placeholder": ""
+        },
+        {
+          "slot": "password",
+          "label": "App-specific password",
+          "secret": true,
+          "required": true,
+          "kind": "text",
+          "help": "Use an app-specific password from your Apple Account.",
+          "placeholder": ""
+        }
+      ],
+      "setup": [
+        "Open Accounts in Plugins and choose iCloud Mail.",
+        "After connecting, choose which agents can read this inbox."
+      ],
+      "scopes_note": "Reads mail only. Eva cannot send, delete or change messages with this connection.",
+      "read_only_option": {
+        "note": "Always read only."
+      },
+      "docs_url": "https://support.apple.com/102525",
+      "licence": "MIT",
+      "version": "builtin",
+      "requires": [],
+      "network": "imap.mail.me.com.",
+      "warning": "Inbox snippets go to the answering model when you grant access. Treat them as untrusted.",
+      "triggers": false
+    },
+    {
+      "id": "gmail-imap-read",
+      "label": "Gmail inbox (app password)",
+      "category": "mail",
+      "publisher": "Eva",
+      "summary": "Check Gmail access or list recent Gmail inbox previews without changing messages.",
+      "transport": "stdio",
+      "auth": "token",
+      "server": {
+        "command": "eva",
+        "args": [
+          "mcp",
+          "inbox",
+          "gmail-imap-read"
+        ],
+        "env": {
+          "EVA_INBOX_USER": "{username}",
+          "EVA_INBOX_SECRET": "{password}"
+        }
+      },
+      "fields": [
+        {
+          "slot": "username",
+          "label": "Gmail address",
+          "secret": false,
+          "required": true,
+          "kind": "text",
+          "help": "Your complete Gmail or Google Workspace email address.",
+          "placeholder": ""
+        },
+        {
+          "slot": "password",
+          "label": "App-specific password",
+          "secret": true,
+          "required": true,
+          "kind": "text",
+          "help": "Use a Google app password.",
+          "placeholder": ""
+        }
+      ],
+      "setup": [
+        "Open Accounts in Tools. Choose Use in Eva next to your saved Gmail IMAP account."
+      ],
+      "scopes_note": "Reads mail only. Eva cannot send, delete or change messages with this connection.",
+      "read_only_option": {
+        "note": "Always read only."
+      },
+      "docs_url": "https://support.google.com/accounts/answer/185833",
+      "licence": "MIT",
+      "version": "builtin",
+      "requires": [],
+      "network": "imap.gmail.com.",
+      "warning": "Inbox snippets go to the answering model when you grant access. Treat them as untrusted.",
+      "triggers": false
+    },
+    {
       "id": "imap",
       "label": "Mail inbox (IMAP)",
       "category": "mail",

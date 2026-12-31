@@ -88,6 +88,10 @@ impl Access {
     /// account is ready and shared with the agent for this conversation.
     pub fn reader_hint(&self, service: &str) -> Option<&'static str> {
         match service {
+            "gmail-read" | "gmail-imap-read" if self.offers_read("check_mail_access") =>
+                Some("Gmail. For access questions use check_mail_access only. Use list_recent_mail only when asked for messages. Do not look for credentials or use another program to bypass permissions."),
+            "icloud-read" | "outlook-read" if self.offers_read("check_mail_access") =>
+                Some("For access questions use check_mail_access only. Use list_recent_mail only when asked for messages."),
             "context7" if self.offers_read("resolve-library-id") && self.offers_read("query-docs") =>
                 Some("For current library docs use resolve-library-id, then query-docs. Send only public details."),
             "firecrawl-local" if self.offers_read(crate::firecrawl_local::READ) =>

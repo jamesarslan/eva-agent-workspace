@@ -215,6 +215,7 @@ fn catalog_shipped_is_complete_and_pinned() {
                 assert_eq!(svc.entry.version, expected);
                 match svc.entry.id.as_str() {
                     "eva-browser" => assert_eq!(args, &["mcp", "browser"]),
+                    "gmail-read" | "gmail-imap-read" | "outlook-read" | "icloud-read" => assert_eq!(args, &["mcp", "inbox", svc.entry.id.as_str()]),
                     "github-cli" => assert_eq!(args, &["mcp", "github"]),
                     "notion-cli" => assert_eq!(args, &["mcp", "notion"]),
                     "neptune-memory" => assert_eq!(args, &["mcp", "neptune"]),

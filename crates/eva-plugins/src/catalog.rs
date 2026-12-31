@@ -1014,7 +1014,15 @@ fn check_server(
             let firecrawl = entry.get("id").and_then(Value::as_str) == Some("firecrawl-local")
                 && args == Some(&serde_json::json!(["mcp", "firecrawl-local"]))
                 && obj.get("env") == Some(&serde_json::json!({}));
-            need(github || notion || neptune || firecrawl || args == Some(&serde_json::json!(["mcp", "browser"])))?;
+            let inbox = entry.get("id").and_then(Value::as_str).is_some_and(|id| {
+                let env = match id {
+                    "gmail-read" | "outlook-read" => serde_json::json!({"EVA_INBOX_SECRET":"{grant}"}),
+                    "gmail-imap-read" | "icloud-read" => serde_json::json!({"EVA_INBOX_USER":"{username}","EVA_INBOX_SECRET":"{password}"}),
+                    _ => return false,
+                };
+                args == Some(&serde_json::json!(["mcp","inbox",id])) && obj.get("env") == Some(&env)
+            });
+            need(github || notion || neptune || firecrawl || inbox || args == Some(&serde_json::json!(["mcp", "browser"])))?;
         } else {
             need(PROGRAMS.contains(&command) || is_abs_command(command))?;
         }
