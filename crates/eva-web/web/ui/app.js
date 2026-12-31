@@ -186,7 +186,7 @@ import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps, selectedChatToo
 import { renderMachines } from "./view-machines.js";
 import { placeThere, waitsForResult } from "./other-session.js";
 import { waitingEverywhere } from "./hub.js";
-import { forgetMine, mine, view } from "./other-evas.js";
+import { forgetMine, known as pairedComputers, mine, view } from "./other-evas.js";
 import { drawList, hrefOf, placeList, refreshMine, worksHere } from "./one-list.js";
 import { forgetFind, wireFind } from "./find.js";
 import { railDone, railSays, wireRail } from "./rail.js";
@@ -6232,7 +6232,7 @@ function canSchedule() {
   return healthHasFeature("chat_schedule") && (desktopChatHere() || askingOff.state?.chat_schedule_here === true) && !state.needsSignIn && !isThere() && state.route.name === "chat"
     && !state.chatEdit && !state.chatRetry && !state.chatReview
     && !state.chatStreaming && !state.chatCreatingThread && !state.chatQueue.length
-    && activeChatMode() === "chat" && !movingChat();
+    && ["chat", "freeform", "build"].includes(activeChatMode()) && !movingChat();
 }
 
 function planSchedule(raw, project, manual = false, assistant = false) {
@@ -6244,6 +6244,9 @@ function planSchedule(raw, project, manual = false, assistant = false) {
   const here = () => state.route.name === "chat" && !state.needsSignIn && revision === currentSessionRevision()
     && key === composerKey() && $("chat-input")?.value === raw;
   openSchedule({
+    paired: assistant ? [] : pairedComputers().flatMap(eva =>
+      (eva.overview?.routines || []).filter(r => r.on && r.name)
+        .map(r => ({computer:eva.name, title:r.name, schedule:r.schedule}))).slice(0, 12),
     assistant, useAgent: id => { if (here()) selectChatDot(id); },
     localAdvice: healthHasFeature("local_schedule_advice"),
     text, source: state.chatDotId, thread: state.chatNewDraft ? "" : state.chatThreadId || "",

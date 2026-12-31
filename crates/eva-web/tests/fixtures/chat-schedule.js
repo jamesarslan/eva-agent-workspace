@@ -146,12 +146,14 @@
     if (path === "/api/agents/eva/schedule/suggest") {
       const body = JSON.parse(init.body);
       expect(body.thread_id === "thread-a" && body.text === followUp && !body.messages, "only send the current thread reference");
+      expect(JSON.stringify(body.paired_titles) === '["Daily <digest>"]' && !JSON.stringify(body).includes("Other device"), "only paired titles");
       return answer();
     }
     return real(input, init);
   };
-  const open = () => openSchedule({text:followUp, source:"eva", thread:"thread-a", localAdvice:true,
-    agents:[{id:"eva",name:"Eva"},{id:"scout",name:"Scout"}],current:()=>true,sendOnce:()=>sends++});
+  const open = (manual = false) => openSchedule({text:followUp, source:"eva", thread:"thread-a", localAdvice:true,
+    paired:[{computer:"Other device", title:"Daily <digest>",schedule:"Daily at 8"}],
+    agents:[{id:"eva",name:"Eva"},{id:"scout",name:"Scout"}],current:()=>true,sendOnce:manual ? null : ()=>sends++});
   const dismiss = async () => {
     dialog().close();
     await wait(() => !q("#chat-schedule"), "dismiss contextual draft");
@@ -179,6 +181,11 @@
   resolve(Response.json(advice));
   await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
   expect(dialog().querySelector("input[type=text]").value === "My choice" && !button("Use earlier request"), "late advice changed my draft");
+  await dismiss();
+  answer = () => Promise.resolve(Response.json({paired_index:0}));
+  open(true);
+  await wait(() => button("View paired routines"), "paired match");
+  expect(dialog().innerText.includes("Other device") && dialog().innerText.includes("Daily <digest>") && !dialog().querySelector("digest"), "escaped paired title");
   expect(!sends && calls.length === beforeAdvice, "advice ran an action");
   await dismiss();
   window.fetch = real;

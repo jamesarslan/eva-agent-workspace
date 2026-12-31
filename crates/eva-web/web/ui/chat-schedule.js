@@ -37,7 +37,7 @@ const hint = text => el("small", { class:"hint", text });
 const field = (text, node) => el("label", {}, el("span", { text }), node);
 const option = (value, text) => el("option", { value, text });
 
-export function openSchedule({ text, source, thread, agents, current, sendOnce, created, useAgent, assistant = false, localAdvice = false }) {
+export function openSchedule({ text, source, thread, agents, current, sendOnce, created, useAgent, assistant = false, localAdvice = false, paired = [] }) {
   if (document.querySelector("#chat-schedule")) return;
   const news = /\b(?:news|headlines)\b/i.test(text);
   const title = el("h2", { id:"schedule-title", class:"dialog-title", text:"Who should run this?" });
@@ -237,7 +237,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     }
   }
   async function askMuse(fallback, wantsNew) {
-    if (!localAdvice || !sendOnce || (fallback?.named && !followUp)) return;
+    if (!localAdvice || !text || (fallback?.named && !followUp)) return;
     const pending = hint(thread ? "Local Muse is checking this chat…" : "Local Muse is checking agent roles…");
     pending.setAttribute("role", "status");
     guidance.append(pending);
@@ -251,9 +251,22 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     try {
       const advice = await request("/api/agents/" + encodeURIComponent(source) + "/schedule/suggest", {
         method:"POST", headers:{ "X-Eva-Agent":"active" }, redirect:"error", signal,
-        body:{ text, thread_id:thread, free_search:free.checked },
+        body:{ text, thread_id:thread, free_search:free.checked,
+          ...(paired.length ? {paired_titles:paired.map(r => r.title)} : {}) },
       });
       if (!advice || signal.aborted || busy || !current() || !dialog.open || !form.isConnected) return;
+      const other = Number.isInteger(advice.paired_index) && paired[advice.paired_index];
+      if (other && !assistant && !fallback?.named) {
+        guidance.replaceChildren(el("strong", {text:"Local Muse found a similar routine on " + other.computer}),
+          hint(other.title + " · " + other.schedule),
+          hint("Check its current status before scheduling another copy."),
+          button("View paired routines", () => {
+            if (!current()) return;
+            dialog.close();
+            location.hash = "#/routines";
+          }, "quiet"));
+        return;
+      }
       const match = agents.find(a => a.id === advice.id);
       if (assistant && match) {
         guidance.replaceChildren(hint("Local Muse found a similar assistant. " + (advice.why || "")));
