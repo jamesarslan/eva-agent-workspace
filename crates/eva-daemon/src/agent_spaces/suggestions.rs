@@ -807,6 +807,49 @@ pub(super) fn review_with_cfg(
     Ok(json!({"items":items}))
 }
 
+// A hosted review can see only lessons for the assistant's own workspace.
+// It cannot apply a setup, edit files, run a job or load any plugin preview.
+pub(super) fn dreams(db: &EvaDb, id: &str, dismiss: Option<String>) -> Result<Value, String> {
+    let prefs = load(db, id)?;
+    let dot = db.get_dot(id)?.filter(|d| d.enabled).ok_or(STALE)?;
+    let c = db.open_conn()?;
+    let last = c.query_row(
+        "SELECT model,created FROM learning_runs WHERE dot_id=?1 ORDER BY id DESC LIMIT 1", [id],
+        |r| Ok(json!({"model":r.get::<_,String>(0)?, "created":r.get::<_,i64>(1)?})),
+    ).optional().map_err(|_| STORE)?;
+    let Some(prefs) = prefs.filter(|p| p.custom && !p.archived && dot.capability == "read_only") else {
+        if dismiss.is_some() { return Err(STALE.into()) }
+        return Ok(json!({"last":last,"items":[]}));
+    };
+    let mut stmt = c.prepare(
+        "SELECT s.id,s.data,m.thread_id FROM agent_suggestions s
+         JOIN messages m ON m.id=s.message_id AND s.dot_id=m.dot_id
+         LEFT JOIN threads h ON h.id=m.thread_id AND h.dot_id=m.dot_id
+         WHERE s.dot_id=?1 AND s.project=?2 AND COALESCE(h.project_id,'')=?2 AND s.done IS NULL AND s.created>=unixepoch('now','-30 days')
+         ORDER BY s.created DESC,s.rowid DESC LIMIT ?3"
+    ).map_err(|_| STORE)?;
+    let rows = stmt.query_map(params![id, prefs.options.project, KEEP + KEEP_LEARNED], |r| {
+        let raw: String = r.get(1)?;
+        let draft = serde_json::from_str::<Draft>(&raw).ok()
+            .filter(|d| d.learned && d.setup.is_none() && d.valid(db));
+        Ok((r.get::<_,String>(0)?, draft, r.get::<_,String>(2)?))
+    }).map_err(|_| STORE)?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (key, draft, thread) = row.map_err(|_| STORE)?;
+        if let Some(draft) = draft {
+            items.push(json!({"id":key,"draft":draft,"thread":thread}));
+        }
+    }
+    if let Some(key) = dismiss {
+        let index = items.iter().position(|v| v["id"] == key).ok_or(STALE)?;
+        c.execute("DELETE FROM agent_suggestions WHERE dot_id=?1 AND id=?2 AND done IS NULL",
+            params![id,key]).map_err(|_| STORE)?;
+        items.remove(index);
+    }
+    Ok(json!({"last":last,"items":items}))
+}
+
 pub(crate) async fn handle(
     State(st): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,

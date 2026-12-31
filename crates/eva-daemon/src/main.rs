@@ -1223,6 +1223,10 @@ async fn api_chat_dot_stream(
     db.direct_chat = routed.is_some() && desktop.is_none() && query.is_none()
         && headers.get("x-eva-agent").is_some_and(|s|s=="active")
         && local::plugin_desktop::same_computer(peer.map(|p|p.0.0),&headers);
+    db.hub_dream = !db.direct_chat && routed.is_some() && desktop.is_none() && query.is_none()
+        && db.reviewed_agent_revision.is_some() && db.files.is_empty() && !body.thread_id.is_empty()
+        && agent_spaces::load(&st.db, &dot_id).ok().flatten().is_some_and(|p| p.options.hosted_dream)
+        && work_access::chat_owner(&st, peer.clone(), &headers, true).await;
     db.project_access = {
         use agent_spaces::access::Access;
         let sent = Access::parse(headers.get("x-eva-project-access").and_then(|v| v.to_str().ok()));
@@ -2667,6 +2671,7 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/api/agents/project-files", post(agent_spaces::files::handle))
         .route("/api/agents/plugin-access", post(agent_spaces::apps::set))
         .route("/api/agents/readiness", post(agent_spaces::readiness::handle))
+        .route("/api/agents/{id}/personality", post(agent_spaces::schedule::personality))
         .route("/api/agents/{id}/schedule", post(agent_spaces::schedule::handle))
         .route("/api/accounts", post(accounts::handle))
         .route("/api/agents/{id}/memory/recap", post(agent_spaces::schedule::muse::recap))

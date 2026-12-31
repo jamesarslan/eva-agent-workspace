@@ -311,6 +311,8 @@ pub struct EvaDb {
     path: PathBuf,
     /// Only true for a reviewed, same-origin stream from this desktop.
     pub(crate) direct_chat: bool,
+    /// A signed hub turn may request a draft after it ends. No desktop privileges.
+    pub(crate) hub_dream: bool,
     /// The message was written on another computer of the owner. See [`EvaDb::work_level`].
     pub(crate) from_afar: bool,
     /// The person typed this message in Eva, so the chats it mentions may be quoted.
@@ -392,6 +394,7 @@ impl EvaDb {
             path,
             turn: None,
             direct_chat: false,
+            hub_dream: false,
             from_afar: false,
             mentions: false,
             reaches: crate::agent_spaces::OtherComputers::Off,
