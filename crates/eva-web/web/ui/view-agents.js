@@ -821,7 +821,7 @@ function personality(dot, prefs, learning, done) {
   const ui = sheet(dot.name + " · Personality", { center:true });
   const o = prefs.options;
   const body = { revision:prefs.revision, role:dot.role, instructions:dot.instructions || "",
-    style:o.style || "default", dream:!o.disable_learning };
+    style:o.style || "default", dream:!!o.hosted_dream && !o.disable_learning };
   const problem = stack();
   const instructions = input(body.instructions, "What should it do, and what should it avoid?", 16000, v=>body.instructions=v, 6);
   const review = stack();
@@ -939,7 +939,7 @@ export function renderAgents(host, { params = {}, updated, onChat, quickAgent, d
       o.ask_changes ? "Asks before every change" : abilities[dot.capability],
       o.screen==="browser" ? "Has its own browser" : o.screen==="desktop" && "Has its own Linux desktop",
       o.local_model_only ? "Local model only" : o.model?.engine && "Uses "+engineLabel(o.model.engine),
-      simple && !o.disable_learning && record.learning!=="off" && "Dream mode",
+      simple && o.hosted_dream && !o.disable_learning && record.learning!=="off" && "Dream mode",
       number(o.tools?.skills) > 0 && number(o.tools.skills)+" chosen skill"+(number(o.tools.skills)===1?"":"s"),
       trusted && record.level==="turbo" && (o.full ? "Full access" : number(o.full_projects)+" trusted folders"),
       trusted && record.level!=="turbo" && "Full access is switched off",

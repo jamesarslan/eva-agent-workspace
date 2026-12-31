@@ -157,6 +157,11 @@ impl Job {
         match load(&self.db, &self.chat.0) {
             Ok(prefs) if used().is_ok_and(|n| n < DAILY_LIMIT) => {
                 let mode = Learning::of(&self.db, prefs.as_ref());
+                if self.db.hub_dream {
+                    return if mode != Learning::Off && prefs.as_ref().is_some_and(|p|
+                        p.custom && p.options.hosted_dream && Some(p.revision) == self.db.reviewed_agent_revision
+                    ) { Learning::Ask } else { Learning::Off };
+                }
                 // A background pass cannot turn a read-only chat into a skill writer.
                 if mode == Learning::On && matches!(self.place, Place::Chat) {
                     match self.db.get_dot(&self.chat.0) {

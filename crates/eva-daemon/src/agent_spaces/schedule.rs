@@ -148,6 +148,7 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
         edit.options = Options { style: edit.options.style, ..local.options };
     }
     edit.options.disable_learning = !input.dream;
+    edit.options.hosted_dream = input.dream;
     if input.dream && own_skills::Learning::chosen(db) == own_skills::Learning::Off {
         return Err("Learning is off in Skills. Enable it there before turning on Dream mode.".into());
     }
@@ -404,6 +405,7 @@ fn revise(db: &EvaDb, id: &str, body: Personality) -> Result<String, String> {
     }
     options.style = body.style;
     options.disable_learning = !body.dream;
+    options.hosted_dream = body.dream;
     apply(db, Edit {
         id:id.into(), revision:body.revision, name:dot.name, role:body.role,
         instructions:body.instructions, read_only:true, archived:false, confirm_full:false,
@@ -571,7 +573,7 @@ model = "demo"
         revise(&db, &thread.dot_id, change()).unwrap();
         assert!(revise(&db, &thread.dot_id, change()).is_err());
         let profile = load(&db, &thread.dot_id).unwrap().unwrap();
-        assert!(profile.options.local_model_only && !profile.options.disable_learning);
+        assert!(profile.options.local_model_only && profile.options.hosted_dream && !profile.options.disable_learning);
         assert_eq!(profile.options.project, p.id);
         assert_eq!(profile.options.style, Style::Friendly);
         let id = &thread.dot_id;

@@ -5513,7 +5513,13 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         }
     }
 
-    if let Some(lane) = lanes.iter().find(|lane| learning != Learning::Off && lane.id == outcome.lane_id) {
+    // Record only the answering lane, never enable setup or desktop tools on the hub.
+    let draft_after = db.hub_dream && dot.capability == "read_only"
+        && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
+        && db.agent.as_ref().is_some_and(|p| p.custom && p.options.hosted_dream
+            && p.options.project == project.as_ref().map(|p| p.id.as_str()).unwrap_or_default()
+            && Learning::of(db, Some(p)) != Learning::Off);
+    if let Some(lane) = lanes.iter().find(|lane| (learning != Learning::Off || draft_after) && lane.id == outcome.lane_id) {
         db.trace.answered(lane.clone(), purpose, suggested.any());
     }
     let publish = suggested.any() && !was_cancelled && outcome.turn.stop_reason==StopReason::Completed && !final_text.trim().is_empty();

@@ -142,6 +142,8 @@ pub(crate) struct Options {
     pub shared_memory: bool,
     pub recall: bool,
     pub disable_learning: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hosted_dream: bool,
     pub ask_changes: bool,
     pub full: bool,
     pub full_projects: Vec<String>,
@@ -206,6 +208,7 @@ impl Default for Options {
             recall: false,
             full: false,
             disable_learning: false,
+            hosted_dream: false,
             ask_changes: false,
             full_projects: Vec::new(),
             workers: 4,
