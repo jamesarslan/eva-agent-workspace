@@ -10,6 +10,9 @@ description = "Spoken words for the message box: the shapes of the routes, the e
 publish = false
 
 [dependencies]
+tinyasr = "=0.1.0"
+flate2 = "1.1"
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }

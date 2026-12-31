@@ -6,6 +6,7 @@ use eva_voice::both::is_english;
 use eva_voice::files::{English, File, LIBRARY, SMALL, TURBO};
 use eva_voice::program::WhisperCli;
 use eva_voice::whisper::Whisper;
+use eva_voice::tiny::{self, CODES, PACKS};
 
 use super::machine::Machine;
 use super::own::Engine;
@@ -28,6 +29,7 @@ pub(super) enum From {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Missing {
+    pub packs: Vec<File>,
     pub program: Option<From>,
     pub model: Option<File>,
     /// The library and the model of the engine for English.
@@ -37,7 +39,7 @@ pub(super) struct Missing {
 impl Missing {
     /// The files that are downloaded, when all goes well.
     pub(super) fn files(&self) -> Vec<File> {
-        self.of_whisper().into_iter().chain(self.english.iter().copied()).collect()
+        self.of_whisper().into_iter().chain(self.english.iter().copied()).chain(self.packs.iter().copied()).collect()
     }
 
     pub(super) fn of_whisper(&self) -> Vec<File> {
@@ -55,6 +57,7 @@ impl Missing {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Here {
+    pub tiny: bool,
     /// The speech server of the settings answers.
     pub server: bool,
     /// Eva can start one herself. It is quick enough for words while the person speaks when a
@@ -80,6 +83,15 @@ impl Here {
             return Self { server: true, others: true, ..Self::default() };
         }
         let folder = folder(data);
+        let packs = if tiny::supports(languages) {
+            let absent: Vec<_> = PACKS.into_iter().filter(|f| !is_whole(&folder, *f)).collect();
+            if absent.is_empty() {
+                return Self { tiny: true, others: true, ..Self::default() };
+            }
+            absent
+        } else {
+            Vec::new()
+        };
         let computer = machine.computer();
         let wanted = computer.model(languages);
         let model = best_model(&folder, wanted);
@@ -93,6 +105,7 @@ impl Here {
             _ => machine.program("brew").map(From::Homebrew),
         };
         let mut missing = Missing {
+            packs: Vec::new(),
             program: if program.is_some() { None } else { from() },
             model: (!is_whole(&folder, wanted)).then_some(wanted),
             english: Vec::new(),
@@ -119,7 +132,13 @@ impl Here {
             missing.english = not_here;
             missing.english.is_empty().then_some(Engine { program, model, library: Some(library) })
         });
+        // The three-language setup can run without an external program.
+        // Leave working engines and all other language choices alone.
+        if !by_whisper && !packs.is_empty() && CODES.iter().all(|l| languages.iter().any(|a| a == l)) {
+            return Self { others: true, missing: Some(Missing { packs, ..Missing::default() }), ..Self::default() };
+        }
         Self {
+            tiny: false,
             server: false,
             cli: cli.zip(model.clone()).map(|(program, model)| WhisperCli { program, model }),
             own: program.zip(model).map(|(program, model)| (Engine { program, model, library: None }, quick)),
@@ -129,7 +148,7 @@ impl Here {
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.has_server() || self.cli.is_some()
+        self.tiny || self.has_server() || self.cli.is_some()
     }
 
     pub(super) fn has_server(&self) -> bool {

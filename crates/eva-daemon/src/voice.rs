@@ -17,6 +17,16 @@ use axum::{Extension, Json, Router};
 use eva_voice::both::{Both, Ready};
 use eva_voice::engine::{Engine, Stop, Trouble};
 use eva_voice::languages;
+use eva_voice::tiny::{Packs, Tiny};
+
+struct Installed(PathBuf);
+
+impl Packs for Installed {
+    fn open(&self, file: eva_voice::files::File) -> std::io::Result<Box<dyn std::io::Read>> {
+        Ok(Box::new(std::fs::File::open(self.0.join(file.name))?))
+    }
+}
+
 use eva_voice::take::NotTaken;
 use eva_voice::whisper::Whisper;
 use eva_voice::wire::{self, Code, Languages, Limits, NewTake, Refusal, SetupState, Status, Words};
@@ -53,6 +63,7 @@ const QUICK: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub(crate) struct Desk {
     machine: Arc<dyn Machine>,
+    tiny: Arc<Mutex<Option<Arc<Tiny>>>>,
     /// The last look, and the languages it was for.
     seen: Arc<Mutex<Option<(Instant, Vec<String>, Arc<Here>)>>>,
     /// One look at a time.
@@ -81,7 +92,7 @@ impl Default for Desk {
 impl Desk {
     fn with(machine: impl Machine + 'static) -> Self {
         Self {
-            machine: Arc::new(machine), seen: Arc::default(), looking: Arc::default(), own: Default::default(), english: Default::default(),
+            machine: Arc::new(machine), tiny: Arc::default(), seen: Arc::default(), looking: Arc::default(), own: Default::default(), english: Default::default(),
             no_english: Arc::default(), setup: Default::default(), takes: Default::default(), quickest: Arc::default(),
         }
     }
@@ -92,6 +103,7 @@ impl Desk {
         self.takes.drop_all();
         self.own.stop();
         self.english.stop();
+        *self.tiny.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -182,6 +194,10 @@ impl Voice {
     /// The best engine that is here now. A server of Eva's own is started for it.
     fn engine(&self, languages: &[String], stop: &Stop) -> Result<Arc<dyn Engine>, Trouble> {
         let here = self.look_again(languages, true);
+        if here.tiny {
+            let mut slot = self.desk.tiny.lock().unwrap_or_else(PoisonError::into_inner);
+            return Ok(slot.get_or_insert_with(|| Arc::new(Tiny::new(Arc::new(Installed(here::folder(&self.data)))))).clone());
+        }
         if here.server {
             return Ok(Arc::new(Whisper::new(self.url())));
         }

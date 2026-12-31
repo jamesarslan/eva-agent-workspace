@@ -16,5 +16,6 @@ pub mod serve;
 pub mod sound;
 pub mod spell;
 pub mod take;
+pub mod tiny;
 pub mod whisper;
 pub mod wire;

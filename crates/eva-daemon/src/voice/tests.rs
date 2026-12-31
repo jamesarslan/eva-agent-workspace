@@ -672,3 +672,23 @@ async fn delete_voice_stops_running_speech_helpers_and_needs_a_person_here() {
     assert_eq!(status, 204);
     assert!(!running.exists(), "speech helper record should be removed");
 }
+
+#[test]
+fn three_languages_offer_verified_packs_without_a_program() {
+    let root = tempfile::tempdir().unwrap();
+    let look = |ls: &[&str]| Here::look(&machine::Bare, root.path(), NOWHERE,
+        &ls.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false);
+    let all = ["tr", "en", "sv"];
+    let missing = look(&all).missing.unwrap();
+    assert_eq!(missing.files(), eva_voice::tiny::PACKS);
+    assert!(!missing.needs_whisper());
+    let folder = here::folder(root.path());
+    std::fs::create_dir(&folder).unwrap();
+    for file in missing.files() {
+        std::fs::File::create(folder.join(file.name)).unwrap().set_len(file.bytes).unwrap();
+    }
+    assert!(look(&all).ready());
+    assert!(look(&["sv"]).tiny);
+    assert!(!look(&["fi", "sv"]).tiny);
+    assert!(!look(&[]).tiny);
+}
