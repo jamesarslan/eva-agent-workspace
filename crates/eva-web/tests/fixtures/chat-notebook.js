@@ -34,8 +34,38 @@
   expect(q("#chat-notebook textarea").value === "Short", "saved preference");
   button("Cancel").click();
   await wait(() => !q("#chat-notebook"), "cancel");
-  const {openNotebook} = await import("/ui/chat-notebook.js");
-  openNotebook({agent:"eva",name:"Eva",thread:"current",local:true,current:()=>true,saved:()=>{}});
+  const {openNotebook, quietRecaps, quiet} = await import("/ui/chat-notebook.js");
+  let next, count = 0, last = null, resolve;
+  const local = quietRecaps((fn, ms) => {
+    expect(ms === 60000, "idle interval");
+    next = fn;
+  }, () => {next = null;});
+  local.watch({key:"one", idle:()=>last, read:async () => {
+    count++;
+    if (count === 2) await new Promise(done => {resolve = done;});
+    return {pairs:1,quote:"Friday"};
+  }});
+  await next();
+  expect(!count, "busy chat");
+  last = 1;
+  await next();
+  await next();
+  expect(count === 1 && local.cached("one")?.quote === "Friday" && !local.cached("two"), "one summary per reply");
+  last = 2;
+  expect(!local.cached("one"), "old correction");
+  const pending = next();
+  local.visit("two");
+  resolve();
+  await pending;
+  expect(!next && !local.cached("one") && !local.enabled("one") && !writes.length, "late recap");
+
+  openNotebook({agent:"eva",name:"Eva",thread:"current",local:true,current:()=>true,saved:()=>{},quietChat:{key:"one",idle:()=>1}});
+  const opt = await wait(() => dialog()?.querySelector("input[type=checkbox]"), "quiet option");
+  expect(!opt.checked && !quiet.enabled("one"), "idle review opt-in");
+  opt.click();
+  expect(quiet.enabled("one"), "idle review on");
+  opt.click();
+  expect(!quiet.enabled("one"), "idle review off");
   (await wait(() => button("Recap this chat"), "local recap")).click();
   (await wait(() => button("Add my words to the draft"), "quote")).click();
   expect(!writes.length && !dialog().querySelector("img") && dialog().textContent.includes("<img>Monday"), "untrusted recap");

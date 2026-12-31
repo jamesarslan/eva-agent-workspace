@@ -107,6 +107,12 @@ questions against the conversation. The adviser cannot run tools or save anythin
 If you see a message you wrote, **Add my words to the draft** copies it into the editor.
 Edit it before saving. Closing the window discards the draft.
 
+For a saved conversation, you can also turn on **Prepare a local recap when this chat goes quiet**.
+Once a minute, Eva checks for a new answer at least a minute old in the visible chat.
+She waits while you have a draft. Open the panel again to read the recap. The tab keeps
+only the latest result in memory. Changing chats or signing out turns this off.
+If the local adviser was busy, use **Recap this chat** to try again.
+
 On a hosted site, the [hosted Chat owner](hosting.md#create-assistants-in-hosted-chat)
 can use these controls. Recaps use the adviser on the host. A busy adviser will not
 send a recap request to another provider.

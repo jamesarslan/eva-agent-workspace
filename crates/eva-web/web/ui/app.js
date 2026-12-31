@@ -4,7 +4,7 @@ import { pickKind } from "./schedule-when.js";
 import { chosenBrowser } from "./routine-browser.js";
 import { refreshSetups, setups } from "./setup-steps.js";
 import { startsItself } from "./routine-start.js";
-import { openNotebook } from "./chat-notebook.js";
+import { openNotebook, quiet as quietRecap } from "./chat-notebook.js";
 import { assistantIntent, openSchedule, scheduleIntent } from "./chat-schedule.js";
 import { reviewWorkPlan } from "./work-plan.js";
 import { remoteSessions } from "./remote-watch.js";
@@ -1372,6 +1372,7 @@ function showSignIn(message = "") {
   clearTemplateSession();
   closeDesktopReview();
   state.offlineCheck = null;
+  quietRecap.clear();
   state.needsSignIn = true;
   railDone();
   $("one-list").replaceChildren();
@@ -2600,6 +2601,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const prevHostScroll = viewHost ? viewHost.scrollTop : 0;
 
   const { name, params } = state.route;
+  quietRecap.visit(name === "chat" ? composerKey() : null);
   if (name !== "chat") { trialChat.clear(); leaveAgentDock(); placeThere(viewHost); }
   if (name !== "terminal" && !terminalPanel) detachTerminalObservers();
   if (name !== "work") stopWork();
@@ -2812,6 +2814,16 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
           thread: state.chatNewDraft ? "" : state.chatThreadId || "",
           local: healthHasFeature("local_schedule_advice"),
           current: () => canSchedule() && key === composerKey() && revision === currentSessionRevision(),
+          quietChat: {
+            key,
+            idle: () => {
+              if (document.hidden || key !== composerKey() || revision !== currentSessionRevision()
+                  || !canSchedule() || state.chatDraft || state.chatFiles.length || $("chat-input")?.value) return null;
+              const last = state.chatMessages.at(-1);
+              if (last?.sender !== "assistant" || !Number.isInteger(last.id) || last.local) return null;
+              return Date.parse(last.created_at) <= Date.now() - 60000 ? last.id : null;
+            }
+          },
           saved: () => refreshAgents(true)
         });
       } : null,

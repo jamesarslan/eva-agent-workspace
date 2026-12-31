@@ -5,7 +5,44 @@ const action = (text, click, style = "") => el("button", {type:"button", text, c
 const hint = text => el("small", {class:"hint", text});
 const field = (text, input) => el("label", {}, el("span", {text}), input);
 
-export function openNotebook({ agent, name, thread, local, current, saved }) {
+// Only one saved chat at a time, in this tab. The cache and opt-in
+// expire together. A delayed answer cannot move to another conversation.
+export function quietRecaps(later = setTimeout, cancel = clearTimeout) {
+  let selected, timer, pending, ready;
+  function clear() {
+    cancel(timer);
+    selected = pending = ready = null;
+  }
+  function visit(key) {
+    if (selected && selected.key !== key) clear();
+  }
+  function watch(chat) {
+    clear();
+    selected = chat;
+    async function check() {
+      if (selected !== chat) return;
+      const id = chat.idle();
+      if (id != null && pending !== id) {
+        pending = id;
+        ready = null;
+        try {
+          const data = await chat.read();
+          if (selected === chat && chat.idle() === id && data.pairs) ready = {id, data};
+        } catch { /* Leave manual recap available. Never retry a busy model in a loop. */ }
+      }
+      if (selected === chat) timer = later(check, 60000);
+    }
+    timer = later(check, 60000);
+  }
+  return {
+    visit, clear, watch,
+    enabled: key => !!selected && selected.key === key,
+    cached: key => selected && selected.key === key && ready && ready.id === selected.idle() ? ready.data : null
+  };
+}
+export const quiet = quietRecaps();
+
+export function openNotebook({ agent, name, thread, local, current, saved, quietChat }) {
   if (document.querySelector("#chat-notebook") || !current()) return;
   const path = "/api/agents/" + encodeURIComponent(agent) + "/memory";
   const call = (suffix, body, method = "POST") => request(path + suffix, {
@@ -24,8 +61,11 @@ export function openNotebook({ agent, name, thread, local, current, saved }) {
   const preferences = el("textarea", {attrs:{rows:"3", maxlength:"1375"}});
   const facts = el("textarea", {attrs:{rows:"5", maxlength:"2200"}});
   const summary = el("div", {class:"schedule-guidance"});
+  const read = () => call("/recap", {thread_id:thread});
   const recap = action("Recap this chat", () => run("Reading recent replies on this computer…", async () => {
-    const data = await call("/recap", {thread_id:thread});
+    show(await read());
+  }));
+  function show(data) {
     if (!active()) return;
     summary.replaceChildren(hint(data.pairs
       ? "Local recap of " + data.pairs + " recent exchanges. Check against the conversation."
@@ -47,7 +87,7 @@ export function openNotebook({ agent, name, thread, local, current, saved }) {
       facts.focus();
     }, "quiet");
     summary.append(el("div", {class:"schedule-earlier"}, el("strong", {text:"Your message"}), hint(data.quote), add));
-  }));
+  }
   function active() {
     if (!dialog.open) return false;
     if (current()) return true;
@@ -83,7 +123,21 @@ export function openNotebook({ agent, name, thread, local, current, saved }) {
     revision = data.revision;
     preferences.value = data.memory.preferences;
     facts.value = data.memory.facts;
-    if (local && thread) body.append(recap, summary);
+    if (local && thread) {
+      body.append(recap, summary);
+      if (quietChat) {
+        const opt = el("input", {type:"checkbox", on:{change:() => {
+          if (!active()) return;
+          if (opt.checked) quiet.watch({...quietChat, read});
+          else quiet.clear();
+        }}});
+        opt.checked = quiet.enabled(quietChat.key);
+        body.append(el("label", {}, opt, " Prepare a local recap when this chat goes quiet"),
+          hint("While you stay in this chat in this tab. Reopen this panel to review. Nothing is saved automatically."));
+        const cached = quiet.cached(quietChat.key);
+        if (cached) show(cached);
+      }
+    }
     body.append(hint("Saved notes can go to this assistant’s model in future chats. Clear a field and save to forget its contents."),
       field("Preferences", preferences), field("Facts and decisions", facts));
     footer.append(save);
