@@ -135,6 +135,12 @@ impl Work<'_> {
     fn run(&self) -> Result<(), &'static str> {
         std::fs::create_dir_all(&self.new).map_err(|_| NOT_WRITTEN)?;
         self.has_room()?;
+        for file in &self.missing.packs {
+            let from = self.get(file)?;
+            if self.cancel.is_cancelled() { return Err(NOT_WRITTEN); }
+            std::fs::rename(from, folder(&self.st.data).join(file.name)).map_err(|_| NOT_WRITTEN)?;
+            self.placed(&[*file]);
+        }
         if self.missing.needs_whisper() {
             self.whisper()?;
             self.placed(&self.missing.of_whisper());

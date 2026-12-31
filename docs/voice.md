@@ -108,3 +108,15 @@ When something goes wrong, nothing goes into the box or out of it by itself. Wha
 ## What Eva does not do
 
 She does not listen by herself, has no wake word and no key that works in other programs. She does not read answers aloud. In a terminal there is no microphone.
+
+## English, Swedish and Turkish with TinyASR
+
+On a host without a working speech engine, choose English, Swedish and Turkish together
+and start speech setup on that computer. Eva downloads about 103 MiB of
+[TinyASR models](https://github.com/dkaraush/tinyasr) and checks each file before using it.
+The models live in the speech folder. The app does not download them to your phone.
+
+When these packs are installed, choose any one of the three languages or let Eva
+identify the language from your selection. Speak one language per recording.
+The host writes the words when you stop. If a separate speech server is already
+answering, it takes priority. Other languages still use the existing speech engines.
