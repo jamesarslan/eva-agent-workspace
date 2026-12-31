@@ -169,7 +169,11 @@ impl Engine for Tiny {
         let start = Instant::now();
         let (_, model) = cache.last.as_ref().ok_or(Trouble::Away)?;
         let mut text = String::new();
-        for piece in Transcription::new(model, &pcm, &[&language], 1) {
+        let mut recording =
+            Transcription::new(model, &language, 1).map_err(|_| Trouble::Unclear)?;
+        recording.push(&pcm);
+        recording.finish();
+        for piece in recording {
             if stop.is_stopped() {
                 return Err(Trouble::Stopped);
             }
