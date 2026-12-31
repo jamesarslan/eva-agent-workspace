@@ -110,6 +110,21 @@
   expect(calls.length === 5 && !sends, "opening a suggestion must not create anything");
   dialog().close();
   await wait(() => !q("#chat-schedule"), "dismiss new agent");
+  const { assistantIntent } = await import("/ui/chat-schedule.js");
+  const once = "Can you create me a bot that checks posts";
+  expect(assistantIntent(once) && !assistantIntent("How do I make a bot?") &&
+    !assistantIntent("Create a bot every morning") && !assistantIntent("Make a bot prompt"), "manual intent");
+  type(draft(), once);
+  send();
+  await wait(dialog, "assistant editor");
+  expect(!dialog().querySelector("input[type=time]") && !sends, "no implicit schedule");
+  type(dialog().querySelector("input[type=text]"), "Post reader");
+  button("Review assistant").click();
+  await wait(() => button("Create assistant"), "no assistant review");
+  expect(calls.at(-1).schedule === "manual" && !calls.at(-1).confirm &&
+    calls.at(-1).request === "checks posts" && !calls.at(-1).time, "must review just the task");
+  dialog().close();
+  await wait(() => !q("#chat-schedule"), "dismiss assistant");
   type(draft(), "");
   q("#chat-plus").click();
   (await wait(() => boxKit.row("chat-plus","schedule"), "manual schedule")).click();
@@ -118,6 +133,7 @@
   dialog().close();
   await wait(() => !q("#chat-schedule"), "manual close");
   const { openSchedule } = await import("/ui/chat-schedule.js");
+  const beforeAdvice = calls.length;
   const followUp = "Do that every morning at 8";
   expect(scheduleIntent(followUp), "contextual recurring request");
   const earlier = "Summarize international developments using free web searches";
@@ -163,7 +179,7 @@
   resolve(Response.json(advice));
   await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
   expect(dialog().querySelector("input[type=text]").value === "My choice" && !button("Use earlier request"), "late advice changed my draft");
-  expect(!sends && calls.length === 5, "advice ran an action");
+  expect(!sends && calls.length === beforeAdvice, "advice ran an action");
   await dismiss();
   window.fetch = real;
   return "ok";

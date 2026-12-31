@@ -1,4 +1,4 @@
-//! An optional Cloudflare Access identity for Work, Usage and agent notes. This is separate
+//! An optional Cloudflare Access identity for Chat assistants or Work, Usage and agent notes. This is separate
 //! from desktop access, account setup, agent permissions and machine pairing.
 //! The bearer middleware still runs first. No sign-in tokens are stored.
 use crate::config::EvaConfig;
@@ -38,6 +38,20 @@ fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
 
 impl Owner {
     fn accepts(&self, headers: &HeaderMap, write: bool) -> bool {
+        self.browser(headers, write)
+            && !headers
+                .get_all("sec-ch-ua-mobile")
+                .iter()
+                .any(|v| v != "?0")
+            && single(headers, "user-agent").is_some_and(|ua| {
+                let ua = ua.to_ascii_lowercase();
+                !["android", "iphone", "ipad", "ipod", "mobile"]
+                    .iter()
+                    .any(|s| ua.contains(s))
+            })
+    }
+
+    fn browser(&self, headers: &HeaderMap, write: bool) -> bool {
         let label = |s: &str| {
             !s.is_empty()
                 && s.len() <= 63
@@ -61,16 +75,6 @@ impl Owner {
                 .is_some_and(|s| s.starts_with("Bearer ") && s.len() > 7)
             && (!headers.contains_key("sec-fetch-site")
                 || single(headers, "sec-fetch-site") == Some("same-origin"))
-            && !headers
-                .get_all("sec-ch-ua-mobile")
-                .iter()
-                .any(|v| v != "?0")
-            && single(headers, "user-agent").is_some_and(|ua| {
-                let ua = ua.to_ascii_lowercase();
-                !["android", "iphone", "ipad", "ipod", "mobile"]
-                    .iter()
-                    .any(|s| ua.contains(s))
-            })
             && crate::approvals_exec::client_via(headers) == "dashboard"
             && single(headers, "cf-access-jwt-assertion").is_some()
     }
@@ -165,6 +169,27 @@ pub(crate) async fn verified(
     {
         return false;
     }
+    signed(owner, headers).await
+}
+
+/// This does not grant Native Work, desktop access or permission to turn off approvals.
+/// The API middleware checks the bearer. Require it to be configured even on loopback.
+pub(crate) async fn chat_owner(
+    st: &crate::AppState,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+    write: bool,
+) -> bool {
+    let Some(owner) = st.cfg.server.chat_access.as_ref() else { return false };
+    crate::normalize_bearer(st.api_bearer.as_deref()).is_some()
+        && crate::check_bearer(st.api_bearer.as_deref(), headers).is_ok()
+        && peer.is_some_and(|p| p.0 .0.ip().is_loopback())
+        && single(headers, "x-eva-agent") == Some("active")
+        && owner.browser(headers, write)
+        && signed(owner, headers).await
+}
+
+async fn signed(owner: &Owner, headers: &HeaderMap) -> bool {
     let issuer = format!("https://{}.cloudflareaccess.com", owner.team);
     static KEYS: OnceLock<tokio::sync::Mutex<Option<Cache>>> = OnceLock::new();
     let slot = KEYS.get_or_init(|| tokio::sync::Mutex::new(None));
@@ -265,6 +290,43 @@ mod tests {
         assert!(!verified(&cfg, WorkLevel::Turbo, None, &h, true).await);
         let remote = Some(Extension(ConnectInfo("192.0.2.10:4310".parse().unwrap())));
         assert!(!verified(&cfg, WorkLevel::Turbo, remote, &h, true).await);
+    }
+
+    #[tokio::test]
+    async fn phone_assistant_access_needs_its_own_grant_and_never_grants_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, mut h) = demo();
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        h.insert("user-agent", "Mozilla/5.0 Mobile".parse().unwrap());
+        h.insert("sec-ch-ua-mobile", "?1".parse().unwrap());
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        let token = provider::sign_rs256(
+            &json!({"alg":"RS256","kid":"demo"}),
+            &json!({"iss":"https://demo.cloudflareaccess.com","aud":["demo-app"],"sub":"demo",
+            "type":"app","email":"owner@example.com","exp":chrono::Utc::now().timestamp()+300}),
+            provider::KEY_DER,
+        );
+        h.insert("cf-access-jwt-assertion", token.parse().unwrap());
+        st.api_bearer = Some("demo".into());
+        Arc::make_mut(&mut st.cfg).server.work_access = Some(owner.clone());
+        assert!(!chat_owner(&st, peer.clone(), &h, true).await);
+        Arc::make_mut(&mut st.cfg).server.chat_access = Some(owner);
+        assert!(chat_owner(&st, peer.clone(), &h, true).await);
+        assert!(!verified(&st.cfg, WorkLevel::Turbo, peer.clone(), &h, true).await);
+        assert!(!crate::agent_spaces::same_desktop(peer.clone(), &h));
+        assert!(!chat_owner(&st, None, &h, true).await);
+        for key in ["origin", "host", "authorization", "x-eva-agent", "cf-access-jwt-assertion",
+            "cf-access-authenticated-user-email"] {
+            let mut changed = h.clone();
+            changed.insert(key, "invalid".parse().unwrap());
+            assert!(!chat_owner(&st, peer.clone(), &changed, true).await);
+        }
+        h.remove("origin");
+        assert!(chat_owner(&st, peer.clone(), &h, false).await);
+        assert!(!chat_owner(&st, peer.clone(), &h, true).await);
+        st.api_bearer = None;
+        assert!(!chat_owner(&st, peer, &h, false).await);
     }
 
     #[tokio::test]

@@ -440,7 +440,7 @@ fn bad_target() -> Response {
     refuse(StatusCode::BAD_REQUEST, "bad_request", "Name one chat, one Work session or one saved computer.")
 }
 
-fn shown(st: &AppState, scope: &Scope, here: bool) -> Response {
+fn shown(st: &AppState, scope: &Scope, here: bool, chat_owner: bool) -> Response {
     let reason = if !here {
         Some(scope.not_here().to_string())
     } else if st.db.level() < WorkLevel::Balanced {
@@ -455,6 +455,7 @@ fn shown(st: &AppState, scope: &Scope, here: bool) -> Response {
         Ok(mut state) => {
             if matches!(scope, Scope::Chat { .. }) {
                 state["chat_mode_here"] = json!(here);
+                state["chat_schedule_here"] = json!(chat_owner);
             }
             state["offered"] = json!(reason.is_none());
             state["reason"] = json!(reason);
@@ -486,6 +487,7 @@ pub(crate) async fn api_offer(State(st): State<AppState>, peer: Peer, headers: H
     match crate::check_cf_access(&st.cfg, &headers) {
         Ok(actor) => {
             let mut data = offer(&st, peer.clone(), headers.clone(), &actor);
+            data["chat_schedule_here"] = json!(crate::work_access::chat_owner(&st, peer.clone(), &headers, false).await);
             if headers.get("x-eva-agent").is_some_and(|v| v == "active")
                 && crate::work_access::verified(&st.cfg, st.db.level(), peer, &headers, false).await {
                 data["native_work"] = json!(true);
@@ -507,9 +509,11 @@ pub(crate) async fn api_show(State(st): State<AppState>, peer: Peer, headers: He
         Ok(scope) => scope,
         Err(refused) => return refused,
     };
+    let chat_owner = matches!(&scope, Scope::Chat { .. })
+        && crate::work_access::chat_owner(&st, peer.clone(), &headers, false).await;
     let here = hub_work(&st, &scope, peer.clone(), &headers, false).await
         || scope.may_start(&st.cfg, peer, &looking(headers), &actor);
-    shown(&st, &scope, here)
+    shown(&st, &scope, here, chat_owner)
 }
 
 /// `POST /api/asking-off`: turn asking off, and answer what already waits.
@@ -559,7 +563,7 @@ pub(crate) async fn api_start(State(st): State<AppState>, peer: Peer, headers: H
         // Counts from the next step on.
         (Scope::Computer { .. } | Scope::OtherEvas, _) => {}
     }
-    shown(&st, &scope, true)
+    shown(&st, &scope, true, false)
 }
 
 /// `DELETE /api/asking-off?…`: ask again. Any signed-in window of the owner may do this.
@@ -588,7 +592,7 @@ pub(crate) async fn api_end(State(st): State<AppState>, peer: Peer, headers: Hea
         free::take_back(&st.db, target).await;
     }
     let here = scope.may_start(&st.cfg, peer, &headers, &actor);
-    shown(&st, &scope, here)
+    shown(&st, &scope, here, false)
 }
 
 /// Every session that another Eva started here asks again from its next step on.

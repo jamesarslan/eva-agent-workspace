@@ -13,6 +13,7 @@ pub(crate) struct Request {
     thread_id: String,
     agent_id: String,
     new_name: String,
+    role: String,
     name: String,
     request: String,
     time: String,
@@ -117,6 +118,52 @@ fn new_agent(db: &EvaDb, input: &Request) -> Result<Edit, String> {
     Ok(edit)
 }
 
+/// A one-off assistant gets its own empty chat. No scheduled work, account
+/// access, worker, tool grants or conversation history follows it.
+fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Value, String> {
+    if !input.agent_id.is_empty() || input.request.trim().is_empty()
+        || !input.time.is_empty() || !input.on.is_empty() || !input.name.is_empty()
+    {
+        return Err("Name a new assistant and describe its job without a schedule.".into());
+    }
+    let mut edit = new_agent(db, &input)?;
+    edit.role = if input.role.trim().is_empty() {
+        "Chat assistant".into()
+    } else {
+        input.role.trim().to_owned()
+    };
+    edit.instructions = input.request.trim().to_owned();
+    validate(db, &edit)?;
+    let source = active(db, chat)?;
+    let (lanes, purpose, _, _) = routes::routine_routes(cfg, db, &source, None, &input.model, false, false)
+        .map_err(|_| MODEL)?;
+    let model = lanes.iter().find(|l| l.enabled && l.matches_purpose(purpose)
+        && !matches!(l.kind, eva_router::LaneKind::Cli { .. })).ok_or(MODEL)?;
+    let preview = json!({
+        "chat":chat, "thread_id":input.thread_id, "schedule":"manual",
+        "agent":edit.name, "role":edit.role, "new_agent":true, "request":edit.instructions,
+        "model":input.model,"model_label":if input.model.is_empty() { "Automatic".to_string() }
+            else { db.secrets_vault.scrub_output(model.display_label(&model.id)) },
+        "web_available":edit.options.internet
+    });
+    if !input.confirm {
+        return Ok(json!({"preview":preview}));
+    }
+    if input.was.as_ref() != Some(&preview) {
+        return Err(CHANGED.into());
+    }
+    let mut c = db.open_conn().map_err(|_| STORE)?;
+    let t = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| STORE)?;
+    let id = write_agent(&t, edit, eva_worklevel::current_level(&db.data_dir()))?;
+    let thread = uuid::Uuid::new_v4().to_string();
+    t.execute(
+        "INSERT INTO threads (id,dot_id,title,created_at,updated_at) VALUES (?1,?2,?3,?4,?4)",
+        params![thread, id, preview["agent"].as_str().unwrap_or_default(), db::now_iso()],
+    ).map_err(|_| STORE)?;
+    t.commit().map_err(|_| STORE)?;
+    Ok(json!({"done":{"agent":{"id":id,"name":preview["agent"]},"thread_id":thread}}))
+}
+
 fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Value, String> {
     let source = source(db, chat, &input.thread_id)?;
     let origin = routine_profile(db, chat, &[])?;
@@ -131,6 +178,15 @@ fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Val
         && (!input.model.starts_with("lane:") || crate::validate_chat_model(&input.model).as_ref() != Some(&input.model))
     {
         return Err(MODEL.into());
+    }
+    if input.schedule == "manual" {
+        if input.free_search && !may_use_internet(origin.as_ref()) {
+            return Err("Open a chat with web access first.".into());
+        }
+        return assistant(cfg, db, chat, input);
+    }
+    if !input.role.is_empty() {
+        return Err("Roles can only be set for new chat assistants.".into());
     }
     let edit = new.then(|| new_agent(db, &input)).transpose()?;
     let (dot, prefs) = match &edit {
@@ -291,8 +347,10 @@ pub(crate) async fn handle(
         Ok(actor) => actor,
         Err(e) => return e.into_response(),
     };
-    if !crate::asking_off::owner_here(&st.cfg, peer, &headers, &actor) {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":"Schedule work on the computer running Eva."}))).into_response();
+    if !crate::asking_off::owner_here(&st.cfg, peer.clone(), &headers, &actor)
+        && !crate::work_access::chat_owner(&st, peer, &headers, true).await
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"Sign in as the hub owner or open Eva on the host computer."}))).into_response();
     }
     let Ok(Json(body)) = body else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"Check the routine details."}))).into_response();
@@ -301,11 +359,12 @@ pub(crate) async fn handle(
     match tokio::task::spawn_blocking(move || {
         let value = review(&st.cfg, &st.db, &chat, body)?;
         if let Some(done) = value.get("done") {
-            st.db.append_audit(
-                &actor,
-                "schedule_from_chat",
-                &format!("agent={} routine={}", done["agent"]["id"], done["routine"]["id"]),
-            );
+            if let Some(routine) = done.get("routine") {
+                st.db.append_audit(&actor, "schedule_from_chat",
+                    &format!("agent={} routine={}", done["agent"]["id"], routine["id"]));
+            } else {
+                st.db.append_audit(&actor, "assistant_from_chat", &format!("agent={}", done["agent"]["id"]));
+            }
         }
         Ok::<_, String>(value)
     })
@@ -351,6 +410,32 @@ model = "demo"
             schedule: "daily".into(),
             ..Request::default()
         }
+    }
+
+    #[test]
+    fn assistant_needs_exact_review_and_creates_no_job() {
+        let (_home, db, mut cfg) = fixture();
+        cfg.routines.custom_enabled = false;
+        let draft = || Request {
+            name: String::new(), time: String::new(), schedule: "manual".into(), role: "Headline summaries".into(),
+            free_search: false, ..request()
+        };
+        let run = |input| review(&cfg, &db, "eva", input);
+        let preview = run(draft()).unwrap()["preview"].clone();
+        let confirm = || Request { was: Some(preview.clone()), confirm:true, ..draft() };
+        assert!(run(Request { request: "Something else".into(), ..confirm() }).is_err());
+        assert!(run(Request { agent_id: "eva".into(), ..confirm() }).is_err());
+        let done = run(confirm()).unwrap()["done"].clone();
+        let id = done["agent"]["id"].as_str().unwrap();
+        let dot = source(&db, id, done["thread_id"].as_str().unwrap()).unwrap();
+        assert_eq!(dot.capability, "read_only");
+        assert_eq!(dot.instructions, draft().request);
+        assert_eq!(dot.role, draft().role);
+        let profile = routine_profile(&db, id, &[]).unwrap().unwrap();
+        assert!(!profile.options.internet && profile.options.disable_learning);
+        assert_eq!(profile.options.model.model, "lane:brief");
+        assert!(routines::list_records(&db).unwrap().is_empty());
+        assert!(run(confirm()).is_err());
     }
 
     #[test]

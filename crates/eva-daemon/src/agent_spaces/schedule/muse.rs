@@ -239,7 +239,9 @@ pub(crate) async fn handle(
         Ok(actor) => actor,
         Err(e) => return e.into_response(),
     };
-    if !crate::asking_off::owner_here(&st.cfg, peer, &headers, &actor) {
+    if !crate::asking_off::owner_here(&st.cfg, peer.clone(), &headers, &actor)
+        && !crate::work_access::chat_owner(&st, peer, &headers, true).await
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     // A local server may have a single slot. Never queue competing suggestions.

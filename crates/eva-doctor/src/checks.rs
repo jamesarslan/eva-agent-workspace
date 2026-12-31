@@ -1757,6 +1757,7 @@ const SETTINGS_SERVER_KEYS: &[&str] = &[
     "bind",
     "cf_access_allowed_emails",
     "work_access",
+    "chat_access",
     "fast_single_source",
     "local_socket",
     "public_url",

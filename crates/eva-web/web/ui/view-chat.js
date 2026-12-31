@@ -1,7 +1,7 @@
 // Chat start page: attention strip, top approvals, streaming conversation, folded activity steps, and earlier chats panel.
 import { DEFAULT_THREAD_ID } from "./chat-pins.js";
 import { reviewSuggestions } from "./agent-suggestions.js";
-import { scheduleIntent } from "./chat-schedule.js";
+import { assistantIntent, scheduleIntent } from "./chat-schedule.js";
 import { setupCard } from "./setup-card.js";
 import { FOLDER_CARD, folderCard } from "./folder-card.js";
 import { setupLine } from "./setup-steps.js";
@@ -3764,7 +3764,7 @@ export function renderChat(
         : !local && Boolean(chatConnection && (picker.blocked || !projectId || goodFiles(files).length)));
     // Where the message does something else than going to the agent, the button says what.
     const word = retryReview ? (retryReview.checking ? "Checking…" : "Send again")
-      : schedule ? "Review schedule" : page ? "Open" : template ? "Templates" : remote ? "Remote sessions" : team ? "Plan work" : desktop ? "Computer Use" : local ? "Settings guide" : chatConnection ? "Review in Work" : chatNeedsReview ? "Review switch" : "";
+      : onSchedule && !files.length && assistantIntent(candidate) ? "Review assistant" : schedule ? "Review schedule" : page ? "Open" : template ? "Templates" : remote ? "Remote sessions" : team ? "Plan work" : desktop ? "Computer Use" : local ? "Settings guide" : chatConnection ? "Review in Work" : chatNeedsReview ? "Review switch" : "";
     actionBtn.say({ word, name: word || "Send", disabled });
     if (retryReview) {
       actionBtn.setAttribute("aria-describedby", "chat-retry-note");
@@ -3861,6 +3861,7 @@ export function renderChat(
     tools?.skills && { id: "skills", icon: "library", text: "Skills", note: tools.now()?.skillsNote, more: toolList("Skills", "No skills yet.", (found) => found.skills) },
     !locked && { id: "templates", icon: "templates", text: "Templates", more: templateList(input, "Chat") },
     "-",
+    onSchedule && !locked && !files.length && { id: "assistant", icon: "plus", text: "Create a chat assistant…", pick: () => onSchedule(input.value, true) },
     onSchedule && !locked && !files.length && { id: "schedule", icon: "routines", text: "Schedule a routine…", pick: () => onSchedule(input.value) },
     eva && onChangeChatMode && { id: "plan", icon: "list", text: "Plan first", line: "Reads and makes a plan. Changes nothing.", on: planFirst, stay: true,
       disabled: Boolean(streaming || creatingThread), pick: () => onChangeChatMode(planFirst ? "chat" : "plan") },
