@@ -88,13 +88,27 @@ pub(crate) fn for_chat(db: &EvaDb, id: &str) -> Result<String, String> {
     Ok(text)
 }
 
+// Chat access may edit the two notebook fields. Keep Usage and the
+// agent editor behind their own checks.
+async fn editor(
+    st: &AppState,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Result<NotebookOwner, Response> {
+    if crate::work_access::chat_owner(st, peer.clone(), headers, true).await {
+        let actor = crate::check_cf_access(&st.cfg, headers).map_err(IntoResponse::into_response)?;
+        return Ok(NotebookOwner { actor, hub: true });
+    }
+    notebook_owner(st, peer, headers).await
+}
+
 pub(crate) async fn inspect(
     State(st): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    let owner = match notebook_owner(&st, peer, &headers).await {
+    let owner = match editor(&st, peer, &headers).await {
         Ok(owner) => owner,
         Err(e) => return e,
     };
@@ -177,7 +191,7 @@ pub(crate) async fn update(
     axum::extract::Path(id): axum::extract::Path<String>,
     body: Result<Json<Update>, JsonRejection>,
 ) -> Response {
-    let owner = match notebook_owner(&st, peer, &headers).await {
+    let owner = match editor(&st, peer, &headers).await {
         Ok(owner) => owner,
         Err(e) => return e,
     };

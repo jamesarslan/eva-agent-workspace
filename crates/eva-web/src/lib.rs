@@ -1246,6 +1246,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/chat-notebook.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/chat-notebook.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/chat-schedule.js",
         Asset {
             bytes: include_bytes!("../web/ui/chat-schedule.js"),

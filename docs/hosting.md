@@ -271,6 +271,9 @@ If a local adviser is available, it can suggest an agent using the current reque
 messages from this chat. Review the instructions and model before saving. New assistants start
 read-only, without connected apps. A chat assistant gets an empty conversation. Only a routine runs on a timer.
 
+The owner can also view and edit each assistant’s [memory](memory.md#recap-a-chat-and-review-an-assistants-notes)
+from Chat. This includes notes previously saved on the desktop.
+
 Eva verifies the signed Access identity, application, browser origin and Eva sign-in again on save.
 This setting does not enable Native Work approvals, permission changes or desktop settings.
 Remove the table and restart Eva to turn off this hosted option.

@@ -2666,6 +2666,7 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/api/agents/plugin-access", post(agent_spaces::apps::set))
         .route("/api/agents/readiness", post(agent_spaces::readiness::handle))
         .route("/api/agents/{id}/schedule", post(agent_spaces::schedule::handle))
+        .route("/api/agents/{id}/memory/recap", post(agent_spaces::schedule::muse::recap))
         .route("/api/agents/{id}/schedule/suggest", post(agent_spaces::schedule::muse::handle))
         .route("/api/agents/{id}/suggestions", post(agent_spaces::suggestions::handle))
         .route("/api/agents/setup", get(agent_spaces::steps::api::show).post(agent_spaces::steps::api::act))

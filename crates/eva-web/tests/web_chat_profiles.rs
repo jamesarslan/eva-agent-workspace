@@ -733,3 +733,8 @@ fn local_task_agent_reviews_a_bounded_chat_reference_before_sending() {
 fn recurring_chat_request_reviews_agent_model_and_time_before_saving() {
     check_viewports(include_str!("fixtures/chat-schedule.js"), "Schedule in Chat");
 }
+
+#[test]
+fn chat_notebook_keeps_a_recap_separate_until_the_owner_saves() {
+    check_viewports(include_str!("fixtures/chat-notebook.js"), "Chat notebook");
+}
