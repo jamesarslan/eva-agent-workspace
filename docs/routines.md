@@ -44,6 +44,12 @@ When a local Muse Glimmer model is available, try a follow-up such as “Do that
 
 The suggestion runs on this computer using an enabled, keyless Muse Glimmer lane for fast tasks. It needs a loopback server that supports the Glimmer template and structured text completions. Eva sends that server the draft, agent labels, routine titles and up to six recent messages from this chat, capped at 450 characters each. It skips messages with files or detected secrets. You can start editing immediately. If Muse is busy, unavailable or too slow, the regular choices remain. Suggestions never fall back to a hosted model.
 
+Chat also checks for existing work when your saved mode is Freeform or Build.
+For recurring requests the local adviser can compare up to twelve active routine titles
+already visible from paired computers. **View paired routines** opens the Routines page.
+Check the other computer’s status there. A suggestion cannot start, change or copy a job.
+Plan mode keeps the draft as a request for a plan.
+
 You can pick a different agent or name a new read-only one. Check the instructions, local time and Eva Native model, then press **Review schedule**. Only **Schedule** or **Create agent and schedule** saves the work. Your chat model and default models stay the same.
 
 Choose **Send as chat** to continue the conversation. If a short English request doesn't open the editor, you can also find it in the **+** menu. For setups that need apps, sign-ins or a separate screen, send the request as chat to Eva Native.

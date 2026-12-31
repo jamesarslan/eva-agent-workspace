@@ -10,6 +10,10 @@ pub(crate) struct Input {
     thread_id: String,
     text: String,
     free_search: bool,
+    /// Untrusted display titles already shown on the paired computers page.
+    /// No addresses, remote IDs or prompts are needed to suggest a match.
+    #[serde(default)]
+    paired_titles: Vec<String>,
 }
 
 struct Muse {
@@ -188,6 +192,22 @@ fn advise(db: &EvaDb, chat: &str, input: Input, model: &dyn Advisor) -> Option<V
         labels.push(json!({"agent":ids.len(),"name":a.name,"role":role.chars().take(160).collect::<String>(),"routines":tasks}));
         ids.push(a.id);
     }
+    // Give each paired routine a separate slot. Return only its position
+    // in the original list, never a local agent or an executable action.
+    let mut paired = Vec::new();
+    for (i, title) in input.paired_titles.iter().take(12).enumerate() {
+        let title = title.trim();
+        if title.is_empty()
+            || title.chars().count() > 100
+            || !safe(db, title)
+            || title.chars().any(char::is_control)
+            || title.contains("://")
+        {
+            continue;
+        }
+        labels.push(json!({"agent":labels.len(),"name":title,"role":"Existing routine on another computer","routines":[]}));
+        paired.push(i);
+    }
     let pick = model.choose(&json!({"recent":recent,"request":text,"agents":labels}))?;
     let clean = |s: &str| safe(db, s) && !s.chars().any(char::is_control) && !s.contains("://");
     if !clean(&pick.why) || pick.why.chars().count() > 160 {
@@ -209,6 +229,9 @@ fn advise(db: &EvaDb, chat: &str, input: Input, model: &dyn Advisor) -> Option<V
         hint["new_name"] = json!(pick.name.trim());
     } else {
         let idx = usize::try_from(pick.agent).ok()?;
+        if idx >= ids.len() {
+            return Some(json!({"paired_index":paired.get(idx - ids.len())?}));
+        }
         let owner = ids.get(idx)?;
         hint["id"] = json!(owner);
         let draft = routines::parse_draft(text, &SystemLocalClock);
@@ -361,6 +384,7 @@ mod tests {
                 text: text.into(),
                 thread_id: String::new(),
                 free_search: false,
+                paired_titles: vec![],
             };
             let model = Fake {
                 pick: 0,
@@ -424,6 +448,7 @@ mod tests {
             thread_id: thread.clone(),
             text: "Do that every day".into(),
             free_search: false,
+            paired_titles: vec![],
         };
         let fake = |pick| Fake {
             pick,
@@ -439,6 +464,19 @@ mod tests {
         for omitted in ["Too old", "Other conversation", "private", "instructions"] {
             assert!(!seen.to_string().contains(omitted));
         }
+        let first = seen["agents"].as_array().unwrap().len() as i32;
+        let paired = || Input {
+            paired_titles: vec!["private:L$$marker".into(), "Garden updates".into()],
+            ..input()
+        };
+        let remote = fake(first);
+        assert_eq!(
+            advise(&db, "eva", paired(), &remote),
+            Some(json!({"paired_index":1}))
+        );
+        let sent = remote.seen.take().unwrap().to_string();
+        assert!(sent.contains("Garden updates") && !sent.contains("private"));
+        assert!(advise(&db, "eva", paired(), &fake(first + 1)).is_none());
         assert!(advise(&db, "eva", input(), &fake(999)).is_none());
         assert!(advise(&db, "eva", input(), &fake(-2)).is_none());
         assert!(advise(

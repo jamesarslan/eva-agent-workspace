@@ -415,6 +415,18 @@ fn a_phone_shows_the_message_box_in_one_row_and_its_lists_as_sheets() {
 }
 
 #[test]
+fn saved_project_modes_still_offer_assistants_and_recaps() {
+    for old in ["build", "freeform"] {
+        run_after(
+            "assistant menu",
+            &format!("window.oldMode = {old:?};\n{}", include_str!("fixtures/chat-project-access.js")),
+            include_str!("fixtures/chat-notebook.js"),
+            &[(1280, 800, false), (320, 640, true)],
+        );
+    }
+}
+
+#[test]
 fn in_a_project_the_mode_alone_decides_what_is_sent() {
     for old in ["", "build", "freeform"] {
         run_after(
