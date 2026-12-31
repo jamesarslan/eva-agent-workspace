@@ -251,6 +251,30 @@ On Linux with cgroup v2, the workbench uses the smaller of available host RAM an
 remaining memory under visible cgroup limits. A low reading can delay or block a new
 worker. This check does not reserve memory for jobs that start at the same time.
 
+## Create assistants in hosted Chat
+
+Put the entire site behind Cloudflare Access with an exact owner email policy and keep Eva sign-in enabled.
+Run the tunnel on the host with Eva listening on loopback. Add this separate table to the host's
+`eva.toml`, using the application's AUD tag and the first label of the team domain. Restart Eva.
+
+```toml
+[server.chat_access]
+host = "hub.example.com"
+team = "demo"
+audience = "replace-with-the-application-audience"
+email = "owner@example.com"
+```
+
+Sign in on a phone or desktop browser. In Chat, use **+ → Create a chat assistant** or **Schedule a routine**.
+Try “Create a bot that summarizes release notes” or “Review release notes every Friday at 9”.
+If a local adviser is available, it can suggest an agent using the current request and up to six recent
+messages from this chat. Review the instructions and model before saving. New assistants start
+read-only, without connected apps. A chat assistant gets an empty conversation. Only a routine runs on a timer.
+
+Eva verifies the signed Access identity, application, browser origin and Eva sign-in again on save.
+This setting does not enable Native Work approvals, permission changes or desktop settings.
+Remove the table and restart Eva to turn off this hosted option.
+
 ## Owner access for Native Work
 
 For a personal hub, keep Eva on loopback. Put the whole hostname behind Cloudflare Tunnel and an Access policy with your exact email. Keep Eva sign-in enabled. See the [tunnel guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.29.0/deploy/vps/cloudflare-tunnel.md).

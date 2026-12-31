@@ -4,7 +4,7 @@ import { pickKind } from "./schedule-when.js";
 import { chosenBrowser } from "./routine-browser.js";
 import { refreshSetups, setups } from "./setup-steps.js";
 import { startsItself } from "./routine-start.js";
-import { openSchedule, scheduleIntent } from "./chat-schedule.js";
+import { assistantIntent, openSchedule, scheduleIntent } from "./chat-schedule.js";
 import { reviewWorkPlan } from "./work-plan.js";
 import { remoteSessions } from "./remote-watch.js";
 import { askToOpen } from "./open-computer.js";
@@ -2804,7 +2804,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
         if (val.trim()) state.firstStepsChecked = true;
       },
-      onSchedule: canSchedule() ? (text) => planSchedule(text, activeChatProjectId(), true) : null,
+      onSchedule: canSchedule() ? (text, assistant = false) => planSchedule(text, activeChatProjectId(), true, assistant) : null,
       onSend: sendTypedMessage,
       onEarlySend: sendWhenKnown,
       onJumpLatest: scrollViewToBottom,
@@ -6206,20 +6206,22 @@ function planChatWork(rawText, project) {
 // of the main chat's selected model. Never turn a queued reply,
 // a request for a plan or the contents of an attachment into a recurring task.
 function canSchedule() {
-  return healthHasFeature("chat_schedule") && desktopChatHere() && !state.needsSignIn && !isThere() && state.route.name === "chat"
+  return healthHasFeature("chat_schedule") && (desktopChatHere() || askingOff.state?.chat_schedule_here === true) && !state.needsSignIn && !isThere() && state.route.name === "chat"
     && !state.chatEdit && !state.chatRetry && !state.chatReview
     && !state.chatStreaming && !state.chatCreatingThread && !state.chatQueue.length
     && activeChatMode() === "chat" && !movingChat();
 }
 
-function planSchedule(raw, project, manual = false) {
+function planSchedule(raw, project, manual = false, assistant = false) {
   if (!canSchedule() || state.chatFiles.length || $("chat-input")?.value !== raw) return false;
   const text = protectedDraftText(raw).trim();
-  if (!manual && !scheduleIntent(text)) return false;
+  if (!manual) assistant = assistantIntent(text);
+  if (!manual && !assistant && !scheduleIntent(text)) return false;
   const key = composerKey(), revision = currentSessionRevision();
   const here = () => state.route.name === "chat" && !state.needsSignIn && revision === currentSessionRevision()
     && key === composerKey() && $("chat-input")?.value === raw;
   openSchedule({
+    assistant, useAgent: id => { if (here()) selectChatDot(id); },
     localAdvice: healthHasFeature("local_schedule_advice"),
     text, source: state.chatDotId, thread: state.chatNewDraft ? "" : state.chatThreadId || "",
     agents: state.dots.filter(d => d.enabled !== false && !state.agentSettings[d.id]?.archived),
