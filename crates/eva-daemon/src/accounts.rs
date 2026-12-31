@@ -111,7 +111,16 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
                 .into_iter()
                 .filter(|id| Pending::configured(&dir, id, &origin))
                 .collect::<Vec<_>>();
-            return Ok(json!({"configured":providers}));
+            return Ok(json!({
+                "configured": providers,
+                "setup": {
+                    "gmail-read": "https://console.cloud.google.com/auth/clients",
+                    "gmail-imap-read": "https://myaccount.google.com/apppasswords",
+                    "outlook-read": "https://entra.microsoft.com/",
+                    "slack": "https://api.slack.com/apps",
+                    "icloud-read": "https://account.apple.com/"
+                }
+            }));
         }
         Action::Begin { provider, label } => {
             let label = label_of(label)?;

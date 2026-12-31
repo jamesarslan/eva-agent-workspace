@@ -4,13 +4,16 @@ import { request, currentSessionRevision } from "./api.js";
 import { action, failure, field, head, link, note, row, sheet, stack, sub } from "./studio.js";
 
 const providers = [
-  ["gmail-read", "Gmail", "Google", "google-workspace", "https://console.cloud.google.com/auth/clients"],
-  ["outlook-read", "Outlook", "Microsoft", "microsoft-365", "https://entra.microsoft.com/"],
-  ["slack", "Slack", "Slack", "slack", "https://api.slack.com/apps"],
-  ["icloud-read", "iCloud Mail", "Apple", "imap", "https://account.apple.com/"],
+  ["gmail-read", "Gmail", "Google", "google-workspace"],
+  ["outlook-read", "Outlook", "Microsoft", "microsoft-365"],
+  ["slack", "Slack", "Slack", "slack"],
+  ["icloud-read", "iCloud Mail", "Apple", "imap"],
 ];
 const call = body => request("/api/accounts", {method:"POST", headers:{"X-Eva-Agent":"active"}, body, redirect:"error"});
-const external = (text, href) => el("a", {class:"studio-action", text, href, target:"_blank", rel:"noopener noreferrer"});
+function external(text, href) {
+  if (!href || new URL(href, location.origin).protocol !== "https:") return sub("See the account setup guide.");
+  return el("a", {class:"studio-action", text, href, target:"_blank", rel:"noopener noreferrer"});
+}
 const manage = id => link("Manage access", "#/plugins?app=" + encodeURIComponent(id));
 const input = (placeholder, type = "text") => el("input", {class:"studio-input", type, placeholder, autocomplete:"off", spellcheck:false, maxLength:type === "password" ? 64 : 60});
 
@@ -29,7 +32,7 @@ function result(reply, hub) {
   }, e => ui.body.replaceChildren(note(failure(e), "error")));
 }
 
-async function connect([provider, name, vendor, alternative, site], hub) {
+async function connect([provider, name, vendor, alternative], hub) {
   const revision = currentSessionRevision();
   const ui = sheet("Add " + name, {center:true});
   const label = input("Work or personal");
@@ -38,14 +41,16 @@ async function connect([provider, name, vendor, alternative, site], hub) {
   const apple = provider === "icloud-read", googlePass = provider === "gmail-imap-read";
   const alternate = provider === "gmail-read" && action("Use a Google app password", () => {
     ui.close();
-    connect(["gmail-imap-read", "Gmail", "Google", "", "https://myaccount.google.com/apppasswords"],hub);
+    connect(["gmail-imap-read", "Gmail", "Google", ""],hub);
   }, "quiet");
+  let site;
   const ready = note("Checking sign-in options…");
   const fallback = hub.plugins.find(p => p.id === alternative);
   const other = fallback && action("Use " + fallback.label + " setup", () => {ui.close();hub.open(fallback);}, "quiet");
   ui.body.append(ready);
   try {
-    const {configured} = await call({action:"list"});
+    const {configured, setup} = await call({action:"list"});
+    site = setup?.[provider];
     if (revision !== currentSessionRevision() || !ui.body.isConnected) return;
     if (!apple && !googlePass && !configured.includes(provider)) {
       ui.body.replaceChildren(note("The owner of this Eva host needs to register an app with " + vendor + " for browser sign-in."),

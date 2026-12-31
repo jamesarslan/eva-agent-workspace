@@ -9,7 +9,7 @@
     if (!String(url).endsWith("/api/accounts")) return original(url, opts);
     const data = JSON.parse(opts.body);
     calls.push(data);
-    return Promise.resolve(new Response(JSON.stringify(data.action === "list" ? {configured:[]} : {account:"reader",message:"Verified read"}), {headers:{"Content-Type":"application/json"}}));
+    return Promise.resolve(new Response(JSON.stringify(data.action === "list" ? {configured:[],setup:{"gmail-read":"https://example.com/setup"}} : {account:"reader",message:"Verified read"}), {headers:{"Content-Type":"application/json"}}));
   };
   try {
     const box=accountHub([{id:"slack",accounts:[{id:"demo",label:"Team"}]},
@@ -34,6 +34,7 @@
     button("Close").click();
     click("Add Gmail");
     await wait(()=>document.body.textContent.includes("account-clients.json"));
+    if(!document.querySelector('a[href="https://example.com/setup"]'))errors.push("missing provider setup");
     if(calls.length!==4 || calls[3].action!=="list")errors.push("unexpected sign-in");
     if(box.scrollWidth>box.clientWidth+2)errors.push("accounts overflow "+box.scrollWidth+"/"+box.clientWidth+" "+[...box.querySelectorAll("*")].filter(e=>e.getBoundingClientRect().right>box.clientWidth+2).map(e=>e.className).join(","));
     box.remove();
