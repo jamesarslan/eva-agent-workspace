@@ -54,6 +54,7 @@ impl Home {
             browser: Default::default(),
             send_result: None,
             free_search: None,
+            apps_only: None,
         };
         create_routine(&self.db, v, &self.clock).unwrap()
     }

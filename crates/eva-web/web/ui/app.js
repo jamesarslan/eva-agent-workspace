@@ -3083,9 +3083,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       dots: state.dots,
       agentSettings: state.agentSettings,
       preferredAgent: params.agent || state.chatDotId,
-      onUseTemplate: ({name,prompt,schedule,agent}) => {
+      onUseTemplate: ({name,prompt,schedule,agent,appsOnly}) => {
         if (state.needsSignIn || state.routinesSaving || state.routinesDraftLoading || state.route.name !== "routines") return;
-        state.routinesEditor = {mode:"create", template:true, id:"", draftKey:"template " + name, name, prompt, agent,
+        state.routinesEditor = {mode:"create", template:true, apps_only:!!appsOnly, id:"", draftKey:"template " + name, name, prompt, agent,
           schedule:normalizeScheduleForEditor(schedule), enabled:true, plugins:[], understood:"", unsure:false, capabilities:null};
         state.routinesComposerOpen=false;
         state.routinesSaveError="";
@@ -7594,6 +7594,7 @@ function scheduleRoutineCapabilitiesRefresh(immediate = false) {
       prompt: String(ed.prompt || ""),
       schedule: buildSchedulePayload(ed.schedule),
       plugins: Array.isArray(ed.plugins) ? ed.plugins : [],
+      ...(ed.apps_only ? { apps_only:true } : {}),
       sites,
       browser: ed.browser || "own",
     };
@@ -7634,6 +7635,7 @@ const routineFields = (routine) => ({
   browser: routine.sites?.length ? routine.browser || "own" : "",
   send_result: Boolean(routine.send_result),
   free_search: Boolean(routine.free_search),
+  apps_only: Boolean(routine.apps_only),
 });
 
 // The saved routine, when it is no longer the one this edit started from. The list loads after an
@@ -7715,6 +7717,11 @@ function handleRoutineTogglePlugin(accountId, checked) {
 async function handleSaveRoutine(paused = false) {
   const ed = state.routinesEditor;
   if (!ed || state.routinesSaving || state.needsSignIn) return;
+  if (ed.apps_only && !ed.plugins?.length && !paused && ed.mode === "create") {
+    state.routinesSaveError = "Choose an account for this briefing or save it paused.";
+    renderCurrentRoute();
+    return;
+  }
   state.routinesSaving = true;
   state.routinesSaveError = "";
   state.routinesSaveErrorField = "";
@@ -7728,6 +7735,7 @@ async function handleSaveRoutine(paused = false) {
     // An edit leaves the routine on or off, also when that changed while the draft waited.
     ...(ed.mode === "edit" ? {} : { enabled: !paused && ed.enabled !== false }),
     plugins: Array.isArray(ed.plugins) ? ed.plugins : [],
+    ...(ed.apps_only ? { apps_only:true } : {}),
     // An older Eva does not know this field, so send it only when used.
     ...(typeof ed.sites === "string" && (ed.sites.trim() || ed.mode === "edit")
       ? { sites: ed.sites.split(/[\s,]+/).filter(Boolean) } : {}),

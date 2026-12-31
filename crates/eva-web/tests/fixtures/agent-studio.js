@@ -77,6 +77,8 @@
     location.hash="#/routines?agent=eva";
     (await wait(()=>q("#routine-templates-btn"),"routines")).click();
     await wait(()=>q(".routine-example"),"routine templates");
+    input('input[aria-label="Search routine templates"]',"Slack");
+    check(q(".routine-example").textContent.includes("Replies for review"), "missing app briefing");
     input('input[aria-label="Search routine templates"]',"After failure");
     q(".routine-example").click();
     const name=await wait(()=>q("#routine-field-name"),"routine draft");

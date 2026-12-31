@@ -100,12 +100,28 @@ fn read_snapshot(st: &AppState) -> Value {
         .read()
         .map(|c| recent_runs(&c))
         .unwrap_or_default();
-    // Only the name and outcome of the latest runs, so a page can say that a brief is ready.
+    // Show the destination, never message text, prompts, app names or tool results.
     let routine_runs = st.cfg.routines.custom_enabled.then(|| {
         custom_routines::list_all_runs(&st.db, 5, None)
             .0
             .iter()
-            .map(|r| json!({"id": r.run.id, "name": r.routine_name, "outcome": r.run.outcome}))
+            .map(|r| {
+                let mut value = json!({"id":r.run.id, "name":r.routine_name, "outcome":r.run.outcome});
+                if matches!(r.run.outcome.as_str(), "done" | "failed" | "interrupted") {
+                    value["routine_id"] = json!(r.run.routine_id);
+                    value["finished_at"] = json!(r.run.finished_at);
+                    if r.run.outcome == "done" {
+                        // An edited routine may now belong to a different assistant.
+                        if let Ok(Some(thread)) = st.db.get_thread(&r.run.thread_id) {
+                            if thread.archived_at.is_none() {
+                                value["thread_id"] = json!(thread.id);
+                                value["agent"] = json!(thread.dot_id);
+                            }
+                        }
+                    }
+                }
+                value
+            })
             .collect::<Vec<_>>()
     });
     json!({

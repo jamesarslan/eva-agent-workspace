@@ -24,12 +24,16 @@ fn candidate(key: &str) -> PluginCandidate {
 
 impl PluginLoader for Servers {
     fn list_candidates(&self, _: &PluginSelection) -> Vec<PluginCandidate> {
-        ["big", "small", "github"].map(candidate).to_vec()
+        ["big", "small", "github", "brief"].map(candidate).to_vec()
     }
 
     /// The person allowed what the small one reads.
     fn app(&self, account: &PluginCandidate) -> Result<App, eva_plugins::Error> {
         let mut app = App::custom(&account.plugin_name);
+        if account.key == "brief" {
+            app.account.access = Access::reading();
+            app.account.access.changes = eva_plugins::access::Rule::Allow;
+        }
         if account.key == "small" {
             app.account.access = Access::reading();
         }
@@ -56,6 +60,14 @@ impl PluginLoader for Servers {
 fn answer(plugin: &str, request: &Value) -> Value {
     match request["method"].as_str().unwrap() {
         "initialize" => json!({ "protocolVersion": request["params"]["protocolVersion"], "capabilities": { "tools": {} } }),
+        "tools/list" if plugin == "brief" => json!({ "tools": [
+            {"name":"read_log","description":"Read messages.","inputSchema":{"type":"object"}},
+            {"name":"send_message","description":"Send a message.","inputSchema":{"type":"object"}}
+        ] }),
+        "tools/call" if plugin == "brief" => {
+            assert_eq!(request["params"]["name"], "read_log");
+            json!({"content":[{"type":"text","text":"Correction. The meeting is on Friday."}]})
+        }
         "tools/list" if plugin == "small" => json!({ "tools": [
             { "name": "read_log", "description": "Read the log.", "inputSchema": { "type": "object" } }
         ] }),
@@ -243,5 +255,44 @@ fn a_helper_uses_an_app_under_the_questions_of_its_session() {
         assert!(system_prompt_in_request(&requests[0]).contains("big: a demo plugin."), "the helper must know the apps");
         let last = requests[2]["messages"].to_string();
         assert!(last.contains("the user said no"), "{last}");
+    });
+}
+
+#[test]
+fn apps_only_reads_selected_accounts_without_chat_history_or_actions() {
+    with_servers(|loader| {
+        let (url, requests) = spawn_scripted_openai(vec![
+            sse_text("Nothing new."),
+            sse_tool_call("a", "load_tools", r#"{"names":["brief"]}"#),
+            sse_tool_call("b", "use_plugin_tool", r#"{"plugin":"brief","tool":"send_message","arguments":{}}"#),
+            sse_tool_call("c", "use_plugin_tool", r#"{"plugin":"brief","tool":"read_log","arguments":{}}"#),
+            sse_text("Draft for review. Friday works."),
+        ]);
+        let (dir, mut cfg, db, dot) = super::native_bot::with_preset(&url);
+        cfg.web.enabled = true;
+        db.patch_core_state("demo", "Private reminder", "preference").unwrap();
+        let thread = db.create_thread(&dot.id, "Briefing").unwrap();
+        db.append_message_in_thread(&dot.id, &thread.id, "assistant", "lead", "Private summary from yesterday").unwrap();
+        let run = |run_id, accounts: &[String]| run_routine_harness_turn_with_env(
+            &cfg, &db, &dot, &thread.id, run_id, "Draft a reply", "", accounts,
+            Reading { apps_only: true, workers_requested: true, ..Reading::default() },
+            10, &AtomicBool::new(false), Some(loader.clone()), &BinEnv::default()
+        );
+        assert!(run("empty", &[]).is_err());
+        assert!(run("unknown", &["other".into()]).is_err());
+        assert!(run("guess", &["brief".into()]).err().unwrap().contains("No app read"));
+        let output = run("draft", &["brief".into()]).unwrap();
+        assert_eq!(output.answer, "Draft for review. Friday works.");
+        assert!(!output.refused.is_empty());
+        let log = requests.lock().unwrap();
+        assert_eq!(log.len(), 5);
+        assert!(log[4].to_string().contains("meeting is on Friday"));
+        for request in log.iter() {
+            assert_eq!(tool_names_in_request(request), BTreeSet::from(["load_tools".into(), "use_plugin_tool".into()]));
+            for private in ["Private reminder", "Private summary from yesterday", "<workbench_live>", "big: a demo plugin"] {
+                assert!(!request.to_string().contains(private), "{private}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     });
 }

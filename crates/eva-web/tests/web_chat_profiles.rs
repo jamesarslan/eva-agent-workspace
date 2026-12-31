@@ -561,6 +561,11 @@ fn agent_screen_shows_live_pictures_approvals_and_page_errors_without_losing_the
 }
 
 #[test]
+fn app_briefing_starts_with_no_accounts_or_delivery() {
+    check_viewports(include_str!("fixtures/briefing.js"), "App briefing");
+}
+
+#[test]
 fn agent_studio_browses_local_pages_without_starting_external_actions() {
     check_viewports(include_str!("fixtures/agent-studio.js"), "Local agent workspace pages");
 }

@@ -8188,6 +8188,7 @@ for raw in sys.stdin:
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -8298,6 +8299,7 @@ for raw in sys.stdin:
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -8370,6 +8372,7 @@ for raw in sys.stdin:
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -8452,6 +8455,7 @@ for raw in sys.stdin:
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -8515,6 +8519,7 @@ for raw in sys.stdin:
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -8578,6 +8583,7 @@ for raw in sys.stdin:
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -8698,6 +8704,7 @@ for raw in sys.stdin:
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )

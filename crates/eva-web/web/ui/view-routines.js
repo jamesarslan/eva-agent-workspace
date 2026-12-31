@@ -620,8 +620,11 @@ function buildRoutineEditorForm({
       modelErr ? el("small", { class: "field-error", text: modelErr }) : null,
     ),
     editor.free_search && el("p", { class:"hint", text:"Free public search only. This routine cannot use apps or a signed-in browser." }),
+    editor.apps_only && el("p", {class:"hint"},
+      "App briefing · Select accounts below. Eva sends reads to the selected model and keeps drafts in a separate chat. No sending, web searches or file access. ",
+      el("a", {href:"#/connections", text:"Check connections"})),
     !editor.free_search && pluginsField,
-    !editor.free_search && el(
+    !editor.free_search && !editor.apps_only && el(
       "div",
       { class: "field" },
       el("label", { class: "field-label", attrs: { for: "routine-field-sites" }, text: "Websites it may read" }),
@@ -640,7 +643,7 @@ function buildRoutineEditorForm({
       browserBox,
     ),
     // A run that the person starts is read here.
-    (scheduleKind !== "manual" || editor.send_result) && phoneChoice({
+    !editor.apps_only && (scheduleKind !== "manual" || editor.send_result) && phoneChoice({
       on: Boolean(editor.send_result), saved: Boolean(routines.find((r) => r.id === editor.id)?.send_result), connected: phoneChat,
       disabled: Boolean(saving), onChange: (on) => onFieldChange("send_result", on) }),
     el(
@@ -933,7 +936,7 @@ function buildRoutineRow({
         ? "Plugins: " + routine.plugins.join(", ")
         : "",
       routine.sites?.length ? "Reads: " + routine.sites.join(", ") + (routine.browser === "my_chrome" ? " in your Chrome" : "") : "",
-      routine.free_search ? "Free public search only" : "",
+      routine.free_search ? "Free public search only" : routine.apps_only ? "App reads only" : "",
       routine.send_result ? "Sends its answer to your phone chat" : "",
     ]
       .filter(Boolean)
@@ -949,7 +952,7 @@ function buildRoutineRow({
           routine.prompt ? el("p", { class: "routine-detail-prompt", text: routine.prompt }) : null,
           el("p", { class: "routine-detail-meta" }, metaLine, routine.model ? [" · Model: ", routineModelName(routine.model)] : null),
           started ? el("p", { class: "routine-detail-meta", text: started }) : null,
-          teamLine(routine.agent, id),
+          !routine.apps_only && teamLine(routine.agent, id),
         ),
         confirmingDelete
           ? el(

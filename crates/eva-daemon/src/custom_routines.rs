@@ -375,6 +375,8 @@ pub struct CustomRoutineView {
     /// Allow only keyless public searches and direct page reads.
     #[serde(default)]
     pub free_search: bool,
+    #[serde(default)]
+    pub apps_only: bool,
     pub created_at: String,
     pub updated_at: String,
     /// What its schedule waits for, such as `Waits for the sign-in to slack.com`. Empty when it runs.
@@ -443,6 +445,7 @@ pub struct CustomRoutineRecord {
     pub browser: Browser,
     pub send_result: bool,
     pub free_search: bool,
+    pub apps_only: bool,
     pub thread_id: String,
     pub created_at: String,
     pub updated_at: String,
@@ -470,6 +473,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             browser TEXT NOT NULL DEFAULT '',
             send_result INTEGER NOT NULL DEFAULT 0,
             free_search INTEGER NOT NULL DEFAULT 0,
+            apps_only INTEGER NOT NULL DEFAULT 0,
             thread_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -508,6 +512,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN model TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN browser TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN send_result INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN apps_only INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN free_search INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE custom_routine_runs ADD COLUMN trigger_json TEXT", []);
     let _ = conn.execute("ALTER TABLE custom_routine_runs ADD COLUMN phone TEXT NOT NULL DEFAULT ''", []);
@@ -554,6 +559,7 @@ fn routine_from_row(r: &rusqlite::Row) -> rusqlite::Result<CustomRoutineRecord> 
         browser: Browser::parse(&r.get::<_, String>(16)?),
         send_result: r.get(17)?,
         free_search: r.get(18)?,
+        apps_only: r.get(19)?,
     })
 }
 
@@ -579,7 +585,7 @@ fn run_from_row(r: &rusqlite::Row) -> rusqlite::Result<CustomRoutineRun> {
     })
 }
 
-const ROUTINE_COLS: &str = "id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result, free_search";
+const ROUTINE_COLS: &str = "id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result, free_search, apps_only";
 const RUN_COLS: &str = "id, routine_id, scheduled_for, started_at, finished_at, outcome, summary, thread_id, tools_used_json, refused_json, trigger_json, phone";
 
 pub fn list_records(db: &EvaDb) -> Result<Vec<CustomRoutineRecord>, String> {
@@ -898,6 +904,7 @@ pub struct RoutineInput {
     /// Omit when editing to keep the saved search restriction.
     #[serde(default)]
     pub free_search: Option<bool>,
+    pub apps_only: Option<bool>,
     /// A person chose the browser or the phone chat on the computer that runs Eva. Never read from
     /// a request.
     #[serde(skip)]
@@ -939,6 +946,7 @@ impl RoutineInput {
             browser: None,
             send_result: None,
             free_search: None,
+            apps_only: None,
             chosen_here: false,
         }
     }
@@ -973,6 +981,7 @@ pub struct ValidatedRoutine {
     /// `None` keeps the choice of a saved routine.
     pub send_result: Option<bool>,
     pub free_search: Option<bool>,
+    pub apps_only: Option<bool>,
 }
 
 /// Most sites one routine may read.
@@ -1028,6 +1037,19 @@ pub fn parse_hhmm(raw: &str) -> Option<(u32, u32, String)> {
 
 pub(crate) const FREE_SEARCH_ONLY: &str =
     "Free search cannot use connected apps, a browser or a page or folder watch. Remove them first.";
+
+pub(crate) const APPS_ONLY: &str =
+    "An app briefing reads only selected accounts. Choose a clock schedule or manual start, without browser, search or phone delivery.";
+
+fn check_apps_only(enabled: bool, public: bool, kind: ScheduleKind, sites: &[String], browser: Browser, phone: bool) -> Result<(), &'static str> {
+    if enabled && (public || phone || !sites.is_empty() || browser != Browser::Own
+        || !matches!(kind, ScheduleKind::Manual | ScheduleKind::Daily | ScheduleKind::Weekdays
+            | ScheduleKind::Weekly | ScheduleKind::Monthly | ScheduleKind::EveryHours | ScheduleKind::Once))
+    {
+        return Err(APPS_ONLY);
+    }
+    Ok(())
+}
 
 fn check_free_search(
     enabled: bool,
@@ -1089,6 +1111,9 @@ pub fn validate_input(
         return Err(ValidationError::new("schedule", "Choose a schedule."));
     };
     let schedule = validate_schedule(db, raw_sched)?;
+    check_apps_only(input.apps_only.unwrap_or_default(), input.free_search.unwrap_or_default(), schedule.kind,
+        input.sites.as_deref().unwrap_or_default(), input.browser.unwrap_or_default(), input.send_result.unwrap_or(false))
+        .map_err(|why| ValidationError::new("apps_only", why))?;
     check_free_search(
         input.free_search.unwrap_or_default(),
         schedule.kind,
@@ -1165,6 +1190,7 @@ pub fn validate_input(
         browser,
         send_result: input.send_result,
         free_search: input.free_search,
+        apps_only: input.apps_only,
     })
 }
 
@@ -1416,7 +1442,9 @@ pub(crate) fn insert_routine(
     v: ValidatedRoutine,
     clock: &dyn RoutineClock,
 ) -> Result<CustomRoutineRecord, String> {
+    let apps_only = v.apps_only.unwrap_or_default();
     let free_search = v.free_search.unwrap_or_default();
+    check_apps_only(apps_only, free_search, v.schedule.kind, &v.sites, v.browser, v.send_result.unwrap_or(false))?;
     check_free_search(free_search, v.schedule.kind, &v.plugins, &v.sites, v.browser)?;
     let now = clock.now_utc().to_rfc3339_opts(SecondsFormat::Secs, true);
     let rec = CustomRoutineRecord {
@@ -1432,6 +1460,7 @@ pub(crate) fn insert_routine(
         browser: v.browser,
         send_result: v.send_result.unwrap_or_default(),
         free_search,
+        apps_only,
         thread_id,
         created_at: now.clone(),
         updated_at: now,
@@ -1439,8 +1468,8 @@ pub(crate) fn insert_routine(
     let plugins_json = serde_json::to_string(&rec.plugins).unwrap_or_else(|_| "[]".into());
     let sites_json = serde_json::to_string(&rec.sites).unwrap_or_else(|_| "[]".into());
     conn.execute(
-        "INSERT INTO custom_routines (id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result, free_search)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        "INSERT INTO custom_routines (id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result, free_search, apps_only)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         params![
             rec.id,
             rec.name,
@@ -1461,6 +1490,7 @@ pub(crate) fn insert_routine(
             rec.browser.as_str(),
             rec.send_result,
             rec.free_search,
+            rec.apps_only,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1474,7 +1504,9 @@ pub fn update_routine(
     clock: &dyn RoutineClock,
 ) -> Result<CustomRoutineView, String> {
     // Chat edits and copies can keep the saved restriction without a new form field.
+    let apps_only = existing.apps_only || v.apps_only.unwrap_or(false);
     let free_search = v.free_search.unwrap_or(existing.free_search);
+    check_apps_only(apps_only, free_search, v.schedule.kind, &v.sites, v.browser, v.send_result.unwrap_or(existing.send_result))?;
     check_free_search(free_search, v.schedule.kind, &v.plugins, &v.sites, v.browser)?;
     let thread_id = if existing.agent != v.agent {
         let t = db.create_thread(&v.agent, &v.name)?;
@@ -1500,6 +1532,7 @@ pub fn update_routine(
         browser: v.browser,
         send_result: v.send_result.unwrap_or(existing.send_result),
         free_search,
+        apps_only,
         thread_id,
         created_at: existing.created_at.clone(),
         updated_at,
@@ -1508,7 +1541,7 @@ pub fn update_routine(
     let sites_json = serde_json::to_string(&rec.sites).unwrap_or_else(|_| "[]".into());
     let conn = db.open_conn()?;
     conn.execute(
-        "UPDATE custom_routines SET name=?2, prompt=?3, agent=?4, schedule_kind=?5, schedule_time=?6, schedule_hours=?7, schedule_when=?8, enabled=?9, plugins_json=?10, thread_id=?11, updated_at=?12, sites_json=?13, schedule_on=?14, model=?15, browser=?16, send_result=?17, free_search=?18 WHERE id=?1",
+        "UPDATE custom_routines SET name=?2, prompt=?3, agent=?4, schedule_kind=?5, schedule_time=?6, schedule_hours=?7, schedule_when=?8, enabled=?9, plugins_json=?10, thread_id=?11, updated_at=?12, sites_json=?13, schedule_on=?14, model=?15, browser=?16, send_result=?17, free_search=?18, apps_only=?19 WHERE id=?1",
         params![
             rec.id,
             rec.name,
@@ -1528,6 +1561,7 @@ pub fn update_routine(
             rec.browser.as_str(),
             rec.send_result,
             rec.free_search,
+            rec.apps_only,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1552,6 +1586,7 @@ pub(crate) fn add_account(db: &EvaDb, rec: &CustomRoutineRecord, id: &str, loade
     let mut input = RoutineInput::of(&rec.name, &rec.prompt, &rec.agent, &rec.schedule);
     input.plugins = Some(plugins);
     input.free_search = Some(rec.free_search);
+    input.apps_only = Some(rec.apps_only);
     let checked = validate_input(db, &input, Some(loader)).map_err(|e| e.message)?;
     set_list(db, "plugins_json", &rec.id, &checked.plugins)
 }
@@ -1569,6 +1604,9 @@ pub(crate) fn end_chrome(db: &EvaDb, id: &str) -> Result<(), String> {
 }
 
 fn set_list(db: &EvaDb, column: &'static str, id: &str, list: &[String]) -> Result<(), String> {
+    if column == "sites_json" && !list.is_empty() && get_record(db, id)?.is_some_and(|r| r.apps_only) {
+        return Err(APPS_ONLY.into());
+    }
     let sql = format!("UPDATE custom_routines SET {column}=?2 WHERE id=?1 AND (free_search=0 OR ?2='[]')");
     let list = serde_json::to_string(list).map_err(|e| e.to_string())?;
     match db.open_conn()?.execute(&sql, params![id, list]).map_err(|e| e.to_string())? {
@@ -1669,6 +1707,7 @@ pub fn build_view(
         browser: rec.browser,
         send_result: rec.send_result,
         free_search: rec.free_search,
+        apps_only: rec.apps_only,
         created_at: rec.created_at.clone(),
         updated_at: rec.updated_at.clone(),
         waits: waits_for(db, rec),
@@ -3064,6 +3103,7 @@ fn start_custom_inner(
                         sites: &w_rec.sites, chrome: (w_rec.browser != Browser::Own).then_some(&w_rec.id), given,
                         workers_requested: eva_helpers::Directives::parse(&w_rec.prompt).workers,
                         free_search: w_rec.free_search,
+                        apps_only: w_rec.apps_only,
                     },
                     max_steps,
                     &w_cancel,
@@ -3749,6 +3789,8 @@ struct DraftInput {
 #[derive(Deserialize)]
 struct CapabilitiesInput {
     #[serde(default)]
+    apps_only: bool,
+    #[serde(default)]
     agent: Option<String>,
     #[serde(default)]
     prompt: String,
@@ -3839,6 +3881,17 @@ async fn api_draft(
     }
 }
 
+fn app_briefing_capabilities(plugins: &[String]) -> RoutineCapabilities {
+    RoutineCapabilities {
+        has_folder: false, can_run_commands: false, warning: plugins.is_empty(),
+        note: if plugins.is_empty() {
+            "Select an account to read before running this briefing."
+        } else {
+            "Only permitted reads from the selected accounts. No earlier answers, shared notes or other agents."
+        }.into(),
+    }
+}
+
 /// `POST /api/routines/custom/capabilities`: honest note on what a routine with these settings can
 /// and cannot do, plus whether its instruction asks for a folder or command it lacks.
 async fn api_capabilities(
@@ -3859,6 +3912,7 @@ async fn api_capabilities(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("eva");
+        if body.apps_only { return app_briefing_capabilities(&body.plugins); }
         let schedule_kind = body
             .schedule
             .as_ref()
@@ -3961,7 +4015,9 @@ async fn api_create(
         let view = create_routine(&db, validated, clock.as_ref())
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, None, e))?;
         let mut view = settled(&db, loader.as_deref(), view, clock.as_ref());
-        view.capabilities = Some(describe_capabilities(
+        view.capabilities = Some(if view.apps_only {
+            app_briefing_capabilities(&view.plugins)
+        } else { describe_capabilities(
             Some(&cfg),
             &db,
             &RoutineScope {
@@ -3976,7 +4032,7 @@ async fn api_create(
                 new_agent_keeps_signins: None,
             },
             loader.as_deref(),
-        ));
+        ) });
         db.append_audit(
             &actor,
             "custom_routine_created",
@@ -4037,6 +4093,7 @@ pub(crate) fn change(
     body.sites.get_or_insert_with(|| existing.sites.clone());
     body.enabled.get_or_insert(existing.enabled);
     body.free_search.get_or_insert(existing.free_search);
+    body.apps_only = Some(existing.apps_only || body.apps_only.unwrap_or_default());
     let mut validated = browser::keep(&mut body, &existing)
         .and_then(|()| validate_input(db, &body, loader.as_deref()))
         .map_err(|e| (StatusCode::BAD_REQUEST, Some(e.field), e.message))?;
@@ -4783,6 +4840,26 @@ mod tests {
     }
 
     #[test]
+    fn apps_only_cannot_expand_on_edit() {
+        let (dir, db) = temp_db();
+        let input: RoutineInput = serde_json::from_value(json!({
+            "name":"Reviews", "prompt":"Draft replies", "schedule":{"kind":"every_hours", "hours":2},
+            "apps_only":true, "enabled":false
+        })).unwrap();
+        let v = validate_input(&db, &input, None).map_err(|e| e.message).unwrap();
+        let view = create_routine(&db, v, &SystemLocalClock).unwrap();
+        assert!(view.apps_only);
+        let id = &view.id;
+        let edit = |body| change(None, &db, id, body, &SystemLocalClock, None, "owner");
+        let body = RoutineInput { apps_only: Some(false), name:"New name".into(), ..input };
+        assert!(edit(body.clone()).unwrap().apps_only);
+        assert!(get_record(&db, id).unwrap().unwrap().apps_only);
+        assert!(edit(RoutineInput { sites: Some(vec!["example.com".into()]), ..body.clone() }).is_err());
+        assert!(edit(RoutineInput { free_search: Some(true), ..body }).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn free_search_persists_on_edit_and_blocks_other_connections() {
         let (dir, db) = temp_db();
         let input: RoutineInput = serde_json::from_value(json!({
@@ -4891,6 +4968,7 @@ mod tests {
                 browser: None,
                 send_result: None,
                 free_search: None,
+                apps_only: None,
                 chosen_here: false,
             };
             let v = validate_input(&db, &input, None).map_err(|e| e.message)?;
@@ -5107,6 +5185,7 @@ mod tests {
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -5216,6 +5295,7 @@ mod tests {
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -5240,6 +5320,7 @@ mod tests {
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -5342,6 +5423,7 @@ mod tests {
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &spring_clock,
         )
@@ -5420,6 +5502,7 @@ mod tests {
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &fall_clock,
         )
@@ -5491,6 +5574,7 @@ mod tests {
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -5657,6 +5741,7 @@ mod tests {
                 browser: None,
                 send_result: None,
                 free_search: None,
+                apps_only: None,
                 chosen_here: false,
             };
             let validated = validate_input(&db, &input, None).unwrap();
@@ -5689,6 +5774,7 @@ mod tests {
                 browser: None,
                 send_result: None,
                 free_search: None,
+                apps_only: None,
                 chosen_here: false,
             };
             let err = validate_input(&db, &input, None).err().expect("expected error");
@@ -5714,6 +5800,7 @@ mod tests {
             browser: None,
             send_result: None,
             free_search: None,
+            apps_only: None,
             chosen_here: false,
         };
         let err = validate_input(&db, &bad_manual, None).err().expect("expected error");
@@ -5932,6 +6019,7 @@ mod tests {
                     browser: Default::default(),
                     send_result: None,
                     free_search: None,
+                    apps_only: None,
                 },
                 &clock,
             )
@@ -6090,6 +6178,7 @@ mod tests {
                 browser: Default::default(),
                 send_result: None,
                 free_search: None,
+                apps_only: None,
             },
             &clock,
         )
@@ -6217,6 +6306,7 @@ mod tests {
                     browser: Default::default(),
                     send_result: None,
                     free_search: None,
+                    apps_only: None,
                 },
                 &clock,
             )
@@ -6397,6 +6487,7 @@ mod tests {
             State(st),
             HeaderMap::new(),
             Json(CapabilitiesInput {
+                apps_only: false,
                 agent: Some("eva".into()),
                 prompt: "Read https://example.com/releases and summarize changes".into(),
                 schedule: Some(RawScheduleInput {

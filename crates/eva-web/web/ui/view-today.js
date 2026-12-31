@@ -205,6 +205,23 @@ function proofRows(proofs) {
   });
 }
 
+function briefRows(snapshot, onOpenThread) {
+  if (!Array.isArray(snapshot?.routine_runs) || snapshot.custom_routines_enabled === false) return [];
+  const seen = new Set(), rows = [];
+  for (const run of snapshot.routine_runs) {
+    if (!isText(run?.routine_id) || !isText(run.name) || seen.has(run.routine_id)) continue;
+    const ready = run.outcome === "done" && isText(run.thread_id) && isText(run.agent);
+    if (!ready && !["failed","interrupted"].includes(run.outcome)) continue;
+    seen.add(run.routine_id);
+    rows.push(row("brief-" + run.routine_id, "routines", run.name,
+      ready ? "Ready in Chat" : run.outcome === "failed" ? "Run failed" : "Run interrupted",
+      ready ? "Read" : "Review", ready ? () => onOpenThread(run.agent, run.thread_id)
+        : "#/routines?routine=" + encodeURIComponent(run.routine_id),
+      ready ? "quiet" : "attention", when(run.finished_at, "Finished")));
+  }
+  return rows;
+}
+
 function routineRows(routines) {
   const order = r => r.enabled && r.next_run_at ? Date.parse(r.next_run_at) || Infinity : Infinity;
   return [...routines].sort((a, b) => order(a) - order(b)).map((r, index) => {
@@ -287,6 +304,9 @@ function mount(page, { onOpenThread, onRequests, onPending, onSessions, pinned, 
   const others = otherEvaRequests(row);
   const inbox = el("div", { class: "td-card td-needs" },
     group("section", el("h2", { id: "td-needs-title", text: "Needs you" }), status), notice, queue, others);
+  const briefs = group("briefs");
+  const results = el("section", { class:"td-card", hidden:true, attrs:{"aria-labelledby":"td-results-title"} },
+    group("section", el("h2", {id:"td-results-title", text:"Routine results"}), link("All routines", "#/routines")), briefs);
   const leftList = group("left-list");
   const leftCard = el("section", { class: "td-card", hidden: true, attrs: { "aria-labelledby": "td-left-title" } },
     group("section", el("h2", { id: "td-left-title", text: "What is left" }), link("Open Work", "#/work")), leftList);
@@ -305,7 +325,7 @@ function mount(page, { onOpenThread, onRequests, onPending, onSessions, pinned, 
   const team = el("section", { class: "td-card", hidden: true, attrs: { "aria-labelledby": "td-team-title" } },
     group("section", el("h2", { id: "td-team-title", text: "Your agents" }), link("All agents", "#/agents")), teamList);
   page.append(group("head", group("heading", date, hello, sample, now), pin),
-    group("grid", group("primary", inbox, leftCard, workspace), starters(team)));
+    group("grid", group("primary", inbox, results, leftCard, workspace), starters(team)));
 
   let dead = false, snapshot, details, checkedAt = 0, checkedDetails = 0;
   const expanded = new Set();
@@ -382,6 +402,9 @@ function mount(page, { onOpenThread, onRequests, onPending, onSessions, pinned, 
     // The line under the greeting says already that nothing waits.
     inbox.hidden = !loading && !warning && !asked.length && !waitingRows.length && others.hidden;
 
+    const latest = briefRows(snapshot, onOpenThread);
+    results.hidden = !latest.length;
+    show(briefs, latest, "", 3);
     const open = openWork(snapshot);
     leftCard.hidden = !open.length;
     if (open.length) show(leftList, open, "", 2);

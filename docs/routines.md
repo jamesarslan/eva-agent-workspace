@@ -6,6 +6,26 @@ Schedules with a time of day follow the local timezone of the computer running `
 
 A routine is answered by the model that you chose for its agent, then by the agent’s backup models, and by no other. This works for a model from the [model order](models-and-lanes.md), a saved API account and a [ChatGPT plan](agent-sign-ins.md#a-chatgpt-plan-in-eva-native). When none of them is available, the run fails and says so. When the agent has no model of its own, or uses another program such as OMP, the routine takes Eva’s usual model order.
 
+## Draft replies from connected apps
+
+In **Routines → Use a template**, choose **Replies for review**. Select the assistant,
+the model and the accounts it may read. Check the account's read permissions under
+**Connections**. Save paused to finish the setup later. The starting schedule checks
+the past two hours every two hours. If you change the interval, edit the request to match.
+
+The briefing asks for unanswered mentions and direct messages, with sources and
+draft replies. Each run starts without the previous answer, shared notes or files.
+It uses the assistant's instructions and sends selected app results to its answering
+model. It can only call permitted read tools on the selected accounts. It cannot
+send messages, browse sites, delegate, write to memory or deliver to a phone chat.
+Use a trusted account whose tools describe their behavior accurately. An unavailable
+account or a run without a successful app read produces an error.
+
+Open **Today → Routine results** to read the conversation for a recent briefing
+or review a failed run. Check the original thread before using a draft. The assistant
+can miss a reply or misread a correction. The app restriction stays on this routine
+when you edit it. Use a separate routine for work that needs other tools.
+
 ## Creating a routine
 
 ### In Chat
