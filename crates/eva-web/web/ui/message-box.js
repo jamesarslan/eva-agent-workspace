@@ -27,6 +27,17 @@ export function boxRow({ plus, project, mode, words = [], model, voice = null, s
   return el("div", { class: "box-row", id }, plus, project, mode, el("span", { class: "box-gap" }), model, words, voice, send);
 }
 
+// Changing where a draft goes never submits it.
+export function conversationSwitch(id, work, change, hint) {
+  const option = (text, here) => el("button", {
+    class: "seg-btn", type: "button", text, title: here ? text : hint,
+    attrs: { "aria-pressed": String(here) },
+    on: { click: () => { if (!here) change(); } },
+  });
+  return el("div", { class: "segmented composer-switch", id, attrs: { role: "group", "aria-label": "Where to continue" } },
+    option("Chat", !work), option("Work session", work));
+}
+
 /**
  * The button at the end of the row: an arrow, a square for Stop, or a word where the message does
  * something else. `say({ word, sign, name, title, disabled })` changes it in place.
@@ -105,7 +116,14 @@ function raise(id, trigger, { side = "left", label, className, draw, keys, onClo
   const root = el("div", { class: "box-card " + className, id: id + "-card", tabIndex: -1,
     attrs: { role: "dialog", "aria-label": label, popover: "manual" }, on: { keydown: (event) => keys(event) } });
   open = { id, trigger, root, side, draw, onClose };
-  document.body.append(root);
+  // A modal makes the rest of the document inert, including a language picker in the body.
+  const dialog = trigger.closest("dialog[open]");
+  (dialog || document.body).append(root);
+  if (dialog) {
+    const closeMenu = () => { if (open?.root === root) close(false); };
+    dialog.addEventListener("close", closeMenu, { once: true });
+    open.onClose = () => { dialog.removeEventListener("close", closeMenu); onClose?.(); };
+  }
   root.showPopover?.();
   trigger.setAttribute("aria-expanded", "true");
   document.addEventListener("pointerdown", onOutside, true);
@@ -145,7 +163,8 @@ function adopt(trigger, disabled, change) {
 }
 
 const onOutside = ({ target }) => {
-  if (open && !open.root.contains(target) && !open.trigger.contains(target) && !target.closest?.("dialog")) close(false);
+  if (open && !open.root.contains(target) && !open.trigger.contains(target) &&
+      target.closest?.("dialog") === open.trigger.closest("dialog")) close(false);
 };
 const onScroll = ({ target }) => { if (open && !open.root.contains(target)) place(); };
 

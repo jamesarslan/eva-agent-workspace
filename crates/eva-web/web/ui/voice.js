@@ -78,6 +78,15 @@ export const voiceLine = (id) => (canListen() ? placeOf(id).nodes.line : null);
 /** Whether somebody speaks into this box, so that it will have a text. */
 export const voiceListens = (id) => take?.place.id === id && (listens(take) || take.phase === "finishing");
 
+// A launcher may close before permission or recognition returns. Its next opening owns a new draft.
+export function releaseVoice(id, input) {
+  const place = places.get(id);
+  if (place?.input !== input) return;
+  for (const one of [take, ...apart]) if (one?.place === place) drop(one);
+  place.watch.disconnect();
+  Object.assign(place, { input: null, caret: null, changed: null, draft: null, late: null, hints: null, send: null });
+}
+
 /**
  * Send was pressed. True when somebody was speaking: the words go in first, and then `send(mode)` of
  * the page is called once.
@@ -637,9 +646,13 @@ function wire(place) {
   });
 }
 
-const onPage = () => [...places.values()].find(({ nodes }) => nodes.button.isConnected && !nodes.button.parentElement?.closest("[hidden]"));
+const onPage = () => {
+  const modal = document.querySelector("dialog[open]");
+  return [...places.values()].find(({ nodes }) => nodes.button.isConnected &&
+    (!modal || modal.contains(nodes.button)) && !nodes.button.parentElement?.closest("[hidden]"));
+};
 const onScreen = () => (onPage()?.nodes.button.hidden ? null : onPage());
-const covered = () => Boolean(document.querySelector("dialog[open], .box-card"));
+const covered = () => Boolean(document.querySelector(".box-card, dialog[open]:not([data-work-dialog='launcher'])"));
 // Where somebody types something else, the key is not ours.
 const TYPES = "input, textarea, select, [contenteditable], iframe";
 // The letter of the key, also on a Turkish keyboard.

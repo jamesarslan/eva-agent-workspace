@@ -74,6 +74,8 @@ The two buttons above the conversation hide and show the list and the right pane
 
 ### The message box
 
+Use **Chat** and **Work session** above the editor to move an unsent message between views. From Chat, review the project, model and access before starting work. From an open Work session, choose Chat to edit the text in Eva Chat for that project. Switch back to return to the same session. Each view keeps its own history. Finish dictation before switching. Remove attachments in Work before moving text to Chat.
+
 Below the text is one row, the same in Chat and in Work:
 
 - **+** opens a list: files, folder, apps, skills, templates, **Plan first**, **Use helpers** and **Run as a Work session**, which takes your draft along. Type to find an entry, and press Escape to go back. Attached files stand above the text until you send them.
