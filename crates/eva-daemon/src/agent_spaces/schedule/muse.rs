@@ -189,7 +189,16 @@ fn advise(db: &EvaDb, chat: &str, input: Input, model: &dyn Advisor) -> Option<V
         hint["new_name"] = json!(pick.name.trim());
     } else {
         let idx = usize::try_from(pick.agent).ok()?;
-        hint["id"] = json!(ids.get(idx)?);
+        let owner = ids.get(idx)?;
+        hint["id"] = json!(owner);
+        let draft = routines::parse_draft(text, &SystemLocalClock);
+        let schedule = &draft.routine.schedule;
+        let timed = draft.cannot.is_none()
+            && schedule.time.is_some()
+            && matches!(
+                schedule.kind,
+                ScheduleKind::Daily | ScheduleKind::Weekdays | ScheduleKind::Weekly
+            );
         if let Ok(i) = usize::try_from(pick.routine) {
             if labels[idx]["routines"]
                 .as_array()?
@@ -197,7 +206,15 @@ fn advise(db: &EvaDb, chat: &str, input: Input, model: &dyn Advisor) -> Option<V
                 .any(|r| r["routine"] == i)
             {
                 let r = routines.get(i)?;
-                hint["routine"] = json!({"id":r.id,"name":r.name,"enabled":r.enabled});
+                hint["routine"] = json!({"id":r.id,"name":r.name,"enabled":r.enabled,
+                    "same_time":timed && r.schedule == *schedule});
+            }
+        } else if pick.routine == -1 && timed {
+            // The adviser may identify the right owner but miss its routine.
+            // Never guess among multiple choices or trust a foreign index.
+            if let [only] = at_time(db, &routines, owner, schedule).as_slice() {
+                hint["routine"] = only.clone();
+                hint["routine"]["time_only"] = json!(true);
             }
         }
     }
@@ -247,6 +264,7 @@ mod tests {
 
     struct Fake {
         pick: i32,
+        routine: i32,
         seen: RefCell<Option<Value>>,
     }
     impl Advisor for Fake {
@@ -254,7 +272,7 @@ mod tests {
             self.seen.replace(Some(data.clone()));
             Some(Choice {
                 agent: self.pick,
-                routine: 0,
+                routine: self.routine,
                 turn: 0,
                 why: "A distinct topic".into(),
                 name: "Garden helper".into(),
@@ -292,6 +310,77 @@ mod tests {
     }
 
     #[test]
+    fn chat_rechecks_schedules_even_when_the_adviser_omits_a_routine() {
+        use super::super::tests::{fixture, request};
+        let (_home, db, cfg) = fixture();
+        let existing = |name: &str| Request {
+            agent_id: "eva".into(),
+            name: name.into(),
+            new_name: String::new(),
+            ..request()
+        };
+        let preview = |req| review(&cfg, &db, "eva", req).unwrap()["preview"].clone();
+        let save = |name| {
+            let was = Some(preview(existing(name)));
+            review(
+                &cfg,
+                &db,
+                "eva",
+                Request {
+                    confirm: true,
+                    was,
+                    ..existing(name)
+                },
+            )
+            .unwrap()
+        };
+        let hint = |text: &str, routine| {
+            let input = Input {
+                text: text.into(),
+                thread_id: String::new(),
+                free_search: false,
+            };
+            let model = Fake {
+                pick: 0,
+                routine,
+                seen: RefCell::new(None),
+            };
+            advise(&db, "eva", input, &model).unwrap()["routine"].clone()
+        };
+        let text = "Do that every morning at 8";
+        let stale = preview(existing("Second"));
+        let saved = save("First");
+        assert_eq!(hint(text, -1)["id"], saved["done"]["routine"]["id"]);
+        assert_eq!(hint(text, -1)["time_only"], true);
+        assert!(hint(text, 99).is_null());
+        assert!(hint("Do that every morning at 9", -1).is_null());
+        assert!(hint("Do that every Monday at 8", -1).is_null());
+        assert!(review(
+            &cfg,
+            &db,
+            "eva",
+            Request {
+                confirm: true,
+                was: Some(stale),
+                ..existing("Second")
+            }
+        )
+        .is_err());
+        assert_eq!(preview(existing("Second"))["same_time"][0]["name"], "First");
+        assert_eq!(preview(request())["same_time"], json!([]));
+        save("Second");
+        assert!(hint(text, -1).is_null());
+        assert_eq!(
+            preview(existing("Third"))["same_time"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(routines::count_records(&db).unwrap(), 2);
+    }
+
+    #[test]
     fn local_advice_limits_context_and_checks_the_choice_without_writing() {
         let home = tempfile::tempdir().unwrap();
         let db = EvaDb::open(home.path().join("eva.db")).unwrap();
@@ -316,6 +405,7 @@ mod tests {
         };
         let fake = |pick| Fake {
             pick,
+            routine: 0,
             seen: RefCell::new(None),
         };
         let model = fake(-1);

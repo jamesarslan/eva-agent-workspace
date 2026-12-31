@@ -29,6 +29,15 @@ const ACTIVE: &str = "Choose an active agent.";
 const DUPLICATE: &str = "This agent already has a routine with that name. Open Routines to edit it.";
 const MODEL: &str = "Choose an available Eva Native model for this routine.";
 
+// A shared time is a reason to check, never proof that two tasks are the same.
+fn at_time(db: &EvaDb, records: &[routines::CustomRoutineRecord], agent: &str, schedule: &RoutineSchedule) -> Vec<Value> {
+    records.iter()
+        .filter(|r| r.agent == agent && r.enabled && r.schedule == *schedule)
+        .filter(|r| !db.secrets_vault.unsafe_for_memory(&r.name))
+        .map(|r| json!({"id":r.id, "name":r.name, "enabled":true, "same_time":true}))
+        .collect()
+}
+
 fn active(db: &EvaDb, id: &str) -> Result<db::DotProfile, String> {
     db.get_dot(id).map_err(|_| STORE)?.filter(|d| d.enabled).ok_or_else(|| ACTIVE.into())
 }
@@ -212,7 +221,13 @@ fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Val
     {
         blockers.push(MODEL);
     }
+    let concurrent = if new {
+        Vec::new()
+    } else {
+        at_time(db, &routines::list_records(db).map_err(|_| STORE)?, &dot.id, &checked.schedule)
+    };
     let preview = json!({
+        "same_time":concurrent,
         "chat":chat, "thread_id":input.thread_id,
         "agent_id":dot.id, "agent":dot.name, "new_agent":new, "revision":prefs.as_ref().map(|p| p.revision),
         "name":checked.name, "request":checked.prompt, "time":checked.schedule.time,
@@ -306,7 +321,7 @@ pub(crate) async fn handle(
 mod tests {
     use super::*;
 
-    fn fixture() -> (tempfile::TempDir, EvaDb, EvaConfig) {
+    pub(super) fn fixture() -> (tempfile::TempDir, EvaDb, EvaConfig) {
         let home = tempfile::tempdir().unwrap();
         let db = EvaDb::open(home.path().join("eva.db")).unwrap();
         let cfg = toml::from_str(
@@ -325,7 +340,7 @@ model = "demo"
         (home, db, cfg)
     }
 
-    fn request() -> Request {
+    pub(super) fn request() -> Request {
         Request {
             new_name: "News reader".into(),
             name: "Morning brief".into(),
