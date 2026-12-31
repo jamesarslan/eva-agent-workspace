@@ -4,6 +4,7 @@ import { pickKind } from "./schedule-when.js";
 import { chosenBrowser } from "./routine-browser.js";
 import { refreshSetups, setups } from "./setup-steps.js";
 import { startsItself } from "./routine-start.js";
+import { openNotebook } from "./chat-notebook.js";
 import { assistantIntent, openSchedule, scheduleIntent } from "./chat-schedule.js";
 import { reviewWorkPlan } from "./work-plan.js";
 import { remoteSessions } from "./remote-watch.js";
@@ -2804,6 +2805,16 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
         if (val.trim()) state.firstStepsChecked = true;
       },
+      onNotebook: canSchedule() ? () => {
+        const key = composerKey(), revision = currentSessionRevision(), agent = state.chatDotId;
+        openNotebook({
+          agent, name: state.dots.find(d => d.id === agent)?.name || agent,
+          thread: state.chatNewDraft ? "" : state.chatThreadId || "",
+          local: healthHasFeature("local_schedule_advice"),
+          current: () => canSchedule() && key === composerKey() && revision === currentSessionRevision(),
+          saved: () => refreshAgents(true)
+        });
+      } : null,
       onSchedule: canSchedule() ? (text, assistant = false) => planSchedule(text, activeChatProjectId(), true, assistant) : null,
       onSend: sendTypedMessage,
       onEarlySend: sendWhenKnown,

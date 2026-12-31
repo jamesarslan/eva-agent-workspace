@@ -72,19 +72,39 @@ struct Choice {
 
 impl Advisor for Muse {
     fn choose(&self, data: &Value) -> Option<Choice> {
+        self.complete(
+            data,
+            INSTRUCTIONS,
+            150,
+            json!({"type":"object","properties":{
+                "turn":{"type":"integer"},"why":{"type":"string"},"agent":{"type":"integer"},
+                "name":{"type":"string"},"routine":{"type":"integer"}
+            },"required":["turn","why","agent","name","routine"],"additionalProperties":false}),
+        )
+    }
+}
+
+// Neither hints nor recaps should queue up behind another advice call.
+static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+impl Muse {
+    fn complete<T: serde::de::DeserializeOwned>(
+        &self,
+        data: &Value,
+        instructions: &str,
+        tokens: usize,
+        schema: Value,
+    ) -> Option<T> {
         // Glimmer's local completion format starts directly in the answer channel.
         // Escape delimiters in all untrusted fields, including bot names.
         let data = data
             .to_string()
             .replace('<', "\\u003c")
             .replace('>', "\\u003e");
-        let prompt = format!("<|start|>system<|message|>{INSTRUCTIONS}<|eot|><|start|>user<|message|>{data}<|eot|><|start|>assistant to=user<|message|>");
+        let prompt = format!("<|start|>system<|message|>{instructions}<|eot|><|start|>user<|message|>{data}<|eot|><|start|>assistant to=user<|message|>");
         let body = json!({
-            "model":self.model, "prompt":prompt, "temperature":0, "max_tokens":150, "stream":false,
-            "json_schema":{"type":"object","properties":{
-                "turn":{"type":"integer"},"why":{"type":"string"},"agent":{"type":"integer"},
-                "name":{"type":"string"},"routine":{"type":"integer"}
-            },"required":["turn","why","agent","name","routine"],"additionalProperties":false}
+            "model":self.model, "prompt":prompt, "temperature":0, "max_tokens":tokens, "stream":false,
+            "json_schema":schema
         });
         let response = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
@@ -245,7 +265,7 @@ pub(crate) async fn handle(
         return StatusCode::FORBIDDEN.into_response();
     }
     // A local server may have a single slot. Never queue competing suggestions.
-    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
     let (Some(model), Ok(permit)) = (local(&st.cfg), SLOT.try_acquire()) else {
         return Json(Value::Null).into_response();
     };
@@ -454,3 +474,6 @@ mod tests {
         assert_eq!(routines::count_records(&db).unwrap(), 0);
     }
 }
+
+mod recap;
+pub(crate) use recap::recap;

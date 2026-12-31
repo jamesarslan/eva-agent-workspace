@@ -3092,6 +3092,7 @@ export function renderChat(
     onAttach = null,
     onRemoveFile = null,
     history = null,
+    onNotebook = null,
     onSchedule = null,
     onAddProject = null,
     // The question that the draft replaces, after Edit.
@@ -3861,6 +3862,7 @@ export function renderChat(
     tools?.skills && { id: "skills", icon: "library", text: "Skills", note: tools.now()?.skillsNote, more: toolList("Skills", "No skills yet.", (found) => found.skills) },
     !locked && { id: "templates", icon: "templates", text: "Templates", more: templateList(input, "Chat") },
     "-",
+    onNotebook && !locked && { id: "notebook", icon: "edit", text: "Recap and memory…", pick: onNotebook },
     onSchedule && !locked && !files.length && { id: "assistant", icon: "plus", text: "Create a chat assistant…", pick: () => onSchedule(input.value, true) },
     onSchedule && !locked && !files.length && { id: "schedule", icon: "routines", text: "Schedule a routine…", pick: () => onSchedule(input.value) },
     eva && onChangeChatMode && { id: "plan", icon: "list", text: "Plan first", line: "Reads and makes a plan. Changes nothing.", on: planFirst, stay: true,

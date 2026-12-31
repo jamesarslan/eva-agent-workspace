@@ -92,3 +92,21 @@ FreeHand starts a fresh session if a saved named chat has no recorded folder or 
 ## Manual compaction
 
 An explicit compact request for an agent’s default conversation uses up to 12 recent questions and replies, with up to 320 characters from each. It needs at least four messages and may call a configured model. It skips protected conversations. Only that agent’s default conversation automatically recalls its saved summaries. An explicit archive search can still find them. Imported reference material remains shared.
+
+## Recap a chat and review an assistant’s notes
+
+In an idle Chat, choose **+ → Recap and memory**. Edit the preferences and decisions
+that belong to the selected assistant. Save to apply your edits. To remove an entry, delete
+the text and save. These notes can accompany later requests to the assistant’s model.
+
+With a local adviser configured, **Recap this chat** requests a temporary summary of up
+to ten recent exchanges in this conversation. Eva skips file attachments, incomplete
+exchanges and messages flagged by the memory secret check. It uses up to 500 characters
+from each message. Missing context can change the meaning, so check corrections and open
+questions against the conversation. The adviser cannot run tools or save anything.
+If you see a message you wrote, **Add my words to the draft** copies it into the editor.
+Edit it before saving. Closing the window discards the draft.
+
+On a hosted site, the [hosted Chat owner](hosting.md#create-assistants-in-hosted-chat)
+can use these controls. Recaps use the adviser on the host. A busy adviser will not
+send a recap request to another provider.
