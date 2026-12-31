@@ -69,7 +69,21 @@
 }
 .composer-switch.segmented .seg-btn:hover { color: var(--text); background: var(--surface-hover); }
 .composer-switch.segmented .seg-btn[aria-pressed="true"] { color: var(--text); background: var(--surface); box-shadow: var(--shadow-1); }
-.work-launch-task .composer-switch { margin-block-end: var(--space-4); }
+.work-task-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-block-end: var(--space-2);
+}
+.work-launch-task .work-task-heading .field-label { margin: 0; }
+@media (max-width: 380px) {
+  .work-task-heading .composer-switch.segmented .seg-btn { padding-inline: var(--space-4); }
+}
+@media (max-width: 640px) and (max-height: 680px) {
+  .work-launch-task #work-launch-prompt { min-height: 84px; height: 14dvh; padding-block: var(--space-4); }
+}
 .work-launch-tools { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-block-start: var(--space-2); }
 .work-launch-tools .btn { white-space: normal; text-align: start; }
 .work-launch-tools .box-pick.is-voice { background: var(--surface-control); }
