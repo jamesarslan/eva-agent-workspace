@@ -72,6 +72,7 @@ mod tests {
             browser: Default::default(),
             send_result: None,
             free_search: None,
+            apps_only: None,
         }
     }
 

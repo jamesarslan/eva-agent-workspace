@@ -18,6 +18,8 @@ pub enum ToolRole {
     Reference,
     /// A public briefing. The caller supplies keyless search and public page reads.
     PublicSearch,
+    /// A briefing restricted to reads through selected accounts.
+    AppBriefing,
     /// Only read-only tools (reading files, listing, searching, reading skills).
     ReadOnly,
     /// Read-only tools plus writing and editing files inside the workspace.
@@ -30,7 +32,7 @@ impl ToolRole {
     /// Returns `true` if this role permits advertising a tool of `kind`.
     pub fn allows(self, kind: ToolKind) -> bool {
         match self {
-            ToolRole::Reference | ToolRole::PublicSearch | ToolRole::ReadOnly => matches!(kind, ToolKind::ReadOnly),
+            ToolRole::Reference | ToolRole::PublicSearch | ToolRole::AppBriefing | ToolRole::ReadOnly => matches!(kind, ToolKind::ReadOnly),
             ToolRole::WorkspaceWrite => matches!(kind, ToolKind::ReadOnly | ToolKind::FileWrite),
             ToolRole::FullAccess => true,
         }
@@ -52,6 +54,7 @@ pub fn effective_role(requested: ToolRole, lane_read_only: bool) -> ToolRole {
 pub fn filter_tools_for_role(tools: Vec<Box<dyn Tool>>, role: ToolRole) -> Vec<Box<dyn Tool>> {
     tools.into_iter().filter(|t| role.allows(t.kind()) && match role {
         ToolRole::Reference => matches!(t.name(), "read_page" | "read_skill"),
+        ToolRole::AppBriefing => matches!(t.name(), "load_tools" | "use_plugin_tool"),
         ToolRole::PublicSearch => matches!(t.name(), "read_page" | "search_web"),
         _ => true,
     }).collect()

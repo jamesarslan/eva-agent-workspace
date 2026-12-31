@@ -40,6 +40,8 @@ pub(crate) struct RoutineCopy {
     uses_sites: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     free_search: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    apps_only: bool,
 }
 
 /// What the agent has at home that stays there.
@@ -106,11 +108,13 @@ struct RoutineMark {
     uses_sites: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     free_search: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    apps_only: bool,
 }
 
 impl RoutineMark {
     fn says(&self, r: &Record) -> bool {
-        (!self.free_search || r.free_search) && mark(&r.prompt) == self.prompt && portable(&r.schedule) == self.schedule
+        (!self.free_search || r.free_search) && (!self.apps_only || r.apps_only) && mark(&r.prompt) == self.prompt && portable(&r.schedule) == self.schedule
     }
 }
 
@@ -307,6 +311,7 @@ impl RoutineCopy {
             uses_accounts: !r.plugins.is_empty(),
             uses_sites: !r.sites.is_empty(),
             free_search: r.free_search,
+            apps_only: r.apps_only,
         }
     }
 
@@ -325,6 +330,7 @@ impl RoutineCopy {
             uses_accounts: self.uses_accounts,
             uses_sites: self.uses_sites,
             free_search: self.free_search,
+            apps_only: self.apps_only,
         }
     }
 }
@@ -722,6 +728,7 @@ impl RoutineCopy {
         input.enabled = Some(false);
         // A copy must honor both computers’ restrictions. Old receivers deny
         // unknown fields, so they cannot silently drop a true restriction.
+        input.apps_only = Some(self.apps_only || have.is_some_and(|r| r.apps_only));
         input.free_search = Some(self.free_search || have.is_some_and(|r| r.free_search));
         let mut checked = routines::validate_input(db, &input, None).map_err(|e| e.message)?;
         match have {

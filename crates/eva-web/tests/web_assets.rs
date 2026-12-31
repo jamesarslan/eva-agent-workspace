@@ -13415,6 +13415,12 @@ fn today_routes_requests_and_waiting_runs_separately_in_headless_browser() {
     ];
     let data = {
       ...empty,
+      routine_runs: [
+        { routine_id:"notes", name:"Replies <img>", outcome:"done", agent:"eva", thread_id:"t", finished_at:ago(2) },
+        { routine_id:"notes", name:"Older", outcome:"done", agent:"eva", thread_id:"t", finished_at:ago(3) },
+        { routine_id:"gone", name:"Archived", outcome:"done" },
+        { routine_id:"a/b", name:"Calendar", outcome:"failed", finished_at:ago(1) },
+      ],
       sessions: [{ id: "demo", project_name: "Notes", harness: "codex", status: "needs_you", live: true }],
       needs_you: [
         { session_id: "demo", kind: "question", created_at: ago(3) },
@@ -13444,6 +13450,9 @@ fn today_routes_requests_and_waiting_runs_separately_in_headless_browser() {
     };
     try {
       await refresh();
+      check(document.querySelectorAll(".td-briefs .td-row").length === 2 && !$(".td-briefs img"), "show only the latest available results");
+      check($(".td-briefs button").textContent.includes("Replies <img>") &&
+        $(".td-briefs a").hash === "#/routines?routine=a%2Fb", "wrong result destination");
       check(document.querySelectorAll(".td-requests .td-row").length === 4, "miscounted request destinations");
       const work = $('.td-requests [data-item="work-demo"]');
       check(work.textContent.includes("Codex") && work.querySelector("time")?.dateTime === first, "lost oldest request");

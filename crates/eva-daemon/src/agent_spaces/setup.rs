@@ -1084,6 +1084,7 @@ impl RoutinePlan {
             // Only the person turns this on, in the routine itself.
             send_result: None,
             free_search: None,
+            apps_only: None,
             chosen_here: false,
         }
     }
