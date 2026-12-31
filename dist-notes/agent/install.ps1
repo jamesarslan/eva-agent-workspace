@@ -10,7 +10,7 @@
 #   powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\eva-agent\uninstall.ps1"
 #
 # Settings (environment):
-#   EVA_VERSION       a version such as 0.29.0 instead of the newest one
+#   EVA_VERSION       a version such as 0.30.0 instead of the newest one
 #   EVA_AGENT_DIR     another folder
 #   EVA_DOWNLOAD_URL  a folder with the archives, for a mirror
 #   EVA_NO_PATH       1 leaves PATH alone
