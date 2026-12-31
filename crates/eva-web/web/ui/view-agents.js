@@ -863,7 +863,7 @@ function personality(dot, prefs, learning, done) {
     finally { save.disabled = ui.body.inert = false; }
   }, "primary");
   ui.body.append(field("Role", input(body.role, "What does this agent help with?", 260, v=>body.role=v)),
-    field("How should it reply?", select("Conversation style", styles, body.style, v=>body.style=v)),
+    field("How should it reply?", select("Conversation style", styles, body.style, v => body.style = v)),
     field("Instructions", instructions, "These apply to every chat with this agent."),
     learning === "off" ? sub("Dream mode is off in Skills.") :
       check("Dream mode", body.dream, v=>body.dream=v,
