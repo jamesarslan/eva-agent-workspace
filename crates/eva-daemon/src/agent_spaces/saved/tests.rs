@@ -93,6 +93,7 @@ fn every_choice(style: Style, screen: Screen, computers: OtherComputers) -> Opti
         worker_model: model(),
         offer_worker: true,
         hosted_dream: true,
+        dream_mode: dream::Mode::Muse,
         context_window: 32_000,
         screen,
         machine: "gpu-box".into(),

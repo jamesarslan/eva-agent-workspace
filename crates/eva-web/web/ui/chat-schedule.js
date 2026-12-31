@@ -1,7 +1,7 @@
 // A draft from the Chat composer. It stays in the tab until Review, and
 // the second click is bound to the exact setup the owner saw.
 import { localTaskModels } from "./agent-model.js";
-import { styles } from "./companions.js";
+import { styles, dreamModels, dreamHint } from "./companions.js";
 import { draftCustomRoutine, fetchModelConnections, request } from "./api.js";
 import { chatHref } from "./chat-references.js";
 import { icon } from "./components.js";
@@ -91,6 +91,17 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   const tone = el("select", {}, styles.map(([id, label]) => option(id, label)));
   tone.value = "concise";
   const local = el("input", { type:"checkbox", checked:!!project });
+  const reviewer = el("select", {}, dreamModels.map(([id,label]) => option(id,label)));
+  const reviewHint = hint("");
+  const dreamField = field("Dream model", reviewer);
+  dreamField.append(reviewHint);
+  function showDream() {
+    reviewer.options[0].disabled = local.checked;
+    if (local.checked && reviewer.value === "neon") reviewer.value = "muse";
+    reviewHint.textContent = dreamHint(reviewer.value);
+    dreamField.hidden = !dream.checked;
+  }
+  dream.onchange = reviewer.onchange = showDream;
   const localModels = el("select");
   const days = el("select", {}, option("daily", "Every day"), option("weekdays", "Weekdays"),
     weekdays("long").map(([id, label]) => option(id, label)));
@@ -118,6 +129,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   }).catch(() => {});
 
   function showModels() {
+    showDream();
     localBox.hidden = !local.checked;
     modelBox.hidden = local.checked;
     free.disabled = local.checked;
@@ -144,8 +156,8 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     assistant && field("How should it reply?", tone),
     assistant && el("label", { class:"schedule-web" }, local, "Use a local model only"),
     assistant && localBox, modelBox,
-    assistant && el("label", { class:"schedule-web" }, dream, el("span", {}, "Dream mode",
-      hint("After a correction or difficult chat, the answering model can review it again and suggest a lesson. You choose what to keep. Extra model calls may cost money."))),
+    assistant && el("label", { class:"schedule-web" }, dream, "Dream mode"),
+    assistant && dreamField,
     el("label", { class:"schedule-web" }, free, assistant ? "Allow web access in chat" : el("span", {}, "Use free web search only",
       hint("Search public sources without a paid search service. Model charges may still apply."))));
   const post = data => request("/api/agents/" + encodeURIComponent(source) + "/schedule",
@@ -187,7 +199,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       time:clock.value, model, free_search:free.checked };
     if (assistant) {
       Object.assign(data, { role:role.value.trim(), name:"", schedule:"manual", time:"", on:"",
-        style:tone.value, dream:dream.checked, project:project?.id || "", local_only:local.checked });
+        style:tone.value, dream:dream.checked, dream_mode:dream.checked ? reviewer.value : "review", project:project?.id || "", local_only:local.checked });
       if (local.checked) {
         data.model = localModels.value;
         if (!data.model) throw new Error("Choose a local model first.");
@@ -221,7 +233,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
         line("Assistant", preview.agent), line("Role", preview.role), line("Style", tone.selectedOptions[0].textContent),
         preview.project && line("Project", preview.project.name + " · " + preview.project.folder),
         line("Model", preview.model_label + (preview.local_only ? " · Local only" : "")), line("Instructions", preview.request),
-        line("Dream mode", preview.dream ? "Review with the answering model · drafts only" : "Off"),
+        line("Dream mode", preview.dream ? dreamModels.find(([key])=>key===preview.dream_mode)?.[1] || "Review first" : "Off"),
         line("Web", preview.web_available ? "Allowed" : "Off")),
         preview.project && !preview.local_only && hint("The chat model may receive project notes outside this computer."),
         hint("Read-only. Starts with no connected apps, chat history or schedule.")),

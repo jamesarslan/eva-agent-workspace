@@ -5,6 +5,7 @@ pub(crate) mod apps;
 pub(crate) mod audience;
 pub(crate) mod copy;
 pub(crate) mod files;
+pub(crate) mod dream;
 pub(crate) mod guide;
 pub(crate) mod learning;
 pub(crate) mod own_skills;
@@ -144,6 +145,7 @@ pub(crate) struct Options {
     pub disable_learning: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) hosted_dream: bool,
+    pub(crate) dream_mode: dream::Mode,
     pub ask_changes: bool,
     pub full: bool,
     pub full_projects: Vec<String>,
@@ -209,6 +211,7 @@ impl Default for Options {
             full: false,
             disable_learning: false,
             hosted_dream: false,
+            dream_mode: dream::Mode::Review,
             ask_changes: false,
             full_projects: Vec::new(),
             workers: 4,

@@ -810,13 +810,17 @@ pub(super) fn review_with_cfg(
 // A hosted review can see only lessons for the assistant's own workspace.
 // It cannot apply a setup, edit files, run a job or load any plugin preview.
 pub(super) fn dreams(db: &EvaDb, id: &str, dismiss: Option<String>) -> Result<Value, String> {
-    let prefs = load(db, id)?.filter(|p| p.custom && !p.archived).ok_or(STALE)?;
-    db.get_dot(id)?.filter(|d| d.enabled && d.capability == "read_only").ok_or(STALE)?;
+    let prefs = load(db, id)?;
+    let dot = db.get_dot(id)?.filter(|d| d.enabled).ok_or(STALE)?;
     let c = db.open_conn()?;
     let last = c.query_row(
         "SELECT model,created FROM learning_runs WHERE dot_id=?1 ORDER BY id DESC LIMIT 1", [id],
         |r| Ok(json!({"model":r.get::<_,String>(0)?, "created":r.get::<_,i64>(1)?})),
     ).optional().map_err(|_| STORE)?;
+    let Some(prefs) = prefs.filter(|p| p.custom && !p.archived && dot.capability == "read_only") else {
+        if dismiss.is_some() { return Err(STALE.into()) }
+        return Ok(json!({"last":last,"items":[]}));
+    };
     let mut stmt = c.prepare(
         "SELECT s.id,s.data,m.thread_id FROM agent_suggestions s
          JOIN messages m ON m.id=s.message_id AND s.dot_id=m.dot_id

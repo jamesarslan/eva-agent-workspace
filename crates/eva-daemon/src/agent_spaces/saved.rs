@@ -6,17 +6,18 @@ use super::*;
 
 /// The options that 0.24.1 does not know. Each has a column of the same name; an empty one means
 /// that nothing was chosen. A later option gets its column here too, never a place in the JSON.
-const COLUMNS: [(&str, &str); 6] = [
+const COLUMNS: [(&str, &str); 7] = [
     ("internet", "INTEGER"),
     ("keep_signins", "INTEGER"),
     ("other_computers", "TEXT"),
     ("local_model_only", "INTEGER"),
     ("offer_worker", "INTEGER"),
     ("hosted_dream", "INTEGER"),
+    ("dream_mode", "TEXT"),
 ];
 
 /// The columns that [`row`] reads, in its order.
-pub(super) const READ: &str = "revision,profile_id,custom,archived,options,internet,keep_signins,other_computers,local_model_only,offer_worker,hosted_dream";
+pub(super) const READ: &str = "revision,profile_id,custom,archived,options,internet,keep_signins,other_computers,local_model_only,offer_worker,hosted_dream,dream_mode";
 
 /// Add the columns, and move what a test version left in the JSON.
 pub(crate) fn init(c: &Connection) -> Result<(), String> {
@@ -49,6 +50,9 @@ pub(super) fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Preferences> {
     options.local_model_only = row.get::<_, Option<bool>>(8)?.unwrap_or(options.local_model_only);
     options.offer_worker = row.get::<_, Option<bool>>(9)?.unwrap_or(options.offer_worker);
     options.hosted_dream = row.get::<_, Option<bool>>(10)?.unwrap_or(false);
+    if let Some(value) = row.get::<_, Option<String>>(11)? {
+        options.dream_mode = serde_json::from_value(json!(value)).unwrap_or_default();
+    }
     Ok(Preferences {
         revision: row.get(0)?,
         profile_id: row.get(1)?,
@@ -73,8 +77,8 @@ fn older(options: &Options) -> Result<String, String> {
 pub(super) fn write(c: &Connection, id: &str, options: &Options) -> Result<(), String> {
     let computers = options.other_computers.map(|chosen| json!(chosen));
     c.execute(
-        "UPDATE agent_settings SET options=?2,internet=?3,keep_signins=?4,other_computers=?5,local_model_only=?6,offer_worker=?7,hosted_dream=?8 WHERE dot_id=?1",
-        params![id, older(options)?, options.internet, options.keep_signins, computers.as_ref().and_then(|v| v.as_str()), options.local_model_only, options.offer_worker, options.hosted_dream],
+        "UPDATE agent_settings SET options=?2,internet=?3,keep_signins=?4,other_computers=?5,local_model_only=?6,offer_worker=?7,hosted_dream=?8,dream_mode=?9 WHERE dot_id=?1",
+        params![id, older(options)?, options.internet, options.keep_signins, computers.as_ref().and_then(|v| v.as_str()), options.local_model_only, options.offer_worker, options.hosted_dream, json!(options.dream_mode).as_str()],
     )
     .map_err(|_| STORE)?;
     Ok(())

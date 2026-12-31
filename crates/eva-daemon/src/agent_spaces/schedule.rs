@@ -18,6 +18,7 @@ pub(crate) struct Request {
     project: String,
     local_only: bool,
     dream: bool,
+    dream_mode: dream::Mode,
     name: String,
     request: String,
     time: String,
@@ -149,9 +150,8 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
     }
     edit.options.disable_learning = !input.dream;
     edit.options.hosted_dream = input.dream;
-    if input.dream && own_skills::Learning::chosen(db) == own_skills::Learning::Off {
-        return Err("Learning is off in Skills. Enable it there before turning on Dream mode.".into());
-    }
+    edit.options.dream_mode = if input.dream { input.dream_mode } else { dream::Mode::Review };
+    dream::check(cfg, db, &edit.options)?;
     let project = if input.project.is_empty() {
         None
     } else {
@@ -172,7 +172,7 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
         "agent":edit.name, "role":edit.role, "new_agent":true, "request":edit.instructions,
         "model":input.model,"model_label":if input.model.is_empty() { "Automatic".to_string() }
             else { db.secrets_vault.scrub_output(model.display_label(&model.id)) },
-        "dream":input.dream, "style":edit.options.style, "local_only":edit.options.local_model_only,
+        "dream":input.dream, "dream_mode":edit.options.dream_mode, "style":edit.options.style, "local_only":edit.options.local_model_only,
         "project":project.as_ref().map(|p| json!({"id":p.id,"name":p.name,"folder":p.folder})),
         "web_available":edit.options.internet
     });
@@ -226,7 +226,7 @@ fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Val
         }
         return assistant(cfg, db, chat, input);
     }
-    if !input.role.is_empty() || input.style.is_some() || !input.project.is_empty() || input.local_only || input.dream {
+    if !input.role.is_empty() || input.style.is_some() || !input.project.is_empty() || input.local_only || input.dream || input.dream_mode != dream::Mode::Review {
         return Err("Roles can only be set for new chat assistants.".into());
     }
     let edit = new.then(|| new_agent(db, &input)).transpose()?;
@@ -387,9 +387,11 @@ pub(crate) struct Personality {
     instructions: String,
     style: Style,
     dream: bool,
+    #[serde(default)]
+    dream_mode: dream::Mode,
 }
 
-fn revise(db: &EvaDb, id: &str, body: Personality) -> Result<String, String> {
+fn revise(cfg: &EvaConfig, db: &EvaDb, id: &str, body: Personality) -> Result<String, String> {
     let dot = active(db, id)?;
     let prefs = load(db, id)?.ok_or(STALE)?;
     let mut options = prefs.options;
@@ -400,12 +402,12 @@ fn revise(db: &EvaDb, id: &str, body: Personality) -> Result<String, String> {
     {
         return Err("Refresh Agents or use the full editor on the host computer.".into());
     }
-    if body.dream && options.disable_learning && own_skills::Learning::chosen(db) == own_skills::Learning::Off {
-        return Err("Learning is off in Skills. Enable it there before turning on Dream mode.".into());
-    }
     options.style = body.style;
-    options.disable_learning = !body.dream;
+    let changed = options.hosted_dream != body.dream || options.dream_mode != body.dream_mode;
+    if changed { options.disable_learning = !body.dream; }
     options.hosted_dream = body.dream;
+    options.dream_mode = if body.dream { body.dream_mode } else { dream::Mode::Review };
+    if changed { dream::check(cfg, db, &options)?; }
     apply(db, Edit {
         id:id.into(), revision:body.revision, name:dot.name, role:body.role,
         instructions:body.instructions, read_only:true, archived:false, confirm_full:false,
@@ -417,6 +419,7 @@ fn revise(db: &EvaDb, id: &str, body: Personality) -> Result<String, String> {
 #[serde(untagged)]
 pub(crate) enum ProfileAction {
     Edit(Personality),
+    Dream(dream::Change),
     Review(Review),
 }
 
@@ -425,6 +428,7 @@ pub(crate) enum ProfileAction {
 pub(crate) struct Review {
     review: bool,
     dismiss: Option<String>,
+    undo: Option<i64>,
 }
 
 pub(crate) async fn personality(
@@ -443,19 +447,24 @@ pub(crate) async fn personality(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let body = match body {
-        ProfileAction::Edit(body) => body,
+    let result = match body {
+        ProfileAction::Edit(body) => revise(&st.cfg, &st.db, &chat, body),
+        ProfileAction::Dream(change) => dream::configure(&st.cfg, &st.db, &chat, change),
         ProfileAction::Review(review) => {
-            if !review.review {
+            if !review.review || (review.undo.is_some() && review.dismiss.is_some()) {
                 return StatusCode::BAD_REQUEST.into_response();
             }
-            return match suggestions::dreams(&st.db, &chat, review.dismiss) {
+            let result = suggestions::dreams(&st.db, &chat, review.dismiss).and_then(|mut data| {
+                data["changes"] = json!(dream::history(&st.db, &chat, review.undo)?);
+                Ok(data)
+            });
+            return match result {
                 Ok(data) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
                 Err(message) => (StatusCode::CONFLICT, Json(json!({"error":message}))).into_response(),
             };
         }
     };
-    match revise(&st.db, &chat, body) {
+    match result {
         Ok(id) => {
             st.db.append_audit(&actor, "assistant_personality", &format!("agent={id}"));
             Json(json!({"ok":true})).into_response()
@@ -567,11 +576,11 @@ model = "demo"
         assert!(profile.options.local_model_only);
         let change = || Personality {
             revision: profile.revision, role:"Coach".into(), instructions:"Use examples.".into(),
-            style:Style::Friendly, dream:true,
+            style:Style::Friendly, dream:true, dream_mode:dream::Mode::Review,
         };
-        assert!(revise(&db, "eva", change()).is_err());
-        revise(&db, &thread.dot_id, change()).unwrap();
-        assert!(revise(&db, &thread.dot_id, change()).is_err());
+        assert!(revise(&cfg, &db, "eva", change()).is_err());
+        revise(&cfg, &db, &thread.dot_id, change()).unwrap();
+        assert!(revise(&cfg, &db, &thread.dot_id, change()).is_err());
         let profile = load(&db, &thread.dot_id).unwrap().unwrap();
         assert!(profile.options.local_model_only && profile.options.hosted_dream && !profile.options.disable_learning);
         assert_eq!(profile.options.project, p.id);

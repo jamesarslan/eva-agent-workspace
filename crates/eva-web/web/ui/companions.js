@@ -6,6 +6,17 @@ import { companions, portrait } from "./pet-art.js";
 const colorOr = (s,fallback) => /^#[0-9a-f]{6}$/i.test(s) ? s : fallback;
 
 export const styles = [["default","Default"],["concise","Concise"],["technical","Technical"],["teacher","Teacher"],["creative","Creative"],["friendly","Friendly"]];
+export const dreamModels = [
+  ["neon","Automatic · Gemini 4 Neon High"],
+  ["muse","Automatic · Local Muse"],
+  ["review","Review first · Chat model"],
+];
+export const dreamHint = mode => mode === "review"
+  ? "The model that answered can suggest lessons. You decide what to save."
+  : "After a correction or difficult chat, " + (mode === "muse" ? "Muse reviews your requests on this computer." :
+    "Vertex AI reviews your requests from cloud chats. Extra calls may cost money.") +
+    " The agent can adjust how it answers here. You can undo changes. Tools and permissions stay the same.";
+
 // Each name produces a small local portrait. Use paths instead
 // of one DOM element per pixel, including in long conversation lists.
 function pixelPortrait(vector,seed,ink,color) {
