@@ -13,6 +13,7 @@ pub(crate) struct Request {
     thread_id: String,
     agent_id: String,
     new_name: String,
+    role: String,
     name: String,
     request: String,
     time: String,
@@ -126,7 +127,11 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
         return Err("Name a new assistant and describe its job without a schedule.".into());
     }
     let mut edit = new_agent(db, &input)?;
-    edit.role = "Chat assistant".into();
+    edit.role = if input.role.trim().is_empty() {
+        "Chat assistant".into()
+    } else {
+        input.role.trim().to_owned()
+    };
     edit.instructions = input.request.trim().to_owned();
     validate(db, &edit)?;
     let source = active(db, chat)?;
@@ -136,7 +141,7 @@ fn assistant(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<
         && !matches!(l.kind, eva_router::LaneKind::Cli { .. })).ok_or(MODEL)?;
     let preview = json!({
         "chat":chat, "thread_id":input.thread_id, "schedule":"manual",
-        "agent":edit.name, "new_agent":true, "request":edit.instructions,
+        "agent":edit.name, "role":edit.role, "new_agent":true, "request":edit.instructions,
         "model":input.model,"model_label":if input.model.is_empty() { "Automatic".to_string() }
             else { db.secrets_vault.scrub_output(model.display_label(&model.id)) },
         "web_available":edit.options.internet
@@ -179,6 +184,9 @@ fn review(cfg: &EvaConfig, db: &EvaDb, chat: &str, input: Request) -> Result<Val
             return Err("Open a chat with web access first.".into());
         }
         return assistant(cfg, db, chat, input);
+    }
+    if !input.role.is_empty() {
+        return Err("Roles can only be set for new chat assistants.".into());
     }
     let edit = new.then(|| new_agent(db, &input)).transpose()?;
     let (dot, prefs) = match &edit {
@@ -409,7 +417,7 @@ model = "demo"
         let (_home, db, mut cfg) = fixture();
         cfg.routines.custom_enabled = false;
         let draft = || Request {
-            name: String::new(), time: String::new(), schedule: "manual".into(),
+            name: String::new(), time: String::new(), schedule: "manual".into(), role: "Headline summaries".into(),
             free_search: false, ..request()
         };
         let run = |input| review(&cfg, &db, "eva", input);
@@ -422,6 +430,7 @@ model = "demo"
         let dot = source(&db, id, done["thread_id"].as_str().unwrap()).unwrap();
         assert_eq!(dot.capability, "read_only");
         assert_eq!(dot.instructions, draft().request);
+        assert_eq!(dot.role, draft().role);
         let profile = routine_profile(&db, id, &[]).unwrap().unwrap();
         assert!(!profile.options.internet && profile.options.disable_learning);
         assert_eq!(profile.options.model.model, "lane:brief");

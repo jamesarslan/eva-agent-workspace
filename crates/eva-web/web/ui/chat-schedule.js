@@ -78,6 +78,8 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
     task.placeholder = "What should this assistant help with?";
     task.value = text.replace(makeBot, "").replace(/^\s*(?:that|which|to|for|who)\s+/i, "").trim();
   }
+  const role = el("input", { type:"text", maxLength:64, placeholder:"What this assistant handles",
+    value:assistant ? task.value.split(/[.!?]/)[0].slice(0, 60).trim() : "" });
   const days = el("select", {}, option("daily", "Every day"), option("weekdays", "Weekdays"),
     weekdays("long").map(([id, label]) => option(id, label)));
   days.value = "daily";
@@ -86,7 +88,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
   const modelField = routineModel({ compact:true, value:model, onChange:value => { model = value; } });
   const form = el("div", { class:"schedule-fields" }, guidance,
     !assistant && el("div", { class:"schedule-choices" }, saved, make),
-    el("div", { class:"schedule-time" }, who, !assistant && field("Routine", name)), field("Instructions", task),
+    el("div", { class:"schedule-time" }, who, assistant ? field("Role shown to other chats", role) : field("Routine", name)), field("Instructions", task),
     !assistant && el("div", { class:"schedule-time" }, field("Repeat", days), field("Local time", clock)),
     el("div", {}, el("span", { text:assistant ? "Chat model" : "Eva Native model for this routine" }), modelField),
     el("label", { class:"schedule-web" }, free, assistant ? "Allow web access in chat" : el("span", {}, "Use free web search only",
@@ -129,7 +131,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
       name:name.value.trim(), request:task.value.trim(), schedule:weekly ? "weekly" : days.value, on:weekly ? days.value : "",
       time:clock.value, model, free_search:free.checked };
     if (assistant) {
-      Object.assign(data, { name:"", schedule:"manual", time:"", on:"" });
+      Object.assign(data, { role:role.value.trim(), name:"", schedule:"manual", time:"", on:"" });
       if (!data.new_name || !data.request) throw new Error("Enter a name and instructions for the assistant.");
     }
     if (referenceOnly && data.request === text) {
@@ -154,7 +156,7 @@ export function openSchedule({ text, source, thread, agents, current, sendOnce, 
           button("Open chat", () => { dialog.close(); location.hash = chatHref(done.agent.id, done.thread_id); }, "primary"));
       }), "primary");
       show("Review assistant", el("div", {}, el("dl", { class:"schedule-summary" },
-        line("Assistant", preview.agent), line("Model", preview.model_label), line("Instructions", preview.request),
+        line("Assistant", preview.agent), line("Role", preview.role), line("Model", preview.model_label), line("Instructions", preview.request),
         line("Web", preview.web_available ? "Allowed" : "Off")),
         hint("Read-only. Starts with no connected apps, chat history or schedule.")),
         button("Back", edit, "quiet"), create);
