@@ -119,4 +119,18 @@ The models live in the speech folder. The app does not download them to your pho
 When these packs are installed, choose any one of the three languages or let Eva
 identify the language from your selection. Speak one language per recording.
 The host writes the words when you stop. If a separate speech server is already
-answering, it takes priority. Other languages still use the existing speech engines.
+answering, it takes priority by default. To try TinyASR, open the language
+menu by the microphone and turn on **Prefer TinyASR**. The choice appears
+when the packs are installed and all selected languages are supported. It applies
+to the next recording in this browser. You can turn it off in the same menu.
+It leaves calls, video transcription and other browsers alone.
+
+### Speak into a paired chat
+
+Open the computer in the sidebar and start a chat or reopen a thread. Use
+the microphone next to Send. In the desktop app the microphone is on the
+computer in front of you. In hosted Eva the browser sends sound to the
+host that serves the page. A paired computer receives the message as text
+when you press Send. Stopping with the microphone leaves an editable draft.
+Changing threads while you speak leaves the words with the original draft.
+The same controls work in paired Work sessions.

@@ -35,6 +35,11 @@ fn run(name: &str, page: &str, script: &str) {
 }
 
 #[test]
+fn paired_recording_stays_with_its_computer_and_thread() {
+    run("speaking in paired chats", "/chat/eva/th-main", include_str!("fixtures/voice-peer.js"));
+}
+
+#[test]
 fn spoken_words_go_to_the_caret_in_chat_and_send_takes_them_along_once() {
     run("speaking in Chat", "/chat/eva/th-main", include_str!("fixtures/voice-chat.js"));
 }

@@ -114,6 +114,8 @@ pub(crate) fn sweep(data: &Path) {
 
 #[derive(Clone)]
 struct Voice {
+    // Set on the request clone only. Concurrent recordings can use different engines.
+    tiny_only: bool,
     cfg: Arc<EvaConfig>,
     db: EvaDb,
     data: PathBuf,
@@ -130,7 +132,7 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: 
         .route(wire::SOUND, post(sound))
         .route(wire::END, post(end))
         .layer(DefaultBodyLimit::max(wire::PIECE))
-        .with_state(Voice { cfg, data: db.data_dir(), desk: db.voice.clone(), db })
+        .with_state(Voice { tiny_only: false, cfg, data: db.data_dir(), desk: db.voice.clone(), db })
 }
 
 const FILE: &str = "voice.json";
@@ -193,7 +195,11 @@ impl Voice {
 
     /// The best engine that is here now. A server of Eva's own is started for it.
     fn engine(&self, languages: &[String], stop: &Stop) -> Result<Arc<dyn Engine>, Trouble> {
-        let here = self.look_again(languages, true);
+        let here = if self.tiny_only {
+            Arc::new(Here { tiny: true, others: true, ..Here::default() })
+        } else {
+            self.look_again(languages, true)
+        };
         if here.tiny {
             let mut slot = self.desk.tiny.lock().unwrap_or_else(PoisonError::into_inner);
             return Ok(slot.get_or_insert_with(|| Arc::new(Tiny::new(Arc::new(Installed(here::folder(&self.data)))))).clone());
@@ -326,7 +332,11 @@ async fn status(State(st): State<Voice>, peer: Peer, page: Query<Page>, headers:
     if let Err(no) = may(&st, &headers, false) {
         return no;
     }
-    Json(st.status(is_here(peer, &headers), &st.languages_for(&page)).await).into_response()
+    let languages = st.languages_for(&page);
+    let mut status = serde_json::json!(st.status(is_here(peer, &headers), &languages).await);
+    status["tiny_default"] = serde_json::json!(st.seen(&languages, true).is_some_and(|here| here.tiny));
+    status["tiny_installed"] = serde_json::json!(Here::tiny_installed(&st.data));
+    Json(status).into_response()
 }
 
 async fn choose_languages(State(st): State<Voice>, headers: HeaderMap, body: Result<Json<Languages>, JsonRejection>) -> Response {
@@ -386,13 +396,29 @@ async fn stop_engines(State(st): State<Voice>, peer: Peer, headers: HeaderMap) -
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn begin(State(st): State<Voice>, headers: HeaderMap, body: Result<Json<NewTake>, JsonRejection>) -> Response {
+#[derive(Deserialize)]
+struct EngineChoice {
+    engine: Option<String>,
+}
+
+async fn begin(State(mut st): State<Voice>, Query(choice): Query<EngineChoice>, headers: HeaderMap, body: Result<Json<NewTake>, JsonRejection>) -> Response {
     if let Err(no) = may(&st, &headers, true) {
         return no;
     }
     let Ok(Json(asked)) = body else { return refuse(Code::BadLanguages) };
     let Some(languages) = languages::chosen(&asked.languages, wire::MOST_LANGUAGES) else { return refuse(Code::BadLanguages) };
-    let mut here = st.here(&languages).await;
+    let mut here = if let Some(engine) = choice.engine {
+        if engine != "tiny" || !eva_voice::tiny::supports(&languages) {
+            return refuse(Code::BadLanguages);
+        }
+        if !Here::tiny_installed(&st.data) {
+            return refuse(Code::NotReady);
+        }
+        st.tiny_only = true;
+        Some(Arc::new(Here { tiny: true, others: true, ..Here::default() }))
+    } else {
+        st.here(&languages).await
+    };
     if !here.as_ref().is_some_and(|here| here.ready()) {
         here = st.look_for_a_page(&languages, true).await;
     }

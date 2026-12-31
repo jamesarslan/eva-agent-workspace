@@ -64,7 +64,7 @@ export function evaEar() {
   // Send all that waits, one piece after the other.
   async function push() {
     if (!id) {
-      const take = await voiceRequest("/takes", { method: "POST", body: { languages: options.languages, hints: options.hints } });
+      const take = await voiceRequest(options.tiny ? "/takes?engine=tiny" : "/takes", { method: "POST", body: { languages: options.languages, hints: options.hints } });
       id = take.id;
       begun = true;
       if (stop.signal.aborted) return drop();
