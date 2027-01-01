@@ -2859,26 +2859,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
         if (val.trim()) state.firstStepsChecked = true;
       },
-      onNotebook: canSchedule() ? () => {
-        const key = composerKey(), revision = currentSessionRevision(), agent = state.chatDotId;
-        openNotebook({
-          agent, name: state.dots.find(d => d.id === agent)?.name || agent,
-          thread: state.chatNewDraft ? "" : state.chatThreadId || "",
-          local: healthHasFeature("local_schedule_advice"),
-          current: () => canSchedule() && key === composerKey() && revision === currentSessionRevision(),
-          quietChat: {
-            key,
-            idle: () => {
-              if (document.hidden || key !== composerKey() || revision !== currentSessionRevision()
-                  || !canSchedule() || state.chatDraft || state.chatFiles.length || $("chat-input")?.value) return null;
-              const last = state.chatMessages.at(-1);
-              if (last?.sender !== "assistant" || !Number.isInteger(last.id) || last.local) return null;
-              return Date.parse(last.created_at) <= Date.now() - 60000 ? last.id : null;
-            }
-          },
-          saved: () => refreshAgents(true)
-        });
-      } : null,
+      onNotebook: notebookAction(),
       onSchedule: canSchedule() ? (text, assistant = false) => planSchedule(text, activeChatProjectId(), true, assistant) : null,
       onSend: sendTypedMessage,
       onEarlySend: sendWhenKnown,
@@ -7549,7 +7530,40 @@ function addToDraft(text, { fresh = false, apart = false } = {}) {
   });
 }
 
+// A menu can stay open across an update. Bind the action to the conversation
+// and reject a message that was edited or replaced while the menu was open.
+function notebookAction(message = null) {
+  if (!canSchedule() || state.chatLinkFailed) return null;
+  const key = composerKey(), revision = currentSessionRevision(), agent = state.chatDotId;
+  const current = () => canSchedule() && key === composerKey() && revision === currentSessionRevision();
+  const source = () => !message || state.chatMessages.some(m => m.id === message.id &&
+    m.sender === "user" && !m.local && m.content === message.content);
+  if (!source()) return null;
+  return () => {
+    if (!current() || !source()) return;
+    const name = state.dots.find(d => d.id === agent)?.name || agent;
+    openNotebook({
+      agent, name, current, thread: state.chatNewDraft ? "" : activeApiThreadId(),
+      quote: message?.content?.trim(), local: healthHasFeature("local_schedule_advice"),
+      quietChat: {
+        key,
+        idle: () => {
+          if (document.hidden || !current() || state.chatDraft || state.chatFiles.length || $("chat-input")?.value) return null;
+          const last = state.chatMessages.at(-1);
+          if (last?.sender !== "assistant" || !Number.isInteger(last.id) || last.local) return null;
+          return Date.parse(last.created_at) <= Date.now() - 60000 ? last.id : null;
+        }
+      },
+      saved: () => {
+        flash("Memory saved for " + name + ".");
+        refreshAgents(true);
+      }
+    });
+  };
+}
+
 const chatMenuHost = {
+  notebook: notebookAction,
   inChat: () => state.route.name === "chat" && !isThere(),
   dot: () => state.chatDotId,
   thread: () => state.chatNewDraft ? "" : activeApiThreadId(),

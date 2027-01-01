@@ -28,6 +28,13 @@
   };
   try {
     await boxKit.until(() => q("#chat-composer-mode:enabled"), "Chat");
+    if (window.oldMode) {
+      await boxKit.open("chat-plus");
+      await boxKit.until(() => boxKit.row("chat-plus", "assistant") && boxKit.row("chat-plus", "notebook"), "missing assistant or notebook");
+      boxKit.row("chat-plus", "notebook").click();
+      await boxKit.until(() => q("#chat-notebook[open]"), "notebook did not open");
+      q("#chat-notebook").close();
+    }
     await boxKit.pick("chat-composer-project", "p_notes");
     await boxKit.until(() => boxKit.value("chat-composer-project") === "p_notes", "the project is not used");
     // As far as this computer and the agent allow: Smart is what a project starts with.

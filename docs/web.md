@@ -123,6 +123,14 @@ The summary stays hidden while Eva is still working on that answer, and buttons 
 
 Right-click a chat, a message, an agent, a project or a Work session to see what you can do with it. The **…** button beside it, a long press on a touch screen, `Shift+F10` and the menu key open the same menu. A chat can be opened beside the open one, used in another chat, renamed, pinned, moved to a project, copied as a link or an ID, saved as a Markdown file, archived or deleted. A message can be copied, quoted, answered again or edited. **Branch from here** starts a new chat with everything up to that message, its files included. Permissions you gave in the first chat do not carry over. Hold Shift while you right-click for the browser's own menu, which also stays on text fields, selected text, pictures and links in answers.
 
+### Review a bot’s memory
+
+Open **… → Bot memory** at the top of the current conversation, or use **+ → Recap and memory**. The title names the bot whose notes you’re viewing. Those notes can go to that bot’s model across chats and projects. Keep anything that belongs only in one project out of the bot’s general notes.
+
+To keep a decision, open **… → Remember this message** beside one of your own saved messages. Review the text under **Facts and decisions**. Edit it and choose **Save memory**, or choose **Cancel** to leave the notes unchanged. To remove an entry, delete its text and save. This changes the bot’s notes. The original conversation stays in history.
+
+![Reviewing a message in a bot’s memory before saving](images/chat-bot-memory.png)
+
 ### Use another chat in a message
 
 Type `@` in the message box to mention a chat, a Work session, an agent, a file, a project or a computer. Letters after it narrow the list. A chip above the text shows what is mentioned, and its **×** takes the mention out. **Use in the open chat** in a menu does the same, and so does pasting the link or the ID of a chat.

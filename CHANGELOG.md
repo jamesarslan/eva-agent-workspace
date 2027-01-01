@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Open **Bot memory** from a chat’s menu or choose **Remember this message** on your own message. Review and edit the draft before saving it for that bot.
 - After a blocked file read, Eva Native offers **Attach files** and **Choose folder** beside the answer. Reviewing a job leaves scratch untouched. Chat retries interrupted status checks, and Runs links back to the conversation when its saved job ID matches.
 
 - Open pinned bots above chat history. Pick one to continue its conversation or use **+** for a new chat in its project.
