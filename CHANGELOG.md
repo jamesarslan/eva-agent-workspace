@@ -6,18 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Changed
+## [0.31.0] - 2027-01-01
 
-- Open **Bot memory** from a chat’s menu or choose **Remember this message** on your own message. Review and edit the draft before saving it for that bot.
-- After a blocked file read, Eva Native offers **Attach files** and **Choose folder** beside the answer. Reviewing a job leaves scratch untouched. Chat retries interrupted status checks, and Runs links back to the conversation when its saved job ID matches.
+**Public beta** · [Install Eva](docs/getting-started.md) · [Review bot memory](docs/web.md#review-a-bots-memory) · [Follow a job](docs/web.md#runs)
+
+### Added
 
 - Open pinned bots above chat history. Pick one to continue its conversation or use **+** for a new chat in its project.
+- Open **Bot memory** from a chat’s menu or choose **Remember this message** on your own message. Review and edit the draft before saving it for that bot.
+- After a blocked file read, Eva Native offers **Attach files** and **Choose folder** beside the answer.
 - Open **Connectors** from Settings, Tools or the chat menu. Search apps, add mail and Slack, and manage saved accounts in one place. Owners can set a [default for new app permissions](docs/plugins.md#full-app-access).
 - Personal hosts can [verify a Cloudflare Access identity](docs/hosting.md) to open the dashboard without copying an Eva token.
-- Finish a hosted ChatGPT sign-in in the current browser with its one-time return address. Supported app sign-ins offer the same option. Separate Claude Code profiles can take the code from the provider's page.
+
+### Changed
 
 - Keep questions, file changes and follow-ups in one Eva chat. Choose where to start a conversation, add a project to a paired chat and reopen it from another device. Separate terminal sessions are available under **+**.
+- Finish a hosted ChatGPT sign-in in the current browser with its one-time return address. Supported app sign-ins offer the same option. Separate Claude Code profiles can take the code from the provider's page.
+
+### Fixed
+
 - Open earlier messages on the host and see updates from another device even when newer chats fill the sidebar. A stale send keeps its draft for review.
+- Reviewing a job leaves its scratch folder untouched. Chat retries interrupted status checks, and Runs links back to the conversation when its saved job ID matches a single available chat.
 
 ## [0.30.0] - 2026-12-31
 
