@@ -1021,9 +1021,11 @@ export function buildApprovalCard(
       payload?.session_allow_key === "read_outside",
   );
   const targets = approvalTargetText(card, payload, dots);
-  const action = approvalActionDetails(card, draft, payload, inline);
+  const run = runCardInfo(card, payload);
+  const editableRun = run && run.task && Array.isArray(runRoute?.run_folders);
+  const action = editableRun ? null : approvalActionDetails(card, draft, payload, inline);
   const folder = String(payload?.folder || payload?.workspace || "").trim();
-  const titleText = card.title || "Approval needed";
+  const titleText = editableRun ? "Start a Workbench run" : card.title || "Approval needed";
   const statusChip = isOutsideFolder ? chip("Outside project folder", "warn") : null;
   const bodyText = approvalWhatWillHappen(card, draft, payload, dots);
 
@@ -1057,6 +1059,12 @@ export function buildApprovalCard(
     bodyText ? el("p", { class: "approval-card-body", text: bodyText }) : null,
   );
 
+  if (editableRun) {
+    const plan = run.workflow === "explain-loop" ? "Review the plan before building"
+      : run.workflow === "direct" || run.workflow === "sdlc" ? "Plan and build without pausing" : run.workflow;
+    root.append(el("p", { class: "hint", text: plan }),
+      el("div", { class: "approval-run-task", tabIndex: 0, attrs: { role: "region", "aria-label": "Task" }, text: run.task }));
+  }
   // Eva names the command, folder, change and reason. Older cards have only a text.
   const facts = isHarness && payload?.why ? stepFacts(payload) : [];
   if (facts.length) {
@@ -1121,7 +1129,6 @@ export function buildApprovalCard(
   }
 
   // A waiting Workbench run: the person may change its folder and agent before approving.
-  const run = runCardInfo(card, payload);
   const runChoicesNode =
     run && runRoute && Array.isArray(runRoute.run_folders)
       ? buildRunChoices(card, run, {

@@ -10518,7 +10518,7 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     for (const id of ["new-run-folder", "new-run-subfolder", "new-run-task", "new-run-agent"]) labelled(id);
     const folder = byId("new-run-folder");
     const folderValues = Array.from(folder.options).map((o) => o.value);
-    if (folderValues.join("|") !== route.run_folders.map((f) => f.path).join("|")) issues.push("folder choices: " + folderValues);
+    if (!route.allow_new_folder || folderValues.join("|") !== [...route.run_folders.map((f) => f.path), "new:"].join("|")) issues.push("folder choices: " + folderValues);
     if (folder.value !== "/home/user/demo-repo" || !folder.selectedOptions[0].textContent.includes("your main project")) issues.push("default folder must be chosen first");
     if (!folder.options[1].textContent.includes("scratch folder")) issues.push("scratch folder must say what it is");
     if (text("new-run-where") !== "/home/user/demo-repo") issues.push("where line: " + text("new-run-where"));
