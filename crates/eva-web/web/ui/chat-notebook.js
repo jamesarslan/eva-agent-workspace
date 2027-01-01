@@ -42,7 +42,7 @@ export function quietRecaps(later = setTimeout, cancel = clearTimeout) {
 }
 export const quiet = quietRecaps();
 
-export function openNotebook({ agent, name, thread, local, current, saved, quietChat }) {
+export function openNotebook({ agent, name, thread, local, current, saved, quietChat, quote }) {
   if (document.querySelector("#chat-notebook") || !current()) return;
   const path = "/api/agents/" + encodeURIComponent(agent) + "/memory";
   const call = (suffix, body, method = "POST") => request(path + suffix, {
@@ -55,7 +55,12 @@ export function openNotebook({ agent, name, thread, local, current, saved, quiet
   const footer = el("div", {class:"schedule-buttons"}, cancel);
   const dialog = el("dialog", {class:"dialog chat-schedule", id:"chat-notebook", attrs:{"aria-labelledby":title.id}},
     el("div", {class:"dialog-head"}, title), body, status, footer);
-  dialog.addEventListener("close", () => dialog.remove(), {once:true});
+  const leave = () => dialog.close();
+  window.addEventListener("hashchange", leave);
+  dialog.addEventListener("close", () => {
+    window.removeEventListener("hashchange", leave);
+    dialog.remove();
+  }, {once:true});
   document.body.append(dialog);
   dialog.showModal();
   const preferences = el("textarea", {attrs:{rows:"3", maxlength:"1375"}});
@@ -123,7 +128,17 @@ export function openNotebook({ agent, name, thread, local, current, saved, quiet
     revision = data.revision;
     preferences.value = data.memory.preferences;
     facts.value = data.memory.facts;
-    if (local && thread) {
+    body.append(hint(name + " can use these notes across chats and projects. They may go to the bot’s model. To remove a note, delete the text and save."));
+    if (quote) {
+      const draft = [facts.value.trimEnd(), quote].filter(Boolean).join("\n");
+      if (draft.length <= facts.maxLength) {
+        facts.value = draft;
+        body.append(hint("Your message is in the draft below. Edit it before saving or cancel to leave memory unchanged."));
+      } else {
+        body.append(hint("This message won’t fit in the remaining space. Copy a shorter excerpt into Facts and decisions."));
+      }
+    }
+    if (local && thread && !quote) {
       body.append(recap, summary);
       if (quietChat) {
         const opt = el("input", {type:"checkbox", on:{change:() => {
@@ -138,8 +153,7 @@ export function openNotebook({ agent, name, thread, local, current, saved, quiet
         if (cached) show(cached);
       }
     }
-    body.append(hint("Saved notes can go to this assistant’s model in future chats. Clear a field and save to forget its contents."),
-      field("Preferences", preferences), field("Facts and decisions", facts));
+    body.append(field("Preferences", preferences), field("Facts and decisions", facts));
     footer.append(save);
   });
 }

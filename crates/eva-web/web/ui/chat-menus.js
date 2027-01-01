@@ -86,10 +86,12 @@ export function wireChatMenus(host) {
     const inChat = host.inChat();
     const same = agent === host.dot() && id === host.thread();
     const here = inChat && same;
+    const notebook = here && host.notebook();
     const ref = { kind: "chat", agent, id, title }, pinned = host.pinned(id), busy = host.busy();
     return { name: "Options for " + title, detail: "Session ID " + id, items: [
       !here && { label: "Open", mark: "forward", run: () => host.open(agent, id) },
       inChat && { label: "Open beside", mark: "inspect", run: () => host.beside({ agent, id, title }) },
+      notebook && { label: "Bot memory…", mark: "edit", run: notebook },
       "-",
       ...referItems(ref, !same),
       inChat && host.localTask && { label: "New local agent…", mark: "agents", disabled: busy, run: () => host.localTask(ref) },
@@ -128,9 +130,11 @@ export function wireChatMenus(host) {
     const saved = Number.isInteger(message.id), mine = message.sender === "user";
     const picked = getSelection()?.containsNode(node, true) ? getSelection().toString().trim() : "";
     const bubble = node.querySelector(".chat-bubble");
+    const remember = saved && mine && text && host.notebook(message);
     return { name: "Options for this message", items: [
       text && { label: picked ? "Copy selection" : "Copy", mark: "library", run: () => copy(picked || text, "Message copied.") },
       text && { label: picked ? "Quote selection" : "Quote", mark: "chat", run: () => host.quote(picked || text) },
+      remember && { label: "Remember this message…", mark: "edit", run: remember },
       text && { label: "Select text", run: () => {
         node.classList.add("is-selecting");
         getSelection().selectAllChildren(bubble);

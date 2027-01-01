@@ -3,8 +3,22 @@
 (() => {
   const real = window.fetch;
   window.botWrites = [];
+  window.noteReads = [];
+  window.noteSaves = [];
+  const notes = new Map();
   window.fetch = async (input, init = {}) => {
     const path = new URL(input.url || input, location.href).pathname;
+    const bot = path.match(/^\/api\/agents\/(scout|eva)\/memory$/)?.[1];
+    if (bot && init.method === "POST") {
+      window.noteReads.push(bot);
+      return Response.json({ revision: 3, memory: notes.get(bot) || { preferences: "", facts: bot === "scout" ? "Check the build before lunch." : "Use short summaries." } });
+    }
+    if (bot && init.method === "PUT") {
+      const change = JSON.parse(init.body);
+      window.noteSaves.push({ bot, ...change });
+      notes.set(bot, change);
+      return Response.json({ok:true});
+    }
     if ((init.method || "GET") !== "GET") {
       if (path.startsWith("/api/agents/") || path.startsWith("/api/dots/") || path === "/api/agents") window.botWrites.push(path);
     } else if (path.startsWith("/api/asking-off") && innerWidth < 600) {
