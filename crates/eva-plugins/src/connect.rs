@@ -6,6 +6,7 @@
 
 pub mod found;
 mod link;
+pub use link::offers_full_access;
 mod page;
 mod refusal;
 mod server;

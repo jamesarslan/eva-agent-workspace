@@ -124,6 +124,8 @@ pub struct CreatePluginAccountInput {
     /// Only the owner's explicit Install & connect action requests a download.
     #[serde(default)]
     pub install_adapter: bool,
+    #[serde(default)]
+    pub full_access: bool,
     /// Adding several at once never writes into an existing account.
     #[serde(default)]
     pub first_connection: bool,
@@ -313,6 +315,11 @@ pub fn create_plugin_account_in_dir(
     input: CreatePluginAccountInput,
 ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
     let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    if input.full_access && (input.first_connection || !eva_plugins::connect::offers_full_access(input.service.trim())
+        || !matches!(input.enabled_harnesses.as_deref(), Some([id]) if id == "eva"))
+    {
+        return Err(eva_local::LocalError::BadRequest("Choose a new Eva Native app first.".into()));
+    }
     if input.first_connection {
         if !matches!(
             input.service.as_str(),
@@ -346,7 +353,9 @@ pub fn create_plugin_account_in_dir(
         }
         saved
     };
-    store.open_connection(&created.id).map_err(map_plugin_err)?;
+    if input.first_connection || input.enabled_harnesses.as_ref().is_none_or(|h| !h.is_empty()) {
+        store.open_new_connection(&created.id, input.full_access).map_err(map_plugin_err)?;
+    }
     if let Some(harnesses) = &input.enabled_harnesses {
         apply_harnesses(&store, &created.id, harnesses)?;
     }
@@ -1867,6 +1876,7 @@ async fn api_plugins(
                 account.eva_allowed_by_config = Some(policy.allows_account(&account.id));
             }
             let mut body = json!(report);
+            body["new_app_full_access"] = json!(s.cfg.server.new_app_full_access);
             if !desktop.is_null() {
                 body["desktop"] = desktop;
             }
@@ -1890,8 +1900,12 @@ async fn api_plugin_account_create(
         return e;
     }
     match tokio::task::spawn_blocking(move || {
+        let full = body.full_access;
+        if full && !s.cfg.server.new_app_full_access {
+            return Err(eva_local::LocalError::BadRequest("App permissions changed. Open Connectors again.".into()));
+        }
         let account = s.provider.create_plugin_account(body)?;
-        if let Some(db) = s.db.as_ref().filter(|_| account.enabled_harnesses.iter().any(|id| id == "eva")) {
+        if let Some(db) = s.db.as_ref().filter(|_| !full && account.enabled_harnesses.iter().any(|id| id == "eva")) {
             plugin_connect::give_to_all(&s, db, &account.id);
         }
         Ok(account)

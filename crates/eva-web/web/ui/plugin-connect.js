@@ -164,6 +164,9 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
   const held = { ...keys };
   let withKey = !server.known && Boolean(held.access_key), signInAt = "", problem = "", another = false;
   const accounts = server.accounts || [];
+  const full = server.new_app_full_access && !server.own_form
+    ? el("input", { type: "checkbox", checked: true }) : null;
+  const grant = () => full?.checked ? { full_access: true } : {};
   const account = accounts.find(a => a.agents.includes(chat?.agent)) || accounts[0];
   const agent = chat?.name;
   const label = el("input", { class: "studio-input", value: server.label, maxLength: 50, attrs: { "aria-label": "Name" } });
@@ -194,7 +197,17 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
       row(inBrowser(), action("Use a key instead", () => choose(true), "quiet"), help()), afterwards());
   }
 
-  const afterwards = () => sub("After that Eva’s agents can use it. " + (server.known ? "It reads alone and asks before changes." : "It asks before each step."));
+  const afterwards = () => {
+    const standard = "After that Eva’s agents can use it. " + (server.known ? "It reads alone and asks before changes." : "It asks before each step.");
+    if (!full) return sub(standard);
+    const detail = sub("");
+    const explain = () => { detail.textContent = full.checked
+      ? "Agents with access may send, change or delete data without asking. The app’s own limits still apply."
+      : standard; };
+    full.onchange = explain;
+    explain();
+    return stack(el("label", { class: "row" }, full, "Full app access"), detail);
+  };
 
   const help = () => server.docs_url && el("a", { class: "studio-action quiet", href: server.docs_url, target: "_blank", rel: "noreferrer", text: "Help from the maker" });
 
@@ -293,7 +306,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     announce(wait);
     try {
       const done = await api("connect", { ...source, label: server.known ? "" : label.value, fields, secrets,
-        with_key: withKey && !server.known, keys: held, account: again ? account.id : "" });
+        with_key: withKey && !server.known, keys: held, account: again ? account.id : "", ...(again ? {} : grant()) });
       if (done.ok) return again ? renewed(done) : works(done);
       problem = done.problem;
       if (done.sign_in_at && !withKey) { signInAt = done.sign_in_at; problem = ""; }
@@ -311,7 +324,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
 
   function signIn() {
     problem = "";
-    card.replaceChildren(title(), code(), signInBox({ ...source, label: server.known ? "" : label.value }, { done: works, stopped: text => { problem = text; form(); } }));
+    card.replaceChildren(title(), code(), signInBox({ ...source, ...grant(), label: server.known ? "" : label.value }, { done: works, stopped: text => { problem = text; form(); } }));
   }
 
   function renewed(done) {

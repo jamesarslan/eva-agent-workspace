@@ -823,6 +823,9 @@ pub struct ServerConfig {
     /// Optional Cloudflare Access owner who can use the dashboard without entering Eva's token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_access: Option<crate::work_access::Owner>,
+    /// Preselect the disclosed full app permission on new, interactive connections.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_app_full_access: bool,
     /// v0.9.0: route clearly single-source read-only questions to one fast per-source sub-agent.
     /// Off by default: measured 28-140 s against ~65 s for the heavier lane, with thinner answers.
     #[serde(default)]
@@ -2116,6 +2119,7 @@ impl Default for ServerConfig {
             work_access: None,
             chat_access: None,
             browser_access: None,
+            new_app_full_access: false,
             fast_single_source: false,
             local_socket: true,
             public_url: String::new(),
@@ -2651,6 +2655,7 @@ const SERVER_KEYS: &[&str] = &[
     "work_access",
     "chat_access",
     "browser_access",
+    "new_app_full_access",
     "fast_single_source",
     "local_socket",
     "public_url",

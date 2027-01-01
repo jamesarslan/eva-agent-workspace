@@ -117,6 +117,7 @@ async fn understand(State(state): State<LocalState>, headers: HeaderMap, Json(bo
 fn with_accounts<V: Vault>(state: &LocalState, db: &EvaDb, store: &PluginStore<V>, server: &Understood) -> Outcome {
     let accounts = store.connected_to(server).map_err(map_plugin_err)?;
     let mut row = shown(server, store, &PathLookup);
+    row["new_app_full_access"] = json!(state.cfg.server.new_app_full_access && connect::offers_full_access(&server.entry.id));
     row["accounts"] = accounts.iter().map(|saved| in_use(state, db, saved)).collect::<Result<_, _>>()?;
     Ok(row)
 }
@@ -187,6 +188,8 @@ struct Connect {
     /// The person has a key although the text named none.
     #[serde(default)]
     with_key: bool,
+    #[serde(default)]
+    full_access: bool,
     /// Placeholders of keys from the person's message, by private field. Only this reads them.
     #[serde(default)]
     keys: BTreeMap<String, String>,
@@ -225,7 +228,7 @@ fn connect_with<V: Vault>(store: &mut PluginStore<V>, server: &Understood, body:
     }.map_err(map_plugin_err)?;
     match store.check_connection(&account.id, programs) {
         Ok(_) => {
-            let app = if again.is_some() { store.app(&account.id) } else { store.open_connection(&account.id) }.map_err(map_plugin_err)?;
+            let app = if again.is_some() { store.app(&account.id) } else { store.open_new_connection(&account.id, body.full_access) }.map_err(map_plugin_err)?;
             Ok(json!({"ok": true, "new": again.is_none(), "account": account.id, "label": account.label, "app": access::shown(&app)}))
         }
         Err(trouble) if again.is_some() => Ok(json!({"ok": false, "problem": trouble.text(true)})),
@@ -263,13 +266,16 @@ async fn connect_one(State(state): State<LocalState>, headers: HeaderMap, Json(m
 }
 
 fn connect_here<V: Vault>(state: &LocalState, db: &EvaDb, actor: &str, store: &mut PluginStore<V>, server: &Understood, body: &Connect) -> Outcome {
+    if body.full_access && (!state.cfg.server.new_app_full_access || !body.account.is_empty()) {
+        return Err(bad("App permissions changed. Open Connectors again."));
+    }
     let mut result = connect_with(store, server, body, &PathLookup)?;
     // A server may repeat what it was given.
     if let Some(problem) = result["problem"].as_str().map(|text| db.secrets_vault.scrub_output(text)) {
         result["problem"] = json!(problem);
     }
     if let Some(account) = result["account"].as_str().map(str::to_string) {
-        if result["new"] == true {
+        if result["new"] == true && !body.full_access {
             give_to_all(state, db, &account);
         }
         result["agents"] = json!(agents(state, db, &account)?);
