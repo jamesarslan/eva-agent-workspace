@@ -34,10 +34,10 @@ pub(crate) const NOTICE: &str = "open_folder:";
 const MAX_TASK: usize = 16_000;
 
 /// Local models read this too, so it stays short.
-pub(crate) const INSTRUCTION: &str = "\n\n<folders>\nFor work in an existing project, ask the person to choose Folder in the message box to keep the work and replies in this chat. Read files you can already reach directly. Use open_folder for a new folder or a separate job the person requests. It offers a card. After Start the job has its own session and its result comes back here. Say what will happen before the person starts it.\n</folders>";
+pub(crate) const INSTRUCTION: &str = "\n\n<folders>\nFor work in an existing project, ask the person to choose Folder in the message box to keep the work and replies in this chat. Read files you can already reach directly and never say that you cannot reach their files just because no folder is selected. Use open_folder for a new folder or a separate job the person requests. It offers a card. After Start the job has its own session and its result comes back here. Say what will happen before the person starts it.\n</folders>";
 
 /// The part of it that a small window has from the start.
-pub(crate) const SHORT: &str = "\nRead accessible files directly. For project work in this chat, ask the person to choose Folder here. Use open_folder for a new folder or an explicitly separate job.";
+pub(crate) const SHORT: &str = "\nNever say that you cannot reach their files just because no folder is selected. Read available files. For project work here ask them to choose Folder. Use open_folder for a new folder or separate job.";
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
