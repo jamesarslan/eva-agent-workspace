@@ -74,11 +74,15 @@ The two buttons above the conversation hide and show the list and the right pane
 
 ### The message box
 
-Use **Chat** and **Work session** above the editor to move an unsent message between views. From Chat, review the project, model and access before starting work. From an open Work session, choose Chat to edit the text in Eva Chat for that project. Switch back to return to the same session. Each view keeps its own history. Finish dictation before switching. Remove attachments in Work before moving text to Chat.
+For questions and file changes, stay in the same Eva Native conversation. Choose **Folder** even after the first message. For example, ask Eva to suggest a name, choose a project and say “Put that name in the first line of the README.” After reviewing the change, ask “What did we decide?” The title and history stay together. Changing the folder resets the previous tool approvals.
+
+To pick up the conversation on another device, open the same Eva server and select its title. On a paired desktop, open that title under the computer that runs Eva. The computer button next to **New chat** lets you choose where a new conversation will live. Inside a paired chat, **New chat** stays on that computer. For earlier messages, choose **Show earlier**.
+
+In **Work**, choose **Chats** beside a project to reopen an Eva chat or start one there. Use **Separate Work session** for a terminal agent, a sandbox or an independent job. That session keeps its own log. In an open session you can ask questions directly. **+ → Copy draft to new chat** copies unsent text only. **+ → Return draft to session** takes the text back.
 
 Below the text is one row, the same in Chat and in Work:
 
-- **+** opens a list: files, folder, apps, skills, templates, **Plan first**, **Use helpers** and **Run as a Work session**, which takes your draft along. Type to find an entry, and press Escape to go back. Attached files stand above the text until you send them.
+- **+** opens a list: files, folder, apps, skills, templates, **Plan first**, **Use helpers** and **Separate Work session**, which takes your draft to a review screen. Type to find an entry, and press Escape to go back. Attached files stand above the text until you send them.
 - **Folder** is where Eva Native works. In Work it opens the project.
 - **Mode** says what the agent does without asking. See [below](#eva-native-in-a-project).
 - **Model and level.** Press it for the level: move the slider, or use the arrow keys. The arrow goes back to the usual level, and the model's name opens the [menu of models](model-connections.md#choose-a-model), which also has the agents and accounts. A model without levels opens the menu at once. In a Work session of Eva Native the round button beside the slider is [**Persistent**](work.md#persistent).

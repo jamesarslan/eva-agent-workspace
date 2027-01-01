@@ -4,10 +4,10 @@ A Work session runs on the computer hosting Eva. Eva starts the tool (Oh-My-Pi b
 
 ## Chat, Work and Build
 
-Eva has three spaces. They do different jobs.
+For a question followed by a change, use one [project chat](web.md#the-message-box). Choose **Chats** beside a project to see its Eva conversations.
 
-- **Chat** is everyday conversation, one answer at a time. A chat works in the agent's own folder inside Eva's data folder, unless you put the chat in a [project](projects.md).
-- **Work** (`#/work`, `eva work`) is a coding tool that keeps running in a project folder. You talk to it, it reads and changes files and runs commands, and it asks you when it needs you. One project can have several sessions.
+- **Chat** keeps the discussion and work together. Choose a [project](projects.md) in the message box to let Eva Native use its files and commands. The shield controls approvals. **Plan first** keeps the next steps read-only until you change the mode.
+- **Separate Work session** (`#/work`, `eva work`) starts a coding tool that keeps running in a project folder. You talk to it, it reads and changes files and runs commands, and it asks you when it needs you. One project can have several sessions.
 - **Build** (`#/factories`) runs repeatable factory runs: a task goes through fixed steps, and checks prove the result before anything is kept.
 
 When you bring a draft from Chat, Work keeps the project fixed. Switching between Eva Native and OMP keeps the same shared account. Eva Native shows it as a model preset and OMP shows it under **Account**. If the agent cannot use it, choose a compatible agent or another account.

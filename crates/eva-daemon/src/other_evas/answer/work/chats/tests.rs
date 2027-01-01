@@ -27,6 +27,7 @@ impl There {
 
     async fn say_at(&self, n: u8, agent: &str, id: Option<&str>, project: Option<&str>, text: &str) -> Result<Started, No> {
         let ask = Work::ChatSay {
+            plan: false, seen_after: None, seen_project: None,
             model: None,
             ticket: ticket(n),
             agent: agent.into(),
@@ -48,7 +49,7 @@ impl There {
     }
 
     async fn chat(&self, id: &str, after: u64, wait: u32) -> News {
-        match self.work(Work::ChatRead { agent: "eva".into(), id: id.into(), after, wait, seen: None, before: None }).await.unwrap() {
+        match self.work(Work::ChatRead { with_project: false, agent: "eva".into(), id: id.into(), after, wait, seen: None, before: None }).await.unwrap() {
             Done::News(news) => news,
             other => panic!("{other:?}"),
         }
@@ -97,6 +98,7 @@ async fn remote_model_and_effort_are_resolved_by_the_computer_answering_the_chat
     assert_eq!(row.default_effort, "high");
     let pick = Choice { key: row.id.clone(), effort: "high".into(), reviewed: None };
     let ask = |id: Option<&str>, choice| Work::ChatSay {
+        plan: false, seen_after: None, seen_project: None,
         agent: "eva".into(), ticket: ticket(if id.is_some() { 13 } else { 12 }), id: id.map(Into::into),
         text: "Hello.".into(), project: None, model: Some(choice),
     };
@@ -265,7 +267,7 @@ async fn a_chat_that_the_owner_put_away_or_hides_is_not_there() {
     assert_eq!(there.list(None, 0).await.rows.len(), 1);
     there.st.db.open_conn().unwrap().execute("UPDATE projects SET shown=0", []).unwrap();
     assert!(there.list(None, 0).await.rows.is_empty());
-    let ask = Work::ChatRead { agent: "eva".into(), id: chat.clone(), after: 0, wait: 0, seen: None, before: None };
+    let ask = Work::ChatRead { with_project: false, agent: "eva".into(), id: chat.clone(), after: 0, wait: 0, seen: None, before: None };
     assert_eq!(there.work(ask).await, Err(No::Gone));
     assert_eq!(there.say_in(2, Some(&chat), "Again.").await, Err(No::Gone));
     // The same chat of another agent.
@@ -290,6 +292,7 @@ async fn the_end_of_an_answer_is_heard_and_the_answer_comes_once() {
     let from = there.say_in(1, None, "Say hello.").await.unwrap();
     let end = there.answered(&from).await;
     let read = |seen: Option<&str>, wait| Work::ChatRead {
+        with_project: false,
         agent: "eva".into(), id: from.session.clone(), after: end.number, wait, seen: seen.map(Into::into), before: None,
     };
     let begun = std::time::Instant::now();
@@ -323,7 +326,7 @@ async fn the_older_messages_of_a_long_chat_come_when_they_are_asked_for() {
     let (mut all, mut before, mut earlier) = (first.events, 0, true);
     while earlier {
         before = all[0].number.min(before.max(all[0].number));
-        let ask = Work::ChatRead { agent: "eva".into(), id: chat.clone(), after: 0, wait: 0, seen: None, before: Some(before) };
+        let ask = Work::ChatRead { with_project: false, agent: "eva".into(), id: chat.clone(), after: 0, wait: 0, seen: None, before: Some(before) };
         let Ok(Done::News(news)) = there.work(ask).await else { panic!() };
         assert!(!news.events.is_empty());
         earlier = news.earlier;
@@ -350,10 +353,10 @@ async fn an_agent_that_never_asks_here_asks_for_a_message_from_another_computer(
     let grant = eva_approvals::scoped_grant("write_file", &args, &step, &folder, &[]).unwrap();
     let key = crate::harness_chat::scoped_allow_key(eva_worklevel::WorkLevel::Safe, eva_approvals::Mode::Strict, &grant);
     there.st.db.add_chat_session_allow("forge", &chat, &key, &grant.label()).unwrap();
-    let say = Work::ChatSay { model: None, ticket: ticket(1), agent: "forge".into(), id: Some(chat.clone()), text: "Write the notes.".into(), project: None };
+    let say = Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: ticket(1), agent: "forge".into(), id: Some(chat.clone()), text: "Write the notes.".into(), project: None };
     let Ok(Done::Started(_)) = there.work(say).await else { panic!() };
     for _ in 0..40 {
-        let ask = Work::ChatRead { agent: "forge".into(), id: chat.clone(), after: 0, wait: 1, seen: None, before: None };
+        let ask = Work::ChatRead { with_project: false, agent: "forge".into(), id: chat.clone(), after: 0, wait: 1, seen: None, before: None };
         let Ok(Done::News(news)) = there.work(ask).await else { panic!() };
         assert!(!news.events.iter().any(|e| e.kind == EventKind::Answer), "it was done without a question: {news:?}");
         if let Some(step) = news.waiting.first() {
@@ -402,7 +405,129 @@ async fn a_new_chat_without_a_chosen_project_does_not_silently_use_the_agents_de
     there.answered(&started).await;
     let prompt = there.asked.lock().unwrap()[0].to_string();
     assert!(!prompt.contains("Build or Autonomous"), "prompt mentions modes that do not exist: {prompt}");
-    assert!(prompt.contains("start a new chat there and choose a project"), "{prompt}");
+    assert!(prompt.contains("choose a project in this conversation"), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_answer_reloads_the_paired_conversation() {
+    let there = there(vec![sse_text("Blue.")]);
+    let first = there.say_in(1, None, "Pick a colour.").await.unwrap();
+    let old = there.answered(&first).await;
+    let id = &first.session;
+    let db = &there.st.db;
+    db.open_conn().unwrap().execute("DELETE FROM messages WHERE thread_id=?1 AND sender='assistant'", [id]).unwrap();
+    db.append_message_in_thread("eva", id, "assistant", "", "Green.").unwrap();
+    let reset = there.chat(id, old.number, 0).await;
+    assert_eq!(reset.number, 0);
+    assert!(reset.events.is_empty());
+    let latest = there.chat(id, 0, 0).await;
+    assert!(latest.number > old.number);
+    assert!(latest.events.iter().any(|e| e.text == "Green."));
+    assert!(!latest.events.iter().any(|e| e.text == "Blue."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_attach_keeps_the_same_history_and_asks_before_the_first_edit() {
+    let write = sse_tool_call("one", "write_file", &json!({"path":"note.txt", "content":"Blue"}).to_string());
+    let there = there(vec![sse_text("Blue."), write, sse_text("Done.")]);
+    crate::approvals_exec::init_schema(&there.st.db).unwrap();
+    let start = there.say_in(1, None, "Pick a colour.").await.unwrap();
+    let old = there.answered(&start).await;
+    assert!(json!(old).get("project").is_none());
+    let id = &start.session;
+    let read = |seen: Option<String>| Work::ChatRead {
+        agent: "eva".into(), id: id.clone(), after: old.number, wait: 0, seen, before: None, with_project: true,
+    };
+    let Done::News(before) = there.work(read(None)).await.unwrap() else { panic!() };
+    assert_eq!(before.project.as_deref(), Some(""));
+    assert!(before.plan && !before.changes);
+    let attach = Work::ChatAttach { agent: "eva".into(), id: id.clone(), project: there.project.clone(), after: old.number };
+    let result = received(there.st.clone(), json!(attach), false).await;
+    assert_eq!(result, json!({"ok":true, "answer":{}}));
+    let Done::News(now) = there.work(read(Some(before.mark.clone()))).await.unwrap() else { panic!() };
+    assert_eq!(now.project.as_ref(), Some(&there.project));
+    assert!(now.plan && now.changes);
+    assert_ne!(before.mark, now.mark);
+    assert_eq!(old.number, now.number);
+    assert!(now.events.is_empty());
+    assert_eq!(there.work(attach).await, Err(No::Busy));
+    let say = |n, seen_project, seen_after| Work::ChatSay {
+        plan: false, seen_after: Some(seen_after),
+        agent: "eva".into(), ticket: ticket(n), id: Some(id.clone()), text: "Write it down.".into(), project: None, seen_project, model: None,
+    };
+    assert_eq!(there.work(say(2, before.project, before.number)).await, Err(No::Busy));
+    assert_eq!(there.work(say(3, now.project.clone(), now.number - 1)).await, Err(No::Busy));
+    let Done::Started(next) = there.work(say(4, now.project, now.number)).await.unwrap() else { panic!() };
+    assert_eq!(next.session, *id);
+    let pending = there.answered(&next).await;
+    assert_eq!(pending.state, State::NeedsYou, "{pending:?}");
+    let step = &pending.waiting[0];
+    assert!(step.approval && step.folder.contains("demo-repo"));
+    let file = there.home.join("demo-repo/note.txt");
+    assert!(!file.exists());
+    there.reply(id, &step.request, "allow").await.unwrap();
+    assert_eq!(there.answered(&next).await.state, State::Idle);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "Blue");
+    assert_eq!(there.list(None, 0).await.rows.len(), 1);
+    let history = there.chat(id, 0, 0).await;
+    assert!(history.events.starts_with(&old.events));
+    let prompt = there.asked.lock().unwrap()[1].to_string();
+    assert!(prompt.contains("Pick a colour.") && prompt.contains("Blue."), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_attach_plan_turn_reads_the_project_without_write_tools_or_an_approval() {
+    let there = there(vec![
+        sse_tool_call("inspect", "read_file", r#"{"path":"note.txt"}"#),
+        sse_tool_call("change", "write_file", r#"{"path":"change.txt","content":"No"}"#),
+        sse_text("The notes say blue."),
+    ]);
+    crate::approvals_exec::init_schema(&there.st.db).unwrap();
+    let folder = there.home.join("demo-repo");
+    std::fs::write(folder.join("note.txt"), "A blue folder").unwrap();
+    let ask = Work::ChatSay {
+        plan: true, agent: "eva".into(), ticket: ticket(1), id: None, project: Some(there.project.clone()),
+        seen_after: None, seen_project: None, model: None, text: "Read note.txt and plan a change.".into(),
+    };
+    let Done::Started(started) = there.work(ask).await.unwrap() else { panic!() };
+    let end = there.answered(&started).await;
+    assert_eq!(end.state, State::Idle, "{end:?}");
+    let calls = there.asked.lock().unwrap();
+    let tools: Vec<_> = calls[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+    assert!(tools.contains(&"read_file") && calls[1].to_string().contains("A blue folder"), "{tools:?}");
+    for denied in ["write_file", "edit_file", "run_command", "open_folder", "start_workbench_run"] {
+        assert!(!tools.contains(&denied), "{tools:?}");
+    }
+    assert!(!folder.join("change.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_attach_rejects_stale_active_hidden_and_competing_requests() {
+    let there = there(vec![sse_text("Blue.")]);
+    let start = there.say_in(1, None, "Pick a colour.").await.unwrap();
+    let id = &start.session;
+    let last = there.answered(&start).await.number;
+    let ask = |agent: &str, after| Work::ChatAttach {
+        agent: agent.into(), id: id.clone(), project: there.project.clone(), after,
+    };
+    let attach = ask("eva", last);
+    assert_eq!(there.work_as("local-agent", attach.clone()).await, Err(No::Failed));
+    assert_eq!(there.work(ask("other", last)).await, Err(No::Gone));
+    assert_eq!(there.work(ask("eva", last - 1)).await, Err(No::Busy));
+    let db = &there.st.db;
+    let conn = db.open_conn().unwrap();
+    conn.execute("UPDATE projects SET shown=0", []).unwrap();
+    assert_eq!(there.work(attach.clone()).await, Err(No::Gone));
+    conn.execute("UPDATE projects SET shown=1", []).unwrap();
+    conn.execute("UPDATE messages SET turn_outcome='running' WHERE sender='user'", []).unwrap();
+    assert_eq!(there.work(attach.clone()).await, Err(No::Busy));
+    conn.execute("UPDATE messages SET turn_outcome='done' WHERE sender='user'", []).unwrap();
+    db.archive_thread("eva", id, true).unwrap();
+    assert_eq!(there.work(attach.clone()).await, Err(No::Gone));
+    db.archive_thread("eva", id, false).unwrap();
+    assert_eq!(db.get_thread(id).unwrap().unwrap().project_id, None);
+    let (a, b) = tokio::join!(there.work(attach.clone()), there.work(attach));
+    assert!(matches!((a, b), (Ok(_), Err(No::Busy)) | (Err(No::Busy), Ok(_))));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

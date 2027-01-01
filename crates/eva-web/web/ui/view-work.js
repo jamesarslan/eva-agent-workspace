@@ -4,7 +4,7 @@ import { workPluginLaunch, workPluginPicker, workPluginTool } from "./work-plugi
 import { keptImages, ompSession, planCard, workSkillPicker } from "./work-omp.js";
 import { draftHere, keepMessage, keptMessage, onResume, openDraft, restoreScroll, takeDraft } from "./drafts.js";
 import { handoff, relayCard } from "./watch-sources.js";
-import { boxIsOpen, conversationSwitch } from "./message-box.js";
+import { boxIsOpen } from "./message-box.js";
 import { chatModes, lastChosenMode, rememberMode, toWorkTrust } from "./box-mode.js";
 import { filesWent, goodFiles, sendWithSession, sentFiles, workFiles } from "./chat-attachments.js";
 import { takeFiles } from "./file-drop.js";
@@ -1311,6 +1311,11 @@ function buildProjectRow(project, sessions, filterId) {
       el(
         "div",
         { class: "work-project-actions" },
+        !project.sandbox_enabled && state.ctx.conversations && el("button", {
+          class: "btn sm project-conversations", type: "button", title: "Continue a conversation or start one here",
+          attrs: { "data-project-chat": project.id, "aria-label": "Chats in " + project.name, "aria-haspopup": "dialog" },
+          on: { click: () => state.ctx.conversations(project) },
+        }, icon("chat"), "Chats"),
         el("button", {
           class: "btn sm quiet work-options",
           type: "button",
@@ -1336,7 +1341,7 @@ function buildProjectCard(project, sessions, filterId, showRecent) {
   state.hubSlots.updateHeaders.push(() => {
     const active = document.activeElement;
     const row = card.firstElementChild;
-    const key = row.contains(active) && ["data-work-launcher", "data-work-start", "data-project-options", "href"]
+    const key = row.contains(active) && ["data-project-chat", "data-work-launcher", "data-work-start", "data-project-options", "href"]
       .find(name => active.hasAttribute(name));
     const next = buildProjectRow(project, sessions, filterId);
     row.replaceWith(next);
@@ -1545,7 +1550,7 @@ function renderHubProjects() {
   const previewFocus = slots.inspection.contains(document.activeElement) && document.activeElement.getAttribute("href");
   const focused = slots.groupsSlot.contains(document.activeElement) && !previewFocus ? document.activeElement : null;
   const keep = focused && ["data-preview-session", "data-session-id", "data-work-start", "data-work-launcher",
-    "data-project-options", "data-history-for", "href"].find((k) => focused.hasAttribute(k));
+    "data-project-chat", "data-project-options", "data-history-for", "href"].find((k) => focused.hasAttribute(k));
   slots.visible = [];
   slots.updateHeaders = [];
   slots.history = [];
@@ -3593,8 +3598,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           el("div", { class: "work-task-heading" },
             el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
               "Task", el("span", { class: "work-task-optional", text: "Optional" })),
-            state.ctx.workChat && conversationSwitch("work-launch-switch", true, switchToChat,
-              choice?.fromChat ? "Return this text to the original chat" : "Continue this text in Eva Chat for this project"),
+            state.ctx.workChat && el("button", { id: "work-launch-switch", type: "button", class: "btn sm quiet",
+              text: choice?.fromChat ? "Return draft to chat" : "Use draft in new chat", on: { click: switchToChat } }),
           ),
           files.row,
           voiceLine("work-launch-voice"),
@@ -4127,6 +4132,14 @@ function mountSessionShell(host) {
     if (latestBtn.hidden) scrollToBottom();
   } });
   const box = workBox({ input: composerInput, access, omp,
+    copyDraft: state.ctx.workChat && (() => {
+      const session = state.session;
+      if (!session?.project_id || session.id !== state.sessionId || state.composerBusy) return;
+      const problem = voiceListens("work-voice") ? "Finish dictation before changing views."
+        : files.list().length ? "Remove attachments before moving this text to Chat."
+        : state.ctx.workChat(session.project_id, composerInput.value, session.id);
+      if (problem !== true) { state.composerError = problem; syncComposerButtons(); }
+    }),
     files: () => ({ why: noFilesHere(), pick: noFilesHere() ? null : state.session?.harness === "omp" ? omp.addImages() : files.chooser.choose }),
     send: (mode) => handleComposerSubmit(mode || composerMode()), stop: () => handleInterruptSession(),
     voice: { draft: () => state.sessionId, late: keepSpoken, changed: () => syncComposerButtons(),
@@ -4190,14 +4203,6 @@ function mountSessionShell(host) {
     omp.row,
     files.row,
     files.chooser,
-    state.ctx.workChat && conversationSwitch("work-session-switch", true, () => {
-      const session = state.session;
-      if (!session?.project_id || session.id !== state.sessionId || state.composerBusy) return;
-      const problem = voiceListens("work-voice") ? "Finish dictation before changing views."
-        : files.list().length ? "Remove attachments before moving this text to Chat."
-        : state.ctx.workChat(session.project_id, composerInput.value, session.id);
-      if (problem !== true) { state.composerError = problem; syncComposerButtons(); }
-    }, "Continue this text in Eva Chat for this project"),
     voiceLine("work-voice"),
     templateCommand(composerInput, "Work"),
     box.row,

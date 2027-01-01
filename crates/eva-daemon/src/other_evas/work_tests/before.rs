@@ -186,6 +186,7 @@ async fn chat_place_stays_compatible_with_0_27_0_in_both_directions() {
     let err = computers.work(&m, &Work::ChatPlaces { agent: "eva".into(), model: None }, "local-owner").await.unwrap_err();
     assert_eq!(err.code, "too_old");
     let with_place = Work::ChatSay {
+        plan: false, seen_after: None, seen_project: None,
         model: None,
         ticket: ticket(2),
         agent: "eva".into(),
@@ -195,10 +196,14 @@ async fn chat_place_stays_compatible_with_0_27_0_in_both_directions() {
     };
     let err = computers.work(&m, &with_place, "local-owner").await.unwrap_err();
     assert_eq!(err.code, "too_old");
+    let attach = Work::ChatAttach { agent: "eva".into(), id: "c1".into(), project: "p1".into(), after: 1 };
+    let err = computers.work(&m, &attach, "local-owner").await.unwrap_err();
+    assert_eq!(err.code, "too_old");
     assert!(fake.requests.lock().unwrap().is_empty(), "never sent to 0.27.0");
 
     fake.answers.lock().unwrap().push_back(Ok(json!({"ok": true, "answer": {"session": "c1", "number": 0}})));
     let without_place = Work::ChatSay {
+        plan: false, seen_after: None, seen_project: None,
         model: None,
         ticket: ticket(3),
         agent: "eva".into(),
@@ -208,7 +213,7 @@ async fn chat_place_stays_compatible_with_0_27_0_in_both_directions() {
     };
     computers.work(&m, &without_place, "local-owner").await.unwrap();
     let sent = fake.requests.lock().unwrap().pop().unwrap();
-    assert!(sent.get("project").is_none() && sent.get("model").is_none(), "0.27.0 refuses unknown fields: {sent}");
+    assert!(sent.get("project").is_none() && sent.get("seen_project").is_none() && sent.get("seen_after").is_none() && sent.get("plan").is_none() && sent.get("model").is_none(), "0.27.0 refuses unknown fields: {sent}");
     let mut with_model = without_place;
     let Work::ChatSay { model, .. } = &mut with_model else { unreachable!() };
     *model = Some(eva_machines::other_eva::work::models::Choice { key: ticket(4), effort: "high".into(), reviewed: None });

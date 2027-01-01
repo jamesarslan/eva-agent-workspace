@@ -106,7 +106,7 @@
     // A new chat that starts slowly takes nobody back.
     wait = hold("chat_say");
     location.hash = "#/there/a%40192.0.2.10";
-    await until(() => $(".there-kinds", pane()), "the form");
+    await until(() => $(".there-session-option", pane()), "the form");
     write("Start something");
     go().click();
     await until(() => wait.end, "it starts");

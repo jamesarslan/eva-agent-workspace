@@ -44,7 +44,7 @@ import { ownWords } from "./own-words.js";
 import { chatChangePlace, chatChangeTarget, isNativeChat, lastChange } from "./last-change.js";
 import { refreshMenu, writerName } from "./model-store.js";
 import { commandMenu, pageCommand } from "./chat-commands.js";
-import { boxRow, closeBox, conversationSwitch, listButton, roundButton } from "./message-box.js";
+import { boxRow, closeBox, listButton, roundButton } from "./message-box.js";
 import { modeButton } from "./box-mode.js";
 import { mentionMenu, mentionNodes, mentionRow } from "./chat-references.js";
 import { emptyChat, exampleQuestions, examplePicker, isMain } from "./chat-welcome.js";
@@ -3072,6 +3072,7 @@ export function renderChat(
     newDraft,
     creatingThread,
     messages,
+    onEarlier,
     approvals,
     activeTurnApprovalId = "",
     runsData,
@@ -3429,6 +3430,12 @@ export function renderChat(
       }
     }
 
+    if (onEarlier && msgList.length) {
+      thread.append(el("button", {
+        id: "chat-earlier", type: "button", class: "btn sm quiet", text: "Show earlier messages",
+        on: { click: onEarlier },
+      }));
+    }
     const recovering = msgList.some((m) => ["running", "checking"].includes(m.turn_outcome));
     const changePlace = !newDraft && isNativeChat(msgList)
       ? chatChangePlace(activeDot.id, activeThreadId === DEFAULT_THREAD_ID ? "" : activeThreadId)
@@ -3681,7 +3688,7 @@ export function renderChat(
   ];
   const projectButton = listButton({
     id: "chat-composer-project", kind: "is-project", icon: "folder", text: chosenProject?.name || "Folder", value: projectId, disabled: projectLocked,
-    name: "Folder: " + (chosenProject?.name || "none"), title: chosenProject?.folder || "Choose a folder",
+    name: "Folder: " + (chosenProject?.name || "none"), title: chosenProject?.folder || "Choose a folder to work in this chat",
     list: { label: "Folder", side: "trigger", entries: projectEntries },
   });
 
@@ -3871,9 +3878,14 @@ export function renderChat(
       disabled: Boolean(streaming || creatingThread), pick: () => onChangeChatMode(planFirst ? "chat" : "plan") },
     showHelpers && { id: "helpers", icon: "people", text: "Use helpers", line: "Eva can choose helpers automatically. Request them for this message. Helpers use extra model calls.", on: asksHelpers(), stay: true, pick: askHelpers },
     routeNames && { id: "backups", icon: "models", text: "Other models when needed", line: routeNames, on: !chatRoutes.paused, stay: true, disabled: locked, pick: toggleAgentRoutes },
-    !chatConnection && !movingProject && !ownCommand() && { id: "work", dom: "chat-open-work", icon: "work", text: "Run as a Work session",
+    returnToWork && !locked && { id: "back", dom: "chat-return-draft", icon: "work", text: "Return draft to session",
+      line: "Move just this text back to the original session.",
+      pick: () => voiceListens("chat-voice") ? announce("Finish dictation first.") : returnToWork(input.value) },
+    !chatConnection && !movingProject && !ownCommand() && { id: "work", dom: "chat-open-work", icon: "work", text: "Separate Work session",
+      line: "Start a separate history for a terminal agent or sandbox.",
       href: activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work",
       pick: () => {
+        if (voiceListens("chat-voice")) return announce("Finish dictation first.");
         if (onOpenChatWork && !locked && (workText() || files.length || activeProjectId)) onOpenChatWork(input.value, projectId);
         else window.location.hash = activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work";
       } },
@@ -3897,7 +3909,7 @@ export function renderChat(
     id: "chat-composer-mode", options: modes, value: !eva ? chatMode || "chat" : modes.length === 1 ? modes[0].id : policy, saved: eva && policy === "full", usual: eva && !chosen,
     watch: eva || asking?.isOff() ? asking : null, plan: planFirst, onPlan: () => onChangeChatMode("chat"),
     onPick: (id) => (eva ? onChangeAccess(id) : onChangeChatMode(id)),
-    note: eva ? streaming ? "Counts from the next step" : "" : selectedAgent.label + "’s own permission settings decide what it may do",
+    note: eva ? streaming ? "Counts from the next step" : chatProjectAccess && chosenProject && !fixedModes ? "File changes and commands stay in this chat." : "" : selectedAgent.label + "’s own permission settings decide what it may do",
     disabled: Boolean(creatingThread || (eva && !activeDot.capability)),
   });
   const modes = fixedModes || chatAccessOptions;
@@ -3995,15 +4007,6 @@ export function renderChat(
     // The welcome card already says that a model is missing, with the same link.
     || (missing && thread.querySelector?.("#chat-welcome")) ? null : buildNoModelBar(lanesData, lanesUnavailable, missing);
 
-  // Keep view navigation with the conversation. Only the editor needs to
-  // stay pinned when someone scrolls back through a long thread.
-  if (!locked && !chatConnection && onOpenChatWork) {
-    view.append(conversationSwitch("chat-work-switch", false, () => {
-      if (voiceListens("chat-voice")) return announce("Finish dictation before changing views.");
-      if (returnToWork) returnToWork(input.value);
-      else onOpenChatWork(input.value, projectId);
-    }, returnToWork ? "Return to your Work session with this text" : "Review this draft in Work"));
-  }
   view.append(
     el(
       "div",

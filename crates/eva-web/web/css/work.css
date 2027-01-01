@@ -338,7 +338,8 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
 .work-project-meta > :not(:last-child)::after { content: "·"; margin-inline-start: var(--space-3); color: var(--text-faint); }
 .work-git-meta { overflow-wrap: anywhere; min-width: 0; gap: var(--space-3); }
 .work-git-dirty { color: var(--warn-text); }
-.work-project-actions { gap: var(--space-3); }
+.work-project-actions { gap: var(--space-3); flex-wrap: wrap; }
+.work-hub .project-conversations { color: var(--accent); }
 
 .work-split { display: inline-flex; align-items: stretch; }
 .work-split .btn { min-height: 34px; background: var(--surface); }
@@ -491,6 +492,11 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
   .work-hub .work-project-heading { width: 100%; }
   .work-hub .work-project-meta { grid-row: 2; grid-column: 1 / -1; }
   .work-hub .work-project-actions { grid-row: 1; grid-column: 2; }
+  .work-hub .work-project-row:has(.project-conversations) .work-project-title-line { grid-column: 1 / -1; }
+  .work-hub .work-project-row:has(.project-conversations) .work-project-actions {
+    grid-row: 3; grid-column: 1 / -1; justify-content: flex-start;
+  }
+  .work-hub .project-conversations { margin-inline-end: auto; }
   .work-hub .work-session-row { padding-inline: var(--space-4) var(--space-2); }
 }
 @media (max-width: 369px) {

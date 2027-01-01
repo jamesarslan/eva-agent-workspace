@@ -164,7 +164,7 @@
     busy = false;
     $(".chat-turn-status button:not(:disabled)").click();
     await wait(() => transcript().includes("Detached result"), "failed to recover a late result");
-    check(posts.length === 2 && guards[1] === (routed ? "8" : null) &&
+    check(posts.length === 2 && guards[1] === "8" &&
       Boolean(posts[1].route) === routed, "recovery replayed the question or used the wrong guard");
     type("Fail");
     send().click();
@@ -203,7 +203,7 @@
     check(input().value === "Not saved", "lost unsaved question");
     send().click();
     await wait(() => posts.length === 5 && send() && !$("#chat-retry-note"), "unsaved retry failed");
-    check(guards[3] === (routed ? String(rows.length - 2) : null) &&
+    check(guards[3] === String(rows.length - 2) &&
       guards[4] === String(rows.length - 2), "wrong guard before or after early disconnect");
     type("Stop during retry");
     send().click();

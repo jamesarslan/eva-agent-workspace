@@ -12,7 +12,7 @@ import { icon } from "./components.js";
 import { withoutLinks } from "./chat-references.js";
 import { keepMessage, keptMessage, markMessage, markOf } from "./drafts.js";
 import { signed, stateOf } from "./hub.js";
-import { boxRow, roundButton } from "./message-box.js";
+import { boxRow, listButton, roundButton } from "./message-box.js";
 import { modelMenu } from "./model-menu.js";
 import { ask, can, evaAt, missing, pathOf, rowsOf, thereHref, view } from "./other-evas.js";
 import { action, chip, failure, field, loading, note, row, select, send, sub } from "./studio.js";
@@ -269,6 +269,7 @@ function peerModels(page, slot, context, position, paint) {
       const account = !program && menu.current && one.accounts.find(a => a.models.some(m => m.id === menu.current.key));
       if (account) one.current = { account: account.id, model: menu.current.key, effort: menu.current.effort };
       draw();
+      if (one.choice) context().changed?.();
       paint();
     }).catch(e => {
       if (!here(one)) return;
@@ -287,6 +288,9 @@ function peerModels(page, slot, context, position, paint) {
     },
     ready: () => !item?.choice || (item.accounts && !item.stale && (!item.review || item.reviewed === position())),
     selected: () => can(evaAt(there), "model_choice") ? item?.choice?.model : undefined,
+    native: () => item?.choice && item.accounts
+      ? item.accounts.find(a => a.id === item.choice.account)?.models.find(m => m.id === item.choice.model)?.harness === "eva"
+      : undefined,
     fields: () => item?.choice ? { model: { key: item.choice.model, effort: item.choice.effort, ...(item.review ? { reviewed: item.reviewed } : {}) } } : {},
     sent(fields) {
       if (!item?.choice || fields?.model?.key !== item.choice.model) return;
@@ -410,7 +414,7 @@ function writer(page, put, { then = () => {}, halt = null, queues = false, extra
   node.append(el("div", { class: "chat-composer-wrap" }, sent, said, form));
   const draw = () => { where.textContent = page.name; where.parentNode.title = "This message goes to " + page.name; picker?.sync(); tell(); paint(); };
   draw();
-  return { said, box, form, paint: draw, selected: () => picker?.selected(),
+  return { said, box, form, paint: draw, selected: () => picker?.selected(), native: () => picker?.native(),
     set(now) {
       // Its reason not to send is over.
       if (busy && !now) said.replaceChildren();
@@ -461,7 +465,8 @@ function entry(kind, text, agent = "Eva", whole = true) {
 // How a chat and a session of the Eva there are read and written.
 const ways = {
   chat: {
-    read: ({ agent, id }, after, wait, seen) => ({ do: "chat_read", agent, id, after, wait, ...(seen ? { seen } : {}) }),
+    read: ({ there, agent, id }, after, wait, seen) => ({ do: "chat_read", agent, id, after, wait,
+      ...(seen ? { seen } : {}), ...(can(evaAt(there), "chat_attach") ? { with_project: true } : {}) }),
     say: ({ agent, id }, ticket, text) => ({ do: "chat_say", ticket, agent, id, text }),
     answer: ({ agent, id }, request, answer) => ({ do: "chat_answer", agent, id, request, answer }),
     stop: ({ agent, id }) => ({ do: "chat_stop", agent, id }),
@@ -475,6 +480,111 @@ const ways = {
   },
 };
 
+const projectItems = places => places.map(p => [p.id, p.folder ? p.name + " (" + p.folder + ")" : p.name]);
+
+/** A plan restricts one message. It stays with the draft until the peer accepts that message.
+ * A saved plan must not silently become a request for changes if the model no longer supports it. */
+function fileAccess({ there, id, agent }, redraw) {
+  const key = "there plan " + JSON.stringify([there, agent, id]);
+  let plan = Boolean(markOf(key)), available = false;
+  const pick = value => {
+    plan = value;
+    markMessage(key, value);
+    redraw();
+  };
+  return {
+    fields: () => plan ? { plan: true } : {},
+    ready: () => !plan || (available && can(evaAt(there), "chat_attach")),
+    sent: () => { if (plan) pick(false); },
+    control(status, native) {
+      available = native && can(evaAt(there), "chat_attach");
+      if (!available) return plan
+        ? action("Plan first unavailable · Clear plan", () => pick(false), "quiet", "list")
+        : el("span", { class: "there-access" }, icon("shield"), status);
+      const label = plan ? "Plan first" : status;
+      return listButton({
+        id: "there-access", kind: "there-access", icon: plan ? "list" : "shield", text: label, name: "Mode: " + label,
+        list: { label: "Access for this message", side: "trigger", entries: () => [
+          { id: "usual", icon: "shield", text: status, checked: !plan, pick: () => pick(false) },
+          { id: "plan", icon: "list", text: "Plan first", line: "Read and make a plan without changing files for this message.", checked: plan, pick: () => pick(true) },
+        ] },
+      });
+    },
+  };
+}
+
+/** Choosing a folder keeps this chat and its draft. The peer checks the last message the
+ * person saw and refuses to replace a project already chosen on another computer. */
+function chatProject({ there, agent, id, signal }, getBox, reread) {
+  const bar = el("div", { class: "there-choices" });
+  const choose = action("Choose project", open, "quiet", "folder");
+  const mode = fileAccess({ there, agent, id }, draw);
+  let project, number, picking = false, picked, native = false, changes = false;
+  function draw() {
+    picking = false;
+    if (project === undefined) bar.replaceChildren(...(mode.fields().plan ? [mode.control("", false)] : []));
+    else {
+      const canPlan = getBox().native() ?? native;
+      const status = project && (changes || !native) && canPlan ? "Ask before edits" : "Read-only";
+      bar.replaceChildren(...(project ? [] : [choose]), mode.control(status, canPlan));
+    }
+    getBox().paint();
+  }
+  async function open() {
+    const after = number, cancel = action("Cancel", draw, "quiet");
+    picking = true;
+    getBox().paint();
+    bar.replaceChildren(loading("Loading projects…"), cancel);
+    try {
+      const { places } = await work(there, { do: "chat_places", agent, model: getBox().selected() }, signal);
+      if (signal.aborted || !bar.contains(cancel)) return;
+      if (!places.length) return bar.replaceChildren(sub("No projects available on " + called(there) + "."), cancel);
+      const apply = action("Use project", async () => {
+        picked = places.find(p => p.id === list.value);
+        bar.replaceChildren(loading("Adding project…"));
+        try {
+          await work(there, { do: "chat_attach", agent, id, project: picked.id, after }, signal);
+          if (!signal.aborted) void refresh(there);
+        } catch (e) {
+          if (!signal.aborted) getBox().said.replaceChildren(note(failure(e), "error"));
+        }
+        // Even a lost response may have changed the folder. Check before allowing Send.
+        if (!signal.aborted) {
+          project = undefined;
+          draw();
+          reread();
+        }
+      });
+      const list = select("Project", [["", "Choose project", true], ...projectItems(places)], "", value => { apply.disabled = !value; });
+      apply.disabled = true;
+      bar.replaceChildren(list, apply, cancel, sub("This chat keeps its history and stays in the project. Previous approvals reset."));
+      list.focus();
+    } catch (e) {
+      if (!signal.aborted && bar.contains(cancel)) bar.replaceChildren(note(failure(e), "error"), action("Try again", open), cancel);
+    }
+  }
+  return {
+    bar,
+    ready: () => !picking && mode.ready() && (project !== undefined || !can(evaAt(there), "chat_attach")),
+    fields: mode.fields,
+    sent: mode.sent,
+    changed: () => { if (!picking) draw(); },
+    current: () => project,
+    name: () => project && picked?.id === project ? picked.name : "",
+    show(news) {
+      choose.disabled = !news.number || news.more || news.state !== "idle";
+      if (number === undefined || news.project !== project || native !== Boolean(news.plan) || changes !== Boolean(news.changes)
+        || (picking && (choose.disabled || number !== news.number))) {
+        project = news.project;
+        native = Boolean(news.plan);
+        changes = Boolean(news.changes);
+        draw();
+      }
+      number = news.number;
+    },
+  };
+}
+
 /** Follow a chat or a session there, and write to it. */
 function follow(page, way) {
   const { there, node, signal, scroller } = page;
@@ -483,6 +593,8 @@ function follow(page, way) {
   const log = el("div", { class: "chat-thread", attrs: { role: "log", "aria-label": "Conversation on " + page.name } });
   const said = el("div", { class: "there-log" }), now = el("div", { class: "there-now" }), waits = el("div", { class: "other-waits" }), trouble = el("div"), before = el("div");
   let box = null, head = null, after = 0, state = "", news = null, asked = "", last = null, timer = 0, lost = false, gone = false, mark = "", grows = "", mine = [], start = null;
+  const project = way.ends ? null : chatProject(page, () => box, again);
+  let canAttach = can(evaAt(there), "chat_attach");
 
   /** Whoever reads the end sees what is added there. */
   const toEnd = () => page.atEnd() ? () => { scroller.scrollTop = scroller.scrollHeight; } : () => {};
@@ -499,15 +611,17 @@ function follow(page, way) {
   const syncHead = () => {
     const row = listed();
     if (row?.title) head.heading.textContent = row.title;
-    head.place([way.ends && row?.agent, row?.project].filter(Boolean).join(" · "));
+    head.place([way.ends && row?.agent, project?.name() || row?.project].filter(Boolean).join(" · "));
   };
   // What was open here while the computer was away goes on when it is back.
   head = top(page, listed()?.title || (way.ends ? "Session" : "Chat"), [end], state => {
     const back = gone && state && !state.away;
+    const changed = project && canAttach !== can(evaAt(there), "chat_attach");
+    canAttach = can(evaAt(there), "chat_attach");
     if (head) syncHead();
     if (state) gone = Boolean(state.away);
     box?.paint();
-    if (lost && back) void again();
+    if ((lost && back) || (changed && box && !gone)) void again();
   });
   syncHead();
   log.append(before, said, now, waits, trouble);
@@ -517,11 +631,14 @@ function follow(page, way) {
   box = writer(page, async (text, one, fields) => {
     // An ended session goes on as a new one, or as itself.
     if (state === "ended") return work(there, { do: "session_continue", ticket: one, id: page.id, prompt: text });
-    await work(there, { ...way.say(page, one, text), ...fields });
+    const seen = project?.current() === undefined ? {} : { seen_project: project.current(), seen_after: after };
+    await work(there, { ...way.say(page, one, text), ...fields, ...seen, ...project?.fields() });
     return null;
-  }, { queues: way.ends, models: !way.ends && (() => ({ agent: page.agent })), position: () => after, look: () => { void refresh(there); void again(); },
+  }, { queues: way.ends, models: !way.ends && (() => ({ agent: page.agent, changed: project.changed })), position: () => after, look: () => { void refresh(there); void again(); },
+    extra: project ? [project.bar] : [], ready: project?.ready, about: () => JSON.stringify([project?.current(), project?.fields()]),
     halt: async () => { await work(there, way.stop(page)); reached(); },
     then: started => {
+      project?.sent();
       if (!started) return reached();
       if (started.session !== page.id) return page.go({ kind: "session", id: started.session });
       // It has the same address, so this page goes on with it.
@@ -552,6 +669,8 @@ function follow(page, way) {
     // An older Eva does not tell the side bar by itself.
     if (got.state !== (state || listed()?.state) && !evaAt(there)?.chats) void refresh(there);
     state = got.state;
+    project?.show(got);
+    syncHead();
     head.say(states[state] || [state]);
     if (got.model) box.model(got.model);
     grows = got.now;
@@ -575,9 +694,11 @@ function follow(page, way) {
   /** What was said before the first thing that stands here. */
   function moreBefore() {
     before.replaceChildren(action("Show earlier", async () => {
-      before.replaceChildren(loading("Reading it on " + page.name + "…"));
+      const pending = loading("Reading it on " + page.name + "…");
+      before.replaceChildren(pending);
       try {
         const { events, more } = await (way.ends ? stepsBefore(start) : messagesBefore(start));
+        if (signal.aborted || !before.contains(pending)) return;
         const height = scroller.scrollHeight;
         said.prepend(...together(events).map(({ kind, text }) => entry(kind, text, agentName())));
         scroller.scrollTop += scroller.scrollHeight - height;
@@ -585,7 +706,7 @@ function follow(page, way) {
         before.replaceChildren();
         if (more && events.length) moreBefore();
       } catch (e) {
-        if (signal.aborted) return;
+        if (signal.aborted || !before.contains(pending)) return;
         moreBefore();
         before.append(note(failure(e), "error"));
       }
@@ -619,10 +740,15 @@ function follow(page, way) {
       for (let wait = 0; !document.hidden && !cancel.aborted;) {
         const began = performance.now(), known = [state, grows, asked].join("\n");
         const got = await read(after, wait, cancel);
+        if (cancel.aborted) return;
         trouble.replaceChildren();
         if (got.number < after) {
-          // It was started again and counts from the beginning.
+          // A session restarted or an edit replaced the messages we saw.
+          before.replaceChildren();
           said.replaceChildren();
+          waits.replaceChildren();
+          now.replaceChildren();
+          asked = "";
           [last, start, after, mine, mark] = [null, null, 0, [], ""];
           wait = 0;
           await pause(REST, cancel);
@@ -756,9 +882,10 @@ function fresh(page) {
   const keep = () => markMessage(formOf(computer), form);
   const placesByAgent = new Map();
   let box = null, there = null, drawn = "", fallbackNote = "", optionsError = "", checking = false;
+  const mode = fileAccess(page, () => { drawn = ""; choose(); });
   const placesKey = () => JSON.stringify([form.agent, box?.selected()]);
   const ready = () => {
-    if (!form.inProject) return !can(eva(), "chat_place") || placesByAgent.get(placesKey())?.state === "ok";
+    if (!form.inProject) return mode.ready() && (!can(eva(), "chat_place") || placesByAgent.get(placesKey())?.state === "ok");
     if (!there?.programs.some(p => p.id === form.program)) return false;
     if (form.project === FOLDER) return Boolean(form.folder.trim());
     const project = there.projects.find(p => p.id === form.project);
@@ -773,7 +900,7 @@ function fresh(page) {
     box?.paint();
   });
   node.append(el("div", { class: "chat-thread" }, intro));
-  box = writer(page, start, { extra: [choices], about: () => JSON.stringify(form), then: opened, ready,
+  box = writer(page, start, { extra: [choices], about: () => JSON.stringify([form, mode.fields()]), then: opened, ready,
     models: () => form.inProject ? { agent: "eva", program: form.program || "pending" } : { agent: form.agent, changed: choose } });
   node.classList.add("is-start");
   node.append(el("div", { class: "chat-prompts" }));
@@ -792,7 +919,8 @@ function fresh(page) {
     head.heading.textContent = form.inProject ? "New Work session" : "New chat";
     box.paint();
     const placeState = placesByAgent.get(placesKey())?.state || "";
-    const key = JSON.stringify([chats, sessions, hasPlaces, can(eva(), "model_choice"), eva()?.no_work || "", agents.map(a => [a.id, a.name]), Boolean(there), form.inProject, placesKey(), placeState]);
+    const key = JSON.stringify([chats, sessions, hasPlaces, can(eva(), "model_choice"), can(eva(), "chat_attach"), box.native(),
+      eva()?.no_work || "", agents.map(a => [a.id, a.name]), Boolean(there), form.inProject, placesKey(), placeState]);
     // It is not drawn again while somebody types in it.
     if (key === drawn) return;
     drawn = key;
@@ -801,11 +929,17 @@ function fresh(page) {
     cannot.hidden = !box.form.hidden;
     if (box.form.hidden) return;
     if (form.inProject && !there && !optionsError && !checking) void options();
-    const which = chats && sessions && el("div", { class: "there-kinds", attrs: { role: "group", "aria-label": "Where it works" } },
-      ...[[false, "Chat"], [true, "Work session"]].map(([value, label]) =>
-        el("button", { type: "button", text: label, attrs: { "aria-pressed": String(form.inProject === value) },
-          on: { click: () => { form.inProject = value; keep(); drawn = ""; choose(); box.box.focus(); } } })));
-    choices.replaceChildren(...[which].filter(Boolean), ...form.inProject ? projectFields() : chatFields(agents, hasPlaces));
+    choices.replaceChildren(...form.inProject ? projectFields() : chatFields(agents, hasPlaces));
+    if (chats && sessions) {
+      if (form.inProject) choices.append(sub("Starts a separate history for a terminal agent or sandbox."));
+      choices.append(action(form.inProject ? "Back to chat" : "Separate Work session", () => {
+        form.inProject = !form.inProject;
+        keep();
+        drawn = "";
+        choose();
+        box.box.focus();
+      }, "quiet there-session-option", form.inProject ? "chat" : "terminal"));
+    }
     box.paint();
   }
 
@@ -838,6 +972,7 @@ function fresh(page) {
     }
     if (!hasPlaces) {
       if (eva()?.overview) out.push(note("The Eva on " + page.name + " chooses the folder itself. Update it to choose here."));
+      if (mode.fields().plan) out.push(mode.control("", false));
       return out;
     }
     let entry = placesByAgent.get(placesKey());
@@ -857,14 +992,12 @@ function fresh(page) {
       form.chatProject = chosen;
       keep();
     }
-    const items = [...places.map(p => [p.id, p.folder ? p.name + " (" + p.folder + ")" : p.name]), ["", "No project"]];
+    const items = [...projectItems(places), ["", "No project"]];
     const picked = places.find(p => p.id === chosen);
-    const where = picked?.folder ? "Folder " + picked.folder + ". " : "";
-    const status = !picked ? "Without a project it can read and answer, but change no files."
-      : picked.changes ? where + "It can change files there after your yes."
-      : picked.why === "only_looks" ? where + "This agent only looks when written to from another computer, and changes no files."
-      : picked.why === "sandbox" ? where + "This project works only in the sandbox, so a chat cannot change files there."
-      : where + "This agent can read and answer there, but change no files.";
+    const status = picked?.changes ? "Ask before edits"
+      : picked?.why === "only_looks" ? "Read-only from another computer"
+      : picked?.why === "sandbox" ? "Read-only outside the sandbox"
+      : "Read-only";
     out.push(select("Project", items, chosen, project => {
       form.chatProject = project;
       fallbackNote = "";
@@ -873,7 +1006,7 @@ function fresh(page) {
       choose();
     }));
     if (fallbackNote) out.push(note(fallbackNote, "warn"));
-    out.push(note(status, picked && !picked.changes ? "warn" : ""));
+    out.push(mode.control(status, box.native() ?? places.some(p => p.changes)));
     return out;
   }
 
@@ -918,7 +1051,7 @@ function fresh(page) {
 
   async function start(text, one, fields) {
     if (!form.inProject) {
-      const req = { do: "chat_say", ticket: one, agent: form.agent, id: null, text, ...fields };
+      const req = { do: "chat_say", ticket: one, agent: form.agent, id: null, text, ...fields, ...mode.fields() };
       if (can(eva(), "chat_place")) {
         const entry = placesByAgent.get(placesKey());
         if (entry?.state !== "ok") throw new Error("Wait for the list of projects.");
@@ -935,6 +1068,7 @@ function fresh(page) {
   }
   function opened(one) {
     if (!one) return;
+    mode.sent();
     markMessage(formOf(computer));
     page.go(one);
   }

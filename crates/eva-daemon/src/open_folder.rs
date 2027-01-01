@@ -34,10 +34,10 @@ pub(crate) const NOTICE: &str = "open_folder:";
 const MAX_TASK: usize = 16_000;
 
 /// Local models read this too, so it stays short.
-pub(crate) const INSTRUCTION: &str = "\n\n<folders>\nThe person can work with you in any folder of this computer. When they name a folder to use, want its files looked at, made or changed, or ask for a new folder or workspace, call open_folder in this turn. It shows one card with a Start button. After Start, the work runs in a Work session in that folder, with files, commands, web and helpers, and its result comes back to this chat. Never answer such a request with a list of runs, with Workbench or with steps for the person, and never say that you cannot reach their files. Afterwards say in one or two sentences what the card will do. If they want this chat itself to work there, say that files and commands run in the session, and that they can go on talking here.\n</folders>";
+pub(crate) const INSTRUCTION: &str = "\n\n<folders>\nFor work in an existing project, ask the person to choose Folder in the message box to keep the work and replies in this chat. Read files you can already reach directly. Use open_folder for a new folder or a separate job the person requests. It offers a card. After Start the job has its own session and its result comes back here. Say what will happen before the person starts it.\n</folders>";
 
 /// The part of it that a small window has from the start.
-pub(crate) const SHORT: &str = "\nWhen the person names a folder to work in, or wants files made or changed, load and call open_folder in this turn. Never say that you cannot reach their files, and never send them to another mode. Your own folder you read at once with read_file, list_dir and search_files.";
+pub(crate) const SHORT: &str = "\nRead accessible files directly. For project work in this chat, ask the person to choose Folder here. Use open_folder for a new folder or an explicitly separate job.";
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -348,7 +348,7 @@ impl Tool for OpenFolder {
         "open_folder"
     }
     fn description(&self) -> &str {
-        "Work in a folder of this computer. Use it when the person names a folder, wants files there read, made or changed, or asks for a new folder or workspace. It shows one card and starts nothing; the person presses Start."
+        "Offer a separate session for a new folder or an independent job. The person presses Start. For work in this chat, use the project tools here."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{
