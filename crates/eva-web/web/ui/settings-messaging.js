@@ -345,7 +345,11 @@ function phoneForm(device, cancel, save) {
     const name = el("input", { required: true, autocomplete: "off", value: c.name || "", placeholder: "Family",
       attrs: { maxlength: 24, pattern: "[A-Za-z][A-Za-z0-9_\\-]{0,23}", title: "Use a short name starting with a letter, without spaces." } });
     const phone = el("input", { type: "tel", required: true, autocomplete: "off", value: c.number ? "+" + c.number : "" });
+    const send = el("input", {type:"checkbox"});
+    send.checked = c.can_send === true;
+    phone.addEventListener("input", () => { send.checked = false; });
     const row = box("fields", field("Name in chat", name), field("Allowed number", phone),
+      el("label", {class:"msg-agree"}, send, el("span",{text:"Can send ready PDFs to listed people without another approval"})),
       button("Remove person", () => { row.remove(); update(); }, "quiet"));
     rows.append(row);
     update();
@@ -359,6 +363,7 @@ function phoneForm(device, cancel, save) {
     edit ? hint("Saving restarts the linked connection. Only listed people can chat or receive approved PDFs.") :
       box("fields", field("Eva’s dedicated WhatsApp number", number)),
     hint("Include country codes. Each person has separate chats. The dashboard owner can see them. Models see names and message text."),
+    hint("In Native Chat, ask Eva to prepare a PDF for WhatsApp. After you review it, trusted senders can use /pdfs and Send travel guide to Family for seven days."),
     rows, box("bar", add), error,
     el("label", { class:"msg-agree" }, agree, el("span", { text:"I control this dedicated number. These people can chat with Eva and use model credits." })),
     box("bar", el("button", { class:"btn primary", type:"submit", text:edit ? "Save people" : "Show QR code" })));
@@ -367,8 +372,8 @@ function phoneForm(device, cancel, save) {
     e.preventDefault();
     if (!form.reportValidity() || !agree.checked) return;
     const contacts = [...rows.children].map(row => {
-      const [name, phone] = row.querySelectorAll("input");
-      return { name:name.value.trim(), number:digits(phone.value) };
+      const [name, phone, send] = row.querySelectorAll("input");
+      return { name:name.value.trim(), number:digits(phone.value), ...(send.checked ? {can_send:true} : {}) };
     });
     const own = edit ? device.number : digits(number.value);
     const numbers = [own, ...contacts.map(c => c.number)];
@@ -562,7 +567,7 @@ export function messagingPanel(root, { preview, signedIn }) {
       } else {
         const pairing = device.state === "pairing";
         const status = text(snapshot.linked_whatsapp);
-        const people = items(device.contacts).map(c => text(c.name) + " · …" + text(c.number).slice(-4));
+        const people = items(device.contacts).map(c => text(c.name) + " · …" + text(c.number).slice(-4) + (c.can_send ? " · Can send PDFs" : ""));
         section.append(el("strong", {text:"Eva · …" + text(device.number).slice(-4)}),
           hint("Allowed people · " + people.join(", ")));
         if (pairing) {

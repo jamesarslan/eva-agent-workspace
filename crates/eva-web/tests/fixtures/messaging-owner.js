@@ -284,7 +284,7 @@
     const phones = panel().querySelectorAll('input[type="tel"]');
     phones[0].value = "+15550120000";
     phones[1].value = "+15550120001";
-    $(".msg-agree input").click();
+    $(".msg-setup input[required][type=checkbox]").click();
     click("Show QR code");
     await wait(() => $(".msg-qr") && !$(".msg-qr").hidden, "pairing code");
     check(writes[9].scan.length === 32 && writes[10].scan === writes[9].scan, "private scan");
@@ -293,13 +293,14 @@
     await refresh();
     click("Edit people");
     click("Add person");
-    const inputs = panel().querySelectorAll(".msg-setup input");
+    const inputs = panel().querySelectorAll(".msg-setup input:not([type=checkbox])");
     inputs[2].value = "Other";
     inputs[3].value = "+15550120002";
-    $(".msg-agree input").click();
+    $(".msg-setup input[type=checkbox]").click();
+    $(".msg-setup input[required][type=checkbox]").click();
     click("Save people");
     await wait(() => find("Edit people"), "saving allowed people");
-    check(writes[11].id === id && writes[11].contacts.length === 2 && panel().textContent.includes("Other · …0002"), "allowed people");
+    check(writes[11].id === id && writes[11].contacts.length === 2 && writes[11].contacts[0].can_send && !writes[11].contacts[1].can_send && panel().textContent.includes("Other · …0002"), "allowed people");
     check(!panel().textContent.includes("1555012"), "phone numbers visible outside edit");
     click("Add bot");
     const remembered = field("token");

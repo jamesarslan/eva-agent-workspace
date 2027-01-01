@@ -341,7 +341,9 @@ mod tests {
             replies,
             ["15550120001@s.whatsapp.net", "15550120002@s.whatsapp.net"]
         );
-        tokio::task::spawn_blocking(move || device::check_delivery(bridge)).await.unwrap();
+        let store = hub.st.db.clone();
+        tokio::task::spawn_blocking(move || device::check_delivery(bridge,store)).await.unwrap();
+        replies.insert(0,replies[1].clone());
         assert_eq!(*pdf.lock().unwrap(), replies);
         server.abort();
     }

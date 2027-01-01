@@ -2921,6 +2921,7 @@ impl Tool for SendFileTool {
         {
             let names = self.whatsapp_names();
             if !names.is_empty() {
+                schema["properties"]["whatsapp_ready"] = json!({"type":"string","description":"When asked to prepare an existing PDF for later sending from WhatsApp, give a short, memorable title without extension. Stores a private copy after review. Do not combine with whatsapp or chat_only."});
                 schema["properties"]["whatsapp"] = json!({"type":"array","minItems":1,"uniqueItems":true,
                     "items":{"type":"string","enum":names},"description":"For a PDF only. List saved recipients together for one owner approval. Do not retry a send."});
             }
@@ -2944,7 +2945,7 @@ impl Tool for SendFileTool {
     }
 
     fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
-        let map = match require_object(&args, &["path", "run_id", "caption", "chat_only", "whatsapp"]) {
+        let map = match require_object(&args, &["path", "run_id", "caption", "chat_only", "whatsapp", "whatsapp_ready"]) {
             Ok(m) => m,
             Err(msg) => return ToolOutput::err(msg),
         };
@@ -2984,7 +2985,10 @@ impl Tool for SendFileTool {
             Some(Value::Bool(v)) => *v,
             _ => return ToolOutput::err("Use true or false for chat_only."),
         };
-        let whatsapp = map.contains_key("whatsapp");
+        let whatsapp = map.contains_key("whatsapp") || map.contains_key("whatsapp_ready");
+        if map.contains_key("whatsapp") && map.contains_key("whatsapp_ready") {
+            return ToolOutput::err("Choose either preparing a copy or sending it.");
+        }
         if whatsapp && (chat_only || !cfg!(unix)) {
             return ToolOutput::err("Choose a linked WhatsApp device or chat delivery separately.");
         }

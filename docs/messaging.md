@@ -74,6 +74,14 @@ Install the upstream bridge with its dependencies in the usual Hermes checkout u
 3. Send /where from an allowed number. Use **Edit people** or run **eva messaging senders** in a terminal on the host. Saving restarts the connection. Each person has a separate chat. The dashboard owner can see these chats. Models see their text.
 4. In an Eva Native chat with file delivery, ask to send an existing PDF over WhatsApp. Name everyone in one request. Review the file, caption and people on one approval card. A provider receipt means accepted for sending. It does not confirm delivery. If interrupted, check the phone before trying again.
 
+### Send a ready PDF directly from WhatsApp
+
+In **Edit people**, turn on **Can send ready PDFs** for a trusted sender. The terminal command **eva messaging senders** offers **allow-pdf** and **deny-pdf**. This choice gives that number access to all current ready copies on this device. Someone who controls that phone can send them to any listed person without another approval. Leave it off for people who only need to chat or receive documents.
+
+In Native Chat, ask Eva to prepare a PDF for WhatsApp under a short title, such as **Travel guide**. Review the file, title and senders once. Eva saves a private copy for seven days. The same title replaces a previous copy. Up to 24 copies of up to 20 MiB each can be ready. Expired copies are removed when the list is used again. Unlinking in Eva removes the copies.
+
+From a trusted phone, send **/pdfs** to see ready titles. Send **Send travel guide to Family** or **Send travel guide to Home and Family**. A full number including the country code also works. Use the title as shown. A missing title or unknown recipient stops the whole request. Eva handles these direct messages before the model. The model cannot issue this command, read the folder or choose recipients.
+
 To stop, choose **Disconnect phone** and unlink the device on the phone. The bridge keeps its own session directory.
 
 ### Use an independently managed bridge for text only

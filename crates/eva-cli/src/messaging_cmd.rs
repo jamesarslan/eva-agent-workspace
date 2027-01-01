@@ -479,13 +479,14 @@ fn senders(api: &dyn Receiver, ui: &mut dyn Dialog, device: &Value) -> Result<()
             .filter(|s| digits(s) && s.len() >= 7)
             .ok_or(CHECK)?;
         ui.note(&format!(
-            "{} · …{}",
+            "{} · …{}{}",
             clean(c["name"].as_str().ok_or(CHECK)?),
-            &n[n.len() - 4..]
+            &n[n.len() - 4..],
+            if c["can_send"] == true { " · Can send ready PDFs" } else { "" }
         ))?;
     }
     match ui
-        .ask("Type add or remove, or press Enter to finish. ", false)?
+        .ask("Type add, remove, allow-pdf or deny-pdf, or press Enter to finish. ", false)?
         .as_str()
     {
         "" => return Ok(()),
@@ -504,6 +505,16 @@ fn senders(api: &dyn Receiver, ui: &mut dyn Dialog, device: &Value) -> Result<()
                 &n[n.len() - 4..]
             ))?;
             contacts.push(json!({"name":name,"number":n}));
+        }
+        choice @ ("allow-pdf" | "deny-pdf") => {
+            let name = ui.ask("Saved name > ", false)?;
+            let c = contacts.iter_mut().find(|c| c["name"] == name).ok_or("Unknown name.")?;
+            if choice == "allow-pdf" {
+                ui.note("This person can send ready PDFs to any listed person without another approval.")?;
+                c["can_send"] = json!(true);
+            } else {
+                c.as_object_mut().ok_or(CHECK)?.remove("can_send");
+            }
         }
         "remove" => {
             let name = ui.ask("Name to remove > ", false)?;

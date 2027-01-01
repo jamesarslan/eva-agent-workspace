@@ -2,6 +2,7 @@
 //! bridge handles the provider session. QR images are returned to the
 //! initiating browser on an authenticated POST and never put in a report.
 use super::*;
+mod ready;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -34,6 +35,8 @@ impl Drop for LiveDevice {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contact {
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    can_send: bool,
     name: String,
     number: String,
 }
@@ -226,6 +229,7 @@ impl Device {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(NO_STORAGE),
                     _ => {}
                 }
+                ready::remove_copies(&host.st.db, &d.config.session);
                 *lock = None;
                 *host.linked.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return Ok(());
@@ -451,7 +455,8 @@ impl Delivery {
 }
 
 #[cfg(test)]
-pub(super) fn check_delivery(bridge: Arc<Bridge>) {
+pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
+    let peers = bridge.sessions();
     let device = Device::default();
     let config = Config {
         number: bridge.number.clone(),
@@ -462,6 +467,7 @@ pub(super) fn check_delivery(bridge: Arc<Bridge>) {
             .enumerate()
             .map(|(i, n)| Contact {
                 name: format!("Peer{i}"),
+                can_send: i==0,
                 number: n.clone(),
             })
             .collect(),
@@ -479,6 +485,15 @@ pub(super) fn check_delivery(bridge: Arc<Bridge>) {
     });
     assert!(device.select(&["Unknown".into()]).is_err());
     assert!(device.select(&["Peer1".into(), "Peer1".into()]).is_err());
+    let owner = peers["15550120001"].lock().link.clone();
+    let guest = peers["15550120002"].lock().link.clone();
+    device.prepare(&db,"Travel guide").unwrap().save(b"%PDF-1.7").unwrap();
+    assert!(device.command(&db,&guest,"/pdfs").is_err());
+    assert!(device.command(&db,&guest,"Send travel guide to Peer0").is_err());
+    assert!(device.command(&db,&owner,"Send travel guide to +15550120004").is_err());
+    assert!(device.command(&db,&owner,"Send ../travel guide to Peer1").is_err());
+    assert!(device.command(&db,&owner,"/pdfs").unwrap().contains("travel guide"));
+    assert!(device.command(&db,&owner,"Send travel guide to +1 555 012 0002").unwrap().contains("Peer1"));
     let saved = device.select(&device.names()).unwrap();
     let again = device.select(&device.names()).unwrap();
     assert_eq!(

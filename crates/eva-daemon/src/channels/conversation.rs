@@ -236,7 +236,8 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
     match cmd {
         "/start" | "/help" => {
             return answer(format!(
-                "Private chat · Plan mode\n{}\n\n{} No remote approvals.",
+                "Private chat · {}\n{}\n\n{} No remote approvals.",
+                if link.id.starts_with("linked-") { "Use /pdfs to check ready PDFs if the owner enabled sending." } else { "Plan mode" },
                 COMMANDS
                     .iter()
                     .map(|(key, desc)| {
@@ -267,8 +268,9 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
         }
         "/where" | "/status" => {
             return answer(format!(
-                "{}\nPlan · {}",
+                "{}\n{} · {}",
                 chat.describe(st, link)?,
+                if link.id.starts_with("linked-") { "WhatsApp" } else { "Plan" },
                 if busy {
                     if link.existing {
                         "Answering. /chat /stop to interrupt."

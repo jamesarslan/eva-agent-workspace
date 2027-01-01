@@ -36,6 +36,44 @@ impl SendFileTool {
         {
             return ToolOutput::err("Choose a PDF without secrets and a single-line caption.");
         }
+        if let Some(title) = args.get("whatsapp_ready") {
+            let ready = match self
+                .db
+                .whatsapp
+                .prepare(&self.db, title.as_str().unwrap_or(""))
+            {
+                Ok(ready) => ready,
+                Err(why) => return ToolOutput::err(why),
+            };
+            let label = format!("Prepare {name} as {title} for WhatsApp?");
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let detail = format!("{label}\nFrom {place} · {} · {}\n{} may send this private copy to anyone on the list for seven days without another approval. This replaces any copy with the same title.",format_decimal_bytes(bytes.len() as u64),&hash[..12],ready.senders);
+            if ctx.ask(ApprovalPrompt {
+                tool: "send_file".into(),
+                event_tool_name: "send_file".into(),
+                title: label.clone(),
+                action_label: label.clone(),
+                summary: label,
+                body: detail.clone(),
+                detail,
+                fingerprint: format!("prepare:{hash}:{}", canonical_json(args)),
+                step_key: approval_step_key("send_file", args),
+                session_allow: None,
+                facts: card::Facts::new(Step::default(), ""),
+            }) != ApprovalOutcome::Allow
+            {
+                return ToolOutput::err("No copy was prepared.");
+            }
+            if let Err(why) = ready.save(&bytes) {
+                return ToolOutput::err(why);
+            }
+            self.db
+                .append_audit(&self.actor, "whatsapp_pdf_ready", &hash);
+            let text = format!(
+                "{title} is ready for seven days. Use /pdfs on WhatsApp. No message was sent."
+            );
+            return ToolOutput::ok(text.clone(), text);
+        }
         let Ok(names) = serde_json::from_value::<Vec<String>>(args["whatsapp"].clone()) else {
             return ToolOutput::err("Choose the saved WhatsApp names to send this PDF to.");
         };

@@ -343,6 +343,22 @@ pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) ->
         // Hiding secrets is off in the settings. From a phone they still stay out.
         Some("That looks like a credential. It was not sent to the model. Manage credentials in Eva’s settings.".into())
     } else {
+        #[cfg(unix)]
+        if link.kind == Kind::Whatsapp && link.id.starts_with("linked-")
+            && (text == "/pdfs" || text.to_lowercase().starts_with("/send ")
+                || text.to_lowercase().starts_with("send ") && text.to_lowercase().contains(" to "))
+        {
+            // Only a new, deduplicated inbound message can initiate delivery.
+            // Neither the model nor a quoted chat can invoke this route.
+            let db = hub.st.db.clone();
+            let sender = link.clone();
+            let answer = tokio::task::spawn_blocking(move || db.whatsapp.command(&db, &sender, &text))
+                .await.unwrap_or(Err("Check WhatsApp before trying again.")).unwrap_or_else(String::from);
+            if let Some(permit) = pending {
+                permit.send((hub.clone(), link, answer));
+            }
+            return Ok(());
+        }
         conversation::dispatch(hub, session, &link, &text)
     };
     if let Some(text) = immediate {

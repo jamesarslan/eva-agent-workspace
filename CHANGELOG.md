@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- A trusted person can send a prepared PDF from linked WhatsApp. Enable sending in **Settings → Messaging → Edit people**, then use **/pdfs** and **Send travel guide to Family**.
+
 - Verified hub owners can opt in to **Allow everything** for one Native chat. Open the shield to start Work, or choose **+ → Include another chat** for context.
 - On Unix, [connect a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device) through a local Hermes bridge. Each permitted sender gets a separate text chat. Pair in Settings → Messaging, edit allowed people there or with **eva messaging senders**, and approve sending a PDF from Native Chat to one or more saved people.
 
