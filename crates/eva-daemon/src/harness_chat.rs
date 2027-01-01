@@ -8959,7 +8959,7 @@ pub(crate) mod tests {
             dir,
             "wb",
             &format!(
-                "if [ \"$1\" = \"status\" ]; then echo '{{\"instances\":[]}}'; exit 0; fi\ncase \"$*\" in *--repo*) echo \"$@\" >> \"{}\";; esac\necho \"Detached background factory spawned (pid=777)\"",
+                "if [ \"$1\" = \"status\" ]; then echo '{{\"instances\":[]}}'; exit 0; fi\ncase \"$*\" in *--repo*) IFS='|'; echo \"$*\" >> \"{}\";; esac\necho \"Detached background factory spawned (pid=777)\"",
                 log.display()
             ),
         )
@@ -8975,7 +8975,7 @@ pub(crate) mod tests {
             .unwrap_or_default()
             .lines()
             .map(|l| {
-                let words: Vec<&str> = l.split_whitespace().collect();
+                let words: Vec<&str> = l.split('|').collect();
                 (value(&words, "--repo"), value(&words, "--profile"))
             })
             .collect()

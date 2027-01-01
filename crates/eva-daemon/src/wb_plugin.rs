@@ -1336,7 +1336,7 @@ mod tests {
         assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty(), "the other run was taken for ours");
         assert!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().is_empty());
         let eva_cfg = crate::config::EvaConfig { workbench: f.cfg.clone(), ..Default::default() };
-        let listed = crate::job_files::check_runs_text(&eva_cfg, &f.db, None);
+        let listed = crate::job_files::check_runs_text(&eva_cfg, &f.db, &crate::job_files::ChatJobs::new("eva", &thread.id), None);
         assert!(listed.contains(&format!("Run: {ours}")) && listed.contains("still running"), "{listed}");
         assert!(!listed.contains(other), "{listed}");
 
