@@ -2737,6 +2737,7 @@ impl Tool for StartWorkbenchRunTool {
 }
 
 struct CheckRunsTool {
+    chat: crate::job_files::ChatJobs,
     cfg: EvaConfig,
     db: EvaDb,
 }
@@ -2747,7 +2748,7 @@ impl Tool for CheckRunsTool {
     }
 
     fn description(&self) -> &str {
-        "Check the jobs you started with start_workbench_run. Use it before saying anything about a job you started: whether it is still running, finished or failed, whether its checks ran, how long it took, and which files it made in its folder (paths you can pass to send_file). Without run_id it lists your jobs of the last 7 days, newest first."
+        "Check the jobs you started with start_workbench_run. Use it before saying anything about a job you started: whether it is still running, finished or failed, whether its checks ran, how long it took, and which files it made in its folder (paths you can pass to send_file). Only jobs started in this chat in the last 7 days are available. Without run_id they are listed newest first."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -2757,7 +2758,7 @@ impl Tool for CheckRunsTool {
             "properties": {
                 "run_id": {
                     "type": "string",
-                    "description": "Optional run id of one job (for example run-20261206-101500-abcd). Leave it out to see all recent jobs."
+                    "description": "Optional run id of one job (for example run-20261206-101500-abcd). Leave it out to see recent jobs in this chat."
                 }
             }
         })
@@ -2784,12 +2785,13 @@ impl Tool for CheckRunsTool {
             Ok(v) => v,
             Err(msg) => return ToolOutput::err(msg),
         };
-        let text = crate::job_files::check_runs_text(&self.cfg, &self.db, run_id.as_deref());
+        let text = crate::job_files::check_runs_text(&self.cfg, &self.db, &self.chat, run_id.as_deref());
         ToolOutput::ok(text, "Checked the jobs Eva started".to_string())
     }
 }
 
 struct SendFileTool {
+    chat: crate::job_files::ChatJobs,
     cfg: EvaConfig,
     db: EvaDb,
     actor: String,
@@ -2833,7 +2835,7 @@ impl Tool for SendFileTool {
     }
 
     fn description(&self) -> &str {
-        "Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a file a finished job made (give run_id and the path inside the job's folder), a file in your workspace (give path), or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
+        "Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a finished job in this chat (give run_id and the path from check_runs, and label any unverified result), a file in your workspace (give path), or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -2909,6 +2911,8 @@ impl Tool for SendFileTool {
 
         // Resolve the target file either via an absolute path inside allowed artifact roots (no run_id)
         // or via job_files::check_sendable (run folder or chat workspace).
+        let mut job = None;
+        let mut unverified = false;
         let (real_path, file_name, file_bytes, is_photo, content_type, place, pre_validated) =
             if run_id.is_none() && Path::new(&path).is_absolute() {
                 let valid = match crate::artifacts_api::validate_artifact_path(
@@ -2945,14 +2949,20 @@ impl Tool for SendFileTool {
                 )
             } else {
                 let (base, folder_name) = match &run_id {
-                    Some(id) => match crate::job_files::run_folder(&self.cfg, &self.db, id) {
-                        Ok(v) => v,
+                    Some(id) => match crate::job_files::run_folder(&self.cfg, &self.db, &self.chat, id) {
+                        Ok((folder, name, unchecked)) => {
+                            unverified = unchecked;
+                            (folder, name)
+                        }
                         Err(msg) => return ToolOutput::err(msg),
                     },
                     None => {
                         let root = ctx.workspace.root().to_path_buf();
                         let name = route::repo_name(&root.to_string_lossy());
-                        (root, name)
+                        let Some(folder) = crate::job_files::Folder::open(&root) else {
+                            return ToolOutput::err("Eva could not open this workspace, so nothing was sent.");
+                        };
+                        (folder, name)
                     }
                 };
                 match crate::job_files::check_sendable(
@@ -2965,6 +2975,9 @@ impl Tool for SendFileTool {
                         let place = file.place(&folder_name);
                         let is_photo = file.is_photo();
                         let content_type = file.content_type();
+                        if run_id.is_some() {
+                            job = Some((base, folder_name, file.data));
+                        }
                         (
                             file.real,
                             file.name,
@@ -3026,17 +3039,25 @@ impl Tool for SendFileTool {
             };
         let size = format_decimal_bytes(file_bytes);
 
-        let web_validated = pre_validated.or_else(|| {
-            crate::artifacts_api::validate_artifact_path(
-                &self.db.data_dir(),
-                &self.db,
-                &real_path.to_string_lossy(),
-            )
-            .ok()
-        });
+        // Keep the worktree outside the web server's roots. A Telegram refusal must not
+        // leave a staged copy that the automatic image collector could deliver anyway.
+        let web_validated = || {
+            if let Some((_, _, bytes)) = &job {
+                return crate::artifacts_api::stage_job_artifact(&self.db, &file_name, bytes);
+            }
+            pre_validated.or_else(|| crate::artifacts_api::validate_artifact_path(
+                &self.db.data_dir(), &self.db, &real_path.to_string_lossy(),
+            ).ok())
+        };
+        let warning = if unverified { "Unverified job output. " } else { "" };
+        let caption = if unverified {
+            Some(format!("Unverified job output: {}", caption.as_deref().unwrap_or(&file_name)))
+        } else {
+            caption
+        };
 
         let Some((tg, chat_id)) = self.telegram() else {
-            if let Some(valid) = web_validated {
+            if let Some(valid) = web_validated() {
                 let delivered =
                     crate::artifacts_api::delivered_from_validated(&valid, caption.as_deref());
                 let md = crate::artifacts_api::format_artifact_markdown(&delivered);
@@ -3052,7 +3073,7 @@ impl Tool for SendFileTool {
                 );
                 return ToolOutput::ok(
                     format!(
-                        "Ready in Web Chat: {md} ({size}, from {place}). Include this Markdown verbatim in your reply so the user sees it inline."
+                        "{warning}Ready in Web Chat: {md} ({size}, from {place}). Include this Markdown verbatim in your reply so the user sees it inline."
                     ),
                     format!("Delivered {} in Web Chat", valid.file_name),
                 );
@@ -3109,9 +3130,16 @@ impl Tool for SendFileTool {
         }
 
         // Read once, after the approval, and check again what was approved.
-        let bytes = match std::fs::read(&real_path) {
-            Ok(b) => b,
-            Err(_) => return ToolOutput::err(format!("Eva could not read {place} any more, so nothing was sent.")),
+        let bytes = if let Some((folder, name, approved)) = &job {
+            match crate::job_files::check_sendable(folder, name, &path, &self.cfg.runs.private_folders) {
+                Ok(file) if &file.data == approved => file.data,
+                _ => return ToolOutput::err(format!("{place} changed while waiting for your approval, so nothing was sent.")),
+            }
+        } else {
+            match std::fs::read(&real_path) {
+                Ok(b) => b,
+                Err(_) => return ToolOutput::err(format!("Eva could not read {place} any more, so nothing was sent.")),
+            }
         };
         if bytes.len() as u64 != file_bytes || crate::job_files::text_holds_secret(&bytes) {
             return ToolOutput::err(format!("{place} changed while waiting for your approval, so nothing was sent. Ask again to send the new version."));
@@ -3127,7 +3155,7 @@ impl Tool for SendFileTool {
         let run_part = run_id.as_deref().map(|id| format!(" run={id}")).unwrap_or_default();
         match tg.upload_file(chat_id, caption.as_deref(), &upload) {
             Ok(_) => {
-                if let Some(valid) = web_validated {
+                if let Some(valid) = web_validated() {
                     self.record_delivered(crate::artifacts_api::delivered_from_validated(
                         &valid,
                         caption.as_deref(),
@@ -3136,7 +3164,7 @@ impl Tool for SendFileTool {
                 let sent = format!("Sent {} ({size}) to you on Telegram.", file_name);
                 self.db.append_audit(&self.actor, "send_file", &format!("file={} bytes={}{run_part} method={method}", file_name, file_bytes));
                 push_notice(&self.notices, MessageNotice::new("file_sent", sent.clone()));
-                ToolOutput::ok(format!("{sent} The owner approved it and it has arrived. It came from {place}."), format!("Sent {} on Telegram", file_name))
+                ToolOutput::ok(format!("{warning}{sent} The owner approved it and it has arrived. It came from {place}."), format!("Sent {} on Telegram", file_name))
             }
             Err(why) => {
                 self.db.append_audit(&self.actor, "send_file_failed", &format!("file={} bytes={}{run_part}: {why}", file_name, file_bytes));
@@ -3601,7 +3629,7 @@ fn build_eva_tools(
     let unattended = matches!(approval, PluginApprovalMode::Unattended { .. });
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
     if policy.check_runs {
-        tools.push(Box::new(CheckRunsTool { cfg: cfg.clone(), db: db.clone() }));
+        tools.push(Box::new(CheckRunsTool { cfg: cfg.clone(), db: db.clone(), chat: crate::job_files::ChatJobs::new(dot_id, thread_id) }));
     }
     if policy.check_eva {
         tools.push(Box::new(self_care::CheckEvaTool {
@@ -3615,6 +3643,7 @@ fn build_eva_tools(
     }
     if policy.send_file {
         tools.push(Box::new(SendFileTool {
+            chat: crate::job_files::ChatJobs::new(dot_id, thread_id),
             cfg: cfg.clone(),
             db: db.clone(),
             actor: actor.to_string(),
@@ -9542,6 +9571,7 @@ pub(crate) mod tests {
                 tg_override: Some(Arc::clone(&self.tg)),
             };
             let tool = SendFileTool {
+                chat: crate::job_files::ChatJobs::new("eva", ""),
                 cfg: self.cfg.clone(),
                 db: self.db.clone(),
                 actor: "owner".to_string(),
@@ -9646,7 +9676,7 @@ pub(crate) mod tests {
         put(&f.repo.join("out/.env"), b"new", now + 15.0);
         put(&f.repo.join("out/server.pem"), b"new", now + 15.0);
 
-        let text = crate::job_files::check_runs_text(&f.cfg, &f.db, None);
+        let text = crate::job_files::check_runs_text(&f.cfg, &f.db, &crate::job_files::ChatJobs::new("eva", ""), None);
         assert_eq!(f.status_calls(), 1, "one wb status call per check");
         assert!(text.starts_with("Eva started 3 jobs in the last 7 days, newest first."), "{text}");
         let finished = text.split("\n\n").nth(1).unwrap();
@@ -9663,11 +9693,75 @@ pub(crate) mod tests {
         assert!(!text.contains(&f.dir.display().to_string()), "absolute path in: {text}");
 
         // One run by id.
-        let one = crate::job_files::check_runs_text(&f.cfg, &f.db, Some("run-20261206-101700-efgh"));
+        let one = crate::job_files::check_runs_text(&f.cfg, &f.db, &crate::job_files::ChatJobs::new("eva", ""), Some("run-20261206-101700-efgh"));
         assert!(one.starts_with("Job: still running"), "{one}");
-        let none = crate::job_files::check_runs_text(&f.cfg, &f.db, Some("run-20261201-000000-zzzz"));
+        let none = crate::job_files::check_runs_text(&f.cfg, &f.db, &crate::job_files::ChatJobs::new("eva", ""), Some("run-20261201-000000-zzzz"));
         assert!(none.contains("is not one of the jobs Eva started"), "{none}");
         assert_eq!(f.status_calls(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_runs_and_send_file_only_use_this_chats_worktree_and_stage_checked_bytes() {
+        let mut f = send_fixture("job-tree", &[]);
+        let now = crate::runs::now_epoch();
+        let id = "run-20261206-101500-abcd";
+        f.launch(&f.repo, 4242);
+        let mut job = wb_instance(id, 4242, now, now + 30.0, "failed", "FAILED");
+        job["branch"] = json!(format!("wb/{id}"));
+        job["bubble"] = json!("Finished. [check=fail, state=failed, commit=]");
+        let mut jobs = vec![job];
+        for (pid, dot, thread) in [(4243, "eva", "elsewhere"), (4244, "other", "")] {
+            crate::route::record_launch(&f.db, "chat", "owner", &f.repo.display().to_string(), "demo", "sdlc",
+                "default", LAMP_TASK, &format!("pid={pid}"), Some((dot, thread)));
+            jobs.push(wb_instance(&format!("run-{pid}"), pid, now, now + 30.0, "completed", "VERIFIED"));
+        }
+        f.set_instances(jobs);
+        let tree = f.repo.join(".workbench-cli/worktrees").join(id);
+        put(&f.repo.join("parent.md"), b"parent", now);
+        put(&f.repo.join("out/report.md"), b"wrong bytes", now);
+        put(&tree.join("out/render.png"), b"\x89PNG\r\n\x1a\n\0", now);
+        put(&tree.join("out/data.json"), br#"{"ok":true}"#, now);
+        put(&tree.join("out/report.md"), b"result", now);
+        put(&tree.join("out/auth.json"), b"{}", now);
+        put(&tree.join("private/hidden.md"), b"hidden", now);
+        put(&tree.join(".git/config"), b"hidden", now);
+        std::os::unix::fs::symlink(tree.join("out/report.md"), tree.join("link.md")).unwrap();
+        let chat = crate::job_files::ChatJobs::new("eva", "");
+        let report = crate::job_files::check_runs_text(&f.cfg, &f.db, &chat, None);
+        assert!(report.contains("unverified") && report.contains("out/report.md") && report.contains("out/render.png"), "{report}");
+        for denied in ["run-4243", "run-4244", "parent.md", "auth.json", "hidden.md", "link.md", ".workbench-cli"] {
+            assert!(!report.contains(denied), "{report}");
+        }
+        let path = "out/report.md";
+        let (declined, _, card) = f.send(json!({"run_id":id, "path":path}), Some(false), false);
+        assert!(declined.is_error && card.unwrap().body.contains("Unverified job output"));
+        assert!(!f.db.data_dir().join("artifacts").exists());
+        f.cfg.telegram.enabled = false;
+        for denied in ["run-4243", "run-4244"] {
+            assert!(crate::job_files::run_folder(&f.cfg, &f.db, &chat, denied).is_err());
+            assert!(!crate::job_files::check_runs_text(&f.cfg, &f.db, &chat, Some(denied)).contains("Task:"));
+        }
+        for path in ["parent.md", "../parent.md", "private/hidden.md", "out/auth.json", ".git/config", "link.md"] {
+            assert!(f.send(json!({"run_id":id, "path":path}), None, false).0.is_error, "{path}");
+        }
+        for name in ["render.png", "data.json", "report.md"] {
+            let source = tree.join("out").join(name);
+            assert!(crate::artifacts_api::validate_artifact_path(&f.db.data_dir(), &f.db, source.to_str().unwrap()).is_err());
+            let (out, _, _) = f.send(json!({"run_id":id, "path":format!("out/{name}")}), None, false);
+            assert!(!out.is_error && out.content.contains("Unverified job output"), "{out:?}");
+            assert_eq!(out.content.contains("!["), name.ends_with(".png"));
+            let query = out.content.split_once("/api/files/artifact?").unwrap().1.split(')').next().unwrap();
+            let (_, path) = url::form_urlencoded::parse(query.as_bytes()).next().unwrap();
+            let valid = crate::artifacts_api::validate_artifact_path(&f.db.data_dir(), &f.db, &path).unwrap();
+            assert!(valid.canonical_path.starts_with(f.db.data_dir().join("artifacts").canonicalize().unwrap()));
+            assert_eq!(std::fs::read(valid.canonical_path).unwrap(), std::fs::read(source).unwrap());
+        }
+        std::fs::remove_dir_all(&tree).unwrap();
+        assert!(f.send(json!({"run_id":id, "path":path}), None, false).0.is_error);
+        std::os::unix::fs::symlink(&f.repo, &tree).unwrap();
+        assert!(crate::job_files::run_folder(&f.cfg, &f.db, &chat, id).is_err());
+        assert!(f.uploads().is_empty());
     }
 
     #[cfg(unix)]
@@ -10066,6 +10160,7 @@ pub(crate) mod tests {
             tg_override: None,
         };
         let send_tool = SendFileTool {
+            chat: crate::job_files::ChatJobs::new("eva", ""),
             cfg: no_tg_cfg,
             db: db.clone(),
             actor: "owner".into(),
