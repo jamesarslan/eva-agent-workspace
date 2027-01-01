@@ -732,6 +732,24 @@ export function runCardOverrides(run, folder, agent) {
   return Object.keys(out).length ? out : null;
 }
 
+function newFolderField(id, active, value, disabled, update) {
+  const input = el("input", {
+    type: "text", id, value: value || "", disabled: disabled || !active,
+    placeholder: "For example, inventory", maxLength: 80, required: true,
+    attrs: { autocomplete: "off", autocapitalize: "off" },
+    on: { input: () => update(input.value) },
+  });
+  const field = el("div", { class: "field", hidden: !active },
+    el("label", { class: "field-label", attrs: { for: id }, text: "New folder name" }),
+    input,
+  );
+  return { field, input, toggle(show) {
+    field.hidden = !show;
+    input.disabled = disabled || !show;
+    if (show) input.focus();
+  } };
+}
+
 function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoice }) {
   const { folders, agents, onlyAgy } = runCardChoices(run, route);
   const suffix = card.id + (inline ? "-inline" : "");
@@ -747,7 +765,15 @@ function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoi
     const hit = folders.find((f) => f.value === value);
     return hit ? hit.path : value;
   };
-  const whereNode = el("code", { class: "approval-run-path", text: pathOf(chosenFolder) });
+  const scratch = runFolderChoices(route).find((f) => f.kind === "scratch");
+  const destination = (folder, name) => folder === "new:" && scratch
+    ? scratch.path + (scratch.path.includes("\\") ? "\\" : "/") + (String(name || "").trim() || "…")
+    : pathOf(folder);
+  const whereNode = el("code", { class: "approval-run-path", text: destination(chosenFolder, choice?.newName) });
+  const create = newFolderField("approval-run-new-" + suffix, chosenFolder === "new:", choice?.newName, disabled, (name) => {
+    whereNode.textContent = destination("new:", name);
+    if (onRunChoice) onRunChoice(card.id, "newName", name);
+  });
   const agentNode = el("strong", { text: nameOf(chosenAgent) });
   const folderSelect = el(
     "select",
@@ -758,7 +784,8 @@ function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoi
       attrs: { "aria-describedby": "approval-run-where-" + suffix },
       on: {
         change: (ev) => {
-          whereNode.textContent = pathOf(ev.target.value);
+          create.toggle(ev.target.value === "new:");
+          whereNode.textContent = destination(ev.target.value, create.input.value);
           if (onRunChoice) onRunChoice(card.id, "repo", ev.target.value);
         },
       },
@@ -803,6 +830,7 @@ function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoi
           })
         : null,
     ),
+    create.field,
     el(
       "p",
       { class: "approval-run-where hint", id: "approval-run-where-" + suffix },
@@ -1109,7 +1137,8 @@ export function buildApprovalCard(
     if (!run || !runChoicesNode) return null;
     const folder = runChoicesNode.querySelector("select.approval-run-folder");
     const agent = runChoicesNode.querySelector("select.approval-run-agent");
-    return runCardOverrides(run, folder && folder.value, agent && !agent.disabled ? agent.value : "");
+    const repo = folder?.value === "new:" ? "new:" + runChoicesNode.querySelector("input").value.trim() : folder?.value;
+    return runCardOverrides(run, repo, agent && !agent.disabled ? agent.value : "");
   };
 
   if (cardErr) {
@@ -1765,7 +1794,8 @@ export function quickRunFolderChoices(runRoute, projects = null, activeProjectId
       kind: f.kind,
     }));
 
-  let defaultValue = folders[0] ? folders[0].value : "";
+  const scratch = folders.find((f) => f.kind === "scratch");
+  let defaultValue = scratch && !activeProjectId ? scratch.value : folders[0]?.value || "";
   if (activeProjectId && Array.isArray(projects)) {
     const proj = projects.find((p) => p && p.id === activeProjectId && p.folder);
     if (proj) {
@@ -2074,6 +2104,8 @@ function buildQuickRunPanel({
     ),
   );
 
+  const createFolder = newFolderField("chat-quick-run-name", chosenFolder === "new:", quickRun.newName, busy,
+    (name) => onChangeQuickRun?.("newName", name));
   const folderSelect = el(
     "select",
     {
@@ -2081,6 +2113,7 @@ function buildQuickRunPanel({
       disabled: busy || !folders.length,
       on: {
         change: (ev) => {
+          createFolder.toggle(ev.target.value === "new:");
           if (onChangeQuickRun) onChangeQuickRun("folder", ev.target.value);
         },
       },
@@ -2189,6 +2222,7 @@ function buildQuickRunPanel({
         }),
         folderSelect,
       ),
+      createFolder.field,
     ),
     workflowField,
     el(

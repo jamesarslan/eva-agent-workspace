@@ -481,6 +481,8 @@ fn failure_phrase(tool_name: &str, args: &Value, output: &ToolOutput) -> String 
     let clean_reason = sanitize_user_phrase(raw_summary, tool_name, "");
 
     match tool_name {
+        "read_file" if output.content.contains("outside the open workspace") =>
+            "File outside this workspace. Attach it or open its folder.".to_string(),
         "read_file" => match clean_rel_path(args.get("path").and_then(Value::as_str)) {
             Some(path) => format!("Could not read {path}"),
             None => "Could not read that file".to_string(),

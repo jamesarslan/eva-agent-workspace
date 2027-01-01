@@ -1976,6 +1976,20 @@ async fn api_launch_wb(
             wb.run_folders.push(s.clone());
             s
         }
+    } else if let Some(name) = requested_repo.strip_prefix(run_folders::NEW_PREFIX) {
+        let config = wb.clone();
+        let name = name.to_owned();
+        let created = tokio::task::spawn_blocking(move || {
+            let dest = run_folders::new_destination(&config, &name)?;
+            run_folders::create_destination(&config, &dest)
+        }).await;
+        match created {
+            Ok(Ok(real)) => real.display().to_string(),
+            Ok(Err(why)) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+                "error": why, "code": "invalid_folder_name"
+            }))).into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     } else if requested_repo.eq_ignore_ascii_case(run_folders::SCRATCH_WORD) {
         match run_folders::check(&wb, requested_repo) {
             Ok(real) => match run_folders::ensure_git_scratch_dir(&real) {

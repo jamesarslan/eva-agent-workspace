@@ -35,6 +35,9 @@ pub(crate) fn out_of_reach(workspace: &Workspace, tool: &str, args: &Value) -> O
 pub(super) fn missing_path_error(workspace: &Workspace, raw_path: &str, reason: &str) -> String {
     let raw_path = &*workspace.inside(raw_path);
     if Path::new(raw_path.trim()).is_absolute() {
+        if reason.contains("absolute path") || reason.contains("leaves the workspace") {
+            return format!("{reason}. This file is outside the open workspace. Ask the owner to attach it or open its folder. Do not retry via a command or another agent.");
+        }
         return reason.to_string();
     }
     if reason.contains("leaves the workspace") {

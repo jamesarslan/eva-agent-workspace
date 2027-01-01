@@ -4110,6 +4110,9 @@ async function submitNewRun() {
     focusById(focusId);
     announce(message);
   };
+  if (folder.kind === "new" && !String(nr.subfolder || "").trim()) {
+    return fail("subfolder", "Name the new folder first.", "new-run-subfolder");
+  }
   const subProblem = checkSubfolder(nr.subfolder);
   if (subProblem) return fail("subfolder", subProblem, "new-run-subfolder");
   const task = String(nr.task || "").trim();
@@ -9411,7 +9414,7 @@ function closeChatQuickRun() {
 
 function changeChatQuickRun(field, value) {
   const qr = state.chatQuickRun;
-  if (!["task", "profile", "workflow", "folder"].includes(field)) return;
+  if (!["task", "profile", "workflow", "folder", "newName"].includes(field)) return;
   qr[field] = value;
   if (field === "task" && qr.errorField === "task" && String(value || "").trim()) {
     qr.error = "";
@@ -9472,7 +9475,7 @@ async function submitChatQuickRun() {
   try {
     const res = await startRun({
       dotId: RUNS_DOT_ID,
-      repo: folder.value,
+      repo: folder.kind === "new" ? "new:" + String(qr.newName || "").trim() : folder.value,
       profile: chosenProfile,
       workflow,
       task,
@@ -9489,6 +9492,11 @@ async function submitChatQuickRun() {
     }
     qr.open = false;
     qr.task = "";
+    if (folder.kind === "new") {
+      folder.name = qr.newName.trim();
+      qr.newName = "";
+      qr.folder = "";
+    }
     if (String(state.chatDraft || "").trim() === task) {
       state.chatDraft = "";
     }

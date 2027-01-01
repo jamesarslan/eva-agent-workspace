@@ -10948,7 +10948,12 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
         { kind: "scratch", path: "/home/user/eva-scratch", name: "eva-scratch", exists: false, inside: true },
       ],
     };
-    const fresh = chat.runCardChoices(run, route);
+    const newRoute = { ...route, allow_new_folder: true };
+    const manual = chat.quickRunFolderChoices(newRoute);
+    if (manual.defaultValue !== "scratch") issues.push("general chat selected a project");
+    const fresh = chat.runCardChoices(run, newRoute);
+    if (!fresh.folders.some((f) => f.value === "new:" && f.label.includes("Create folder"))) issues.push("missing new folder choice");
+    if (!fresh.folders.some((f) => f.value === "scratch" && f.label.includes("No project"))) issues.push("missing no project choice");
     const scratchOption = fresh.folders.find((f) => f.path === "/home/user/eva-scratch");
     if (!scratchOption || scratchOption.value !== "scratch") issues.push("a missing scratch folder must be asked for by name: " + JSON.stringify(fresh.folders));
     if (JSON.stringify(chat.runCardOverrides(run, "scratch", "omp-gemini")) !== JSON.stringify({ repo: "scratch" })) issues.push("scratch override");

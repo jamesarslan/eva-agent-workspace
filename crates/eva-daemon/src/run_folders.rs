@@ -29,6 +29,58 @@ use crate::config::{expand_tilde, home_dir, WorkbenchPluginConfig};
 /// What a caller passes as the folder to run in the scratch folder.
 pub const SCRATCH_WORD: &str = "scratch";
 
+/// Only the owner-facing launch and approval forms accept this choice. A
+/// model-provided repo always goes through the existing-folder check.
+pub const NEW_PREFIX: &str = "new:";
+
+pub fn new_destination(wb: &WorkbenchPluginConfig, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    let upper = name.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "NUL" | "PRN" | "AUX")
+        || upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT"))
+            .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit());
+    if name.is_empty() || name.len() > 80 || reserved
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return Err("Choose a short folder name using letters, numbers, spaces, dashes or underscores.".into());
+    }
+    let root = absolute(&wb.effective_scratch_repo().to_string_lossy(), &working_dir());
+    let root = real_folder(&root).unwrap_or(root);
+    if too_wide(&root, &home_dir()) {
+        return Err("Choose a dedicated scratch folder before creating a workspace.".into());
+    }
+    let path = root.join(name);
+    if path.symlink_metadata().is_ok() {
+        return Err("That folder name is taken. Choose a new name.".into());
+    }
+    Ok(path)
+}
+
+/// Check the exact destination again after approval. Never initialise Git
+/// inside a pre-existing directory or follow a replaced parent to a new root.
+pub fn create_destination(wb: &WorkbenchPluginConfig, path: &Path) -> Result<PathBuf, String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if new_destination(wb, name)? != path {
+        return Err("The scratch folder changed. Choose a folder again.".into());
+    }
+    let parent = path.parent().ok_or("Missing scratch folder.")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if real_folder(parent).as_deref() != Some(parent) || too_wide(parent, &home_dir()) {
+        return Err("The scratch folder changed. Choose a folder again.".into());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|e| format!("Could not create that folder ({e})."))?;
+    if check(wb, &path.to_string_lossy()).as_deref() != Ok(path) {
+        return Err("The new folder is outside the chosen workspace.".into());
+    }
+    ensure_git_scratch_dir(path)
+}
+
 /// One folder a run may start in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -444,6 +496,31 @@ mod tests {
             assert!(listed_root.iter().any(|f| f.kind == "default" && !f.inside));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_jobs_create_only_a_fresh_child_of_scratch_after_approval() {
+        let dir = temp_dir("new");
+        let scratch = dir.join("jobs");
+        let wb = cfg(&dir.join("demo-repo"), &scratch, &[]);
+        for name in ["", "..", ".git", "../escape", "/abs", "sub/path", "X:drive", "a\\b", "COM1"] {
+            assert!(new_destination(&wb, name).is_err(), "{name}");
+        }
+        let path = new_destination(&wb, "Demo job").unwrap();
+        assert_eq!(path, scratch.join("Demo job"));
+        assert!(!scratch.exists());
+        assert!(create_destination(&wb, &dir.join("Demo job")).is_err());
+        assert_eq!(create_destination(&wb, &path).unwrap(), path);
+        assert!(path.join(".git").is_dir());
+        assert!(create_destination(&wb, &path).is_err());
+        #[cfg(unix)]
+        {
+            let other = new_destination(&wb, "another").unwrap();
+            std::os::unix::fs::symlink(&dir, &other).unwrap();
+            assert!(create_destination(&wb, &other).is_err());
+            assert!(!dir.join(".git").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1436,6 +1436,7 @@ impl Harness {
                 session.add_note("Recent reads returned the same material. Use the evidence you have to answer now. Only read again if a different passage or source could resolve a specific gap.".to_string());
             }
             let mut specs = self.active_tool_specs(session);
+            specs.retain(|spec| repeats.pause_reason(&spec.name).is_none());
             let mut view = self.make_room(
                 model,
                 session,
@@ -2093,6 +2094,12 @@ impl Harness {
                     },
                 )?;
 
+                // Also handle actions batched in one provider response, and stale tool lists.
+                if let Some(reason) = repeats.pause_reason(&call.name) {
+                    teaching_refusals += 1;
+                    answer_without_running(session, on_event, call, reason.to_string(), reason.to_string())?;
+                    continue;
+                }
                 let exact_key = exact_call_key(&call.name, &parsed_args);
 
                 let answer_chars = teaching_result_token_budget(window_tokens) * 4;
@@ -2298,6 +2305,13 @@ impl Harness {
                     None => tool.run_with_budget(exec_args, &ctx, self.config.max_steps.saturating_sub(steps)),
                 };
                 steps = steps.saturating_add(extra_steps);
+                repeats.note_delivery(&call.name, output.is_error);
+                if output.is_error && call.name == "send_file" {
+                    output.content.push(' ');
+                    output.content.push_str(repeats.pause_reason(&call.name).unwrap_or(
+                        "Do not guess other paths or launch a job to find this file. For job output, use check_runs and its exact run_id and relative filename."
+                    ));
+                }
                 let code = output.summary.strip_prefix("exit ").and_then(|code| code.parse().ok()).filter(|_| output.is_error);
                 if let Some(hook) = &self.config.secret_hook {
                     output.content = hook.scrub_output(&output.content);

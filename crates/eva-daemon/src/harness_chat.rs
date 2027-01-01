@@ -79,7 +79,7 @@ pub const UNTRUSTED_CONTENT_INSTRUCTION: &str =
 
 /// Added to the chat instructions when `check_runs` is offered.
 pub const CHECK_RUNS_INSTRUCTION: &str =
-    "Before you say anything about a job you started, call check_runs: it tells you whether the job finished and which files it made in its folder, so never guess that a job is still running or say you cannot reach its files.";
+    "Before you say anything about a job you started, call check_runs: it tells you whether the job finished and which files it made in its folder, so never guess that a job is still running or say you cannot reach its files. A launch is only a handoff. Report the actual state once, then let the owner follow it in Runs. Use the exact run_id and relative path for a job file. Never start a job to locate a browser screenshot or to bypass file restrictions.";
 /// Added to the chat instructions when `send_file` is offered.
 pub const SEND_FILE_INSTRUCTION: &str =
     "You can send the owner a file on Telegram with send_file (a file a finished job made, or one in your workspace); the owner is asked to approve while the tool runs, so when send_file answers that the file was sent it has already arrived. Never say you cannot send files on Telegram. Messages to anyone else still go through drafts and approval.";
@@ -2498,7 +2498,7 @@ impl Tool for StartWorkbenchRunTool {
                 },
                 "repo": {
                     "type": "string",
-                    "description": "Optional. Leave this out for any work on the owner's project or on existing code (fixing, changing, testing, reviewing): the run then uses the main project, or, when this chat belongs to a project, that project's folder. Give an absolute or ~/ path only when the owner named another folder. Give \"scratch\" only for a stand-alone one-off job that makes something new and touches no existing file (a picture, a 3D scene, a quick experiment): it then runs in Eva's scratch folder."
+                    "description": "Use the chat project for project work. Give an absolute or ~/ folder only if named by the owner. For a separate task, set repo to \"scratch\". A new job cannot grant file access."
                 },
                 "profile": {
                     "type": "string",
@@ -2679,6 +2679,12 @@ impl Tool for StartWorkbenchRunTool {
                             // stay what the card showed. The launch checks the folder again.
                             let mut what = Vec::new();
                             if let Some(repo) = changes.repo {
+                                if changes.create_folder {
+                                    let wb = route::effective_workbench(&self.cfg, &self.db);
+                                    if let Err(why) = crate::run_folders::create_destination(&wb, Path::new(&repo)) {
+                                        return ToolOutput::err(format!("The run did not start. {why}"));
+                                    }
+                                }
                                 repo_label = route::repo_name(&repo);
                                 what.push(format!("the folder to {repo_label}"));
                                 params.repo = Some(repo);
@@ -2721,7 +2727,7 @@ impl Tool for StartWorkbenchRunTool {
         }
         if out.started {
             ToolOutput::ok(
-                format!("{}{changed_note}", out.message),
+                format!("{}{changed_note} This job continues separately. Check its status with check_runs. Report what is pending and let the owner follow it in Runs. Do not start a second job or poll repeatedly.", out.message),
                 format!("Started Workbench run in {repo_label}"),
             )
         } else {
@@ -9116,6 +9122,50 @@ pub(crate) mod tests {
         assert!(scratch.is_dir());
         assert_eq!(runs_in(&log).iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), [scratch.display().to_string()]);
         assert_eq!(f.db.get_approval(&card.id).unwrap().unwrap().title, "Start a Workbench run in one-off");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_workspace_is_created_once_and_the_next_handoff_is_suppressed() {
+        let f = project_fixture("approve-named");
+        let log = f.dir.join("runs.log");
+        let fake_wb = wb_that_logs_runs(&f.dir, &log);
+        let scratch = f.dir.join("one-off");
+        at_balanced(&f.db);
+        crate::approvals_exec::recover(&f.db).unwrap();
+        let (mock_url, recorded) = spawn_scripted_openai(vec![
+            sse_tool_call("c-run", "start_workbench_run", r#"{"task":"Make a small terminal game"}"#),
+            sse_tool_call("c-second", "start_workbench_run", r#"{"task":"Locate the screenshot"}"#),
+            sse_text("Started."),
+        ]);
+        let mut cfg = make_test_cfg(&mock_url, &f.ws, &fake_wb, &f.repo);
+        cfg.workbench.scratch_repo = scratch.display().to_string();
+        let (_rt, base) = serve_approval_routes(&cfg, &f.db, None);
+        let (cfg_t, db_t) = (cfg.clone(), f.db.clone());
+        let turn = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            run_harness_turn_with_env(
+                &cfg_t, &db_t, &dot_with_cap("eva", "orchestrator"), "eva", "", "t-scratch", "owner", "make a small terminal game",
+                &crate::router::no_progress, &no_delta, &cancel, None, &BinEnv::default(),
+            )
+        });
+        let card = pending_harness_card(&f.db);
+        assert!(!scratch.exists(), "the scratch folder is not made before it is chosen");
+        let (code, _) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": "new:../escape" } }));
+        assert_eq!(code, 422);
+        assert!(!scratch.exists());
+        let (code, body) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": "new:Demo job" } }));
+        assert_eq!(code, 200, "{body}");
+        turn.join().unwrap().unwrap();
+        let scratch = scratch.join("Demo job");
+        assert!(scratch.join(".git").is_dir());
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(last_tool_result_in_request(&calls[2]).contains("already started"));
+        assert!(!calls[1]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "start_workbench_run"));
+        assert_eq!(runs_in(&log).iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), [scratch.display().to_string()]);
+        assert_eq!(f.db.get_approval(&card.id).unwrap().unwrap().title, "Start a Workbench run in Demo job");
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
