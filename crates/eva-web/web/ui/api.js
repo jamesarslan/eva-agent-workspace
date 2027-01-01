@@ -10,6 +10,9 @@ const trialHost = typeof location !== "undefined" && ["127.0.0.1", "localhost", 
 export let trialPage = trialHost && new URLSearchParams(location.search).get("trial") === "1";
 // The sign-in of a trial or of another computer's Eva. It ends with the page.
 let pageToken = "";
+// Only a hint for this page. The daemon checks Access independently on every request.
+let browserSession = false;
+export const usesBrowserAccess = () => browserSession;
 
 let unauthorizedHandler = null;
 let connectionHandler = null;
@@ -44,6 +47,7 @@ export function getToken() {
 
 export function setToken(token, { remember = false } = {}) {
   sessionRevision++;
+  browserSession = false;
   const clean = String(token || "").trim();
   if (trialPage || elsewhere) {
     pageToken = clean;
@@ -92,7 +96,7 @@ export function clearToken() {
 }
 
 export function hasToken() {
-  return Boolean(getToken());
+  return browserSession || Boolean(getToken());
 }
 
 export function onUnauthorized(fn) {
@@ -204,8 +208,11 @@ export function buildHeaders({ skipAuth = false, accept = "application/json", ex
     headers["Content-Type"] = "application/json";
   }
   if (!skipAuth) {
-    const token = getToken();
-    if (token) headers.Authorization = "Bearer " + token;
+    if (browserSession) headers["X-Eva-Browser"] = "1";
+    else {
+      const token = getToken();
+      if (token) headers.Authorization = "Bearer " + token;
+    }
     // Somebody looks at Eva, so she needs no notification for what waits.
     if (globalThis.document?.hasFocus?.()) headers["X-Eva-In-Front"] = "1";
   }
@@ -369,8 +376,16 @@ export async function streamLines(path, body, { signal, headers: extra, onLine }
   }
 }
 
-export async function fetchHealth({ signal } = {}) {
-  const health = await request("/api/health", { skipAuth: true, signal });
+export async function fetchHealth({ signal, bootstrap = false } = {}) {
+  const checkAccess = bootstrap && !trialPage && !elsewhere && globalThis.location?.protocol === "https:";
+  const revision = sessionRevision;
+  const health = await request("/api/health", { skipAuth: true, signal,
+    ...(checkAccess ? { headers: { "X-Eva-Browser": "1" }, redirect: "error" } : {}) });
+  if (checkAccess && revision === sessionRevision && health?.browser_session === true &&
+      health?.bearer_auth_enforced === true && !health.trial && !getToken()) {
+    browserSession = true;
+    sessionRevision++;
+  }
   // The same trial can be reopened without the CLI's non-secret URL hint.
   if (trialHost && health?.trial === true) trialPage = true;
   return health;

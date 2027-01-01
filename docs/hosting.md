@@ -251,6 +251,29 @@ On Linux with cgroup v2, the workbench uses the smaller of available host RAM an
 remaining memory under visible cgroup limits. A low reading can delay or block a new
 worker. This check does not reserve memory for jobs that start at the same time.
 
+## Sign in to the dashboard with Cloudflare Access
+
+By default, the dashboard asks for an Eva token. For a personal hub, you can let one owner use
+Cloudflare Access instead. Put the entire HTTPS site behind Access with an exact email policy.
+Run the tunnel on the same host, connect it to Eva over loopback and keep an Eva bearer token
+configured. In the host's `eva.toml`, use the public hostname, first label of the Access team
+domain, Application Audience (AUD) tag and owner's email.
+
+```toml
+[server.browser_access]
+host = "hub.example.com"
+team = "demo"
+audience = "replace-with-the-application-audience"
+email = "owner@example.com"
+```
+
+Restart Eva and open the dashboard in a browser with no saved Eva token. Eva checks the
+[signed Access identity](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
+and same-origin browser request each time. This sign-in never sends the Eva token to the page.
+Pairing another device still requires an Eva token. Hosted Chat and Native Work keep their own
+checks and need matching grants below. Signing out can end [other Access sessions](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/).
+Remove the table and restart Eva to turn off this option.
+
 ## Create assistants in hosted Chat
 
 Put the entire site behind Cloudflare Access with an exact owner email policy and keep Eva sign-in enabled.
@@ -295,7 +318,7 @@ preselect = false
 
 Open **Work → Start a Work session → Eva Native**, select a project and turn on **Project tools**. Choose **Allow everything for this session**. Review the two optional exceptions before starting. This can run commands, send messages and change or delete files as you. Keep a backup. Set `preselect = true` only if you want that box checked for new Native sessions. You still confirm at launch. Switch modes to stop automatic approvals.
 
-Eva checks the desktop browser origin, local tunnel connection, Eva bearer and signed [Access application token](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). The issuer, audience, expiry and email must match. A forwarded email alone cannot turn it on. If a signing key just rotated, allow up to five minutes for a refresh. A phone, messaging app or another computer does not inherit this access. Pairing machines and changing the host safety level still require local setup.
+Eva checks the desktop browser origin, local tunnel connection, Eva sign-in and signed [Access application token](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). The issuer, audience, expiry and email must match. A forwarded email alone cannot turn it on. If a signing key just rotated, allow up to five minutes for a refresh. A phone, messaging app or another computer does not inherit this access. Pairing machines and changing the host safety level still require local setup.
 
 With the same setup and Turbo active, the verified owner can open **Usage** and read or save **Your preferences** and **Facts and decisions** under **Agents → Memory**. **Save notes** changes only those two fields. Edit an agent’s tools, permissions and other settings on the computer running Eva.
 

@@ -14,7 +14,7 @@ bind = "127.0.0.1:4310"
 cf_access_allowed_emails = ["owner@example.com"]
 ```
 
-When `cf_access_allowed_emails` is non-empty, `eva-d` enforces that incoming requests carry a matching `Cf-Access-Authenticated-User-Email` header (or a valid `EVA_API_BEARER_TOKEN` for API/mobile clients).
+When `cf_access_allowed_emails` is non-empty, the dashboard requires a matching `Cf-Access-Authenticated-User-Email` header. The API still requires an Eva token by default. To use Access alone in a browser, follow the [personal dashboard sign-in guide](../../docs/hosting.md#sign-in-to-the-dashboard-with-cloudflare-access) after setting up the tunnel and Access policy.
 
 Verify `eva-d` is healthy locally:
 
