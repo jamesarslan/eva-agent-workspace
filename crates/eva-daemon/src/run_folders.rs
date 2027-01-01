@@ -36,7 +36,7 @@ pub const NEW_PREFIX: &str = "new:";
 /// A pending decision must never create a folder or initialise a repository.
 pub fn scratch_destination(wb: &WorkbenchPluginConfig) -> Result<PathBuf, String> {
     let path = absolute(&wb.effective_scratch_repo().to_string_lossy(), &working_dir());
-    let path = planned_folder(&path)?;
+    let path = planned_folder(&path).map_err(|why| Refusal::Scratch(path.display().to_string(), why).sentence())?;
     if too_wide(&path, &home_dir()) {
         return Err("Choose a dedicated scratch folder before creating a workspace.".into());
     }
