@@ -1083,12 +1083,17 @@ function challengeURL(result, method, row) {
   const url = new URL(result.url);
   if (row.agent === "claude") {
     const params = url.searchParams;
-    const page = result.url.split("?")[0];
+    const callback = params.get("redirect_uri");
+    const back = new URL(callback);
+    const page = url.host + url.pathname;
+    const validCallback = back.protocol === "https:" && callback === back.origin + back.pathname &&
+      ["platform.claude.com", "console.anthropic.com"].includes(back.host) && back.pathname === "/oauth/code/callback";
     if (method !== "claude_code" || "user_code" in result ||
-        !["https://claude.com/cai/oauth/authorize", "https://claude.ai/oauth/authorize"].includes(page) ||
+        url.protocol !== "https:" || result.url.split("?")[0] !== url.origin + url.pathname ||
+        !["claude.com/cai/oauth/authorize", "claude.ai/oauth/authorize"].includes(page) ||
         result.url.includes("#") || /[^!-~]/.test(result.url) ||
         [...params].length !== 8 || params.get("code") !== "true" || params.get("response_type") !== "code" ||
-        !["https://platform.claude.com/oauth/code/callback", "https://console.anthropic.com/oauth/code/callback"].includes(params.get("redirect_uri")) ||
+        !validCallback ||
         params.get("code_challenge_method") !== "S256" || !/^[a-zA-Z0-9:_ -]+$/.test(params.get("scope") || "") ||
         ["state", "client_id", "code_challenge"].some(k => !/^[a-zA-Z0-9_-]{8,512}$/.test(params.get(k) || ""))) throw new Error();
     return url.href;
