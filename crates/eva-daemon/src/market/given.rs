@@ -30,7 +30,7 @@ impl To {
         }
     }
     /// The name the person knows.
-    fn label(&self, db: &EvaDb) -> Result<String, String> {
+    pub(super) fn label(&self, db: &EvaDb) -> Result<String, String> {
         match self {
             Self::Agent(id) => db.get_dot(id)?.filter(|a| a.enabled).map(|a| a.name),
             Self::Project(id) => crate::projects::get_project(db, id)?.map(|p| p.name),
@@ -44,8 +44,14 @@ pub(super) fn set(db: &EvaDb, skill: &Summary, to: &To, on: bool) -> Result<Stri
     let label = to.label(db)?;
     let mut c = db.open_conn()?;
     let t = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| STORAGE)?;
+    set_in(&t, skill, to, on)?;
+    t.commit().map_err(|_| STORAGE)?;
+    Ok(label)
+}
+
+pub(super) fn set_in(t: &rusqlite::Transaction<'_>, skill: &Summary, to: &To, on: bool) -> Result<(), String> {
     let prefs = match to {
-        To::Agent(id) => agent_spaces::read(&t, id)?,
+        To::Agent(id) => agent_spaces::read(t, id)?,
         To::Project(_) => None,
     };
     if prefs.as_ref().is_some_and(|p| p.archived) {
@@ -69,7 +75,7 @@ pub(super) fn set(db: &EvaDb, skill: &Summary, to: &To, on: bool) -> Result<Stri
                     return Err("This agent already has as many skills as it can use.".into());
                 }
             }
-            agent_spaces::saved::change(&t, id, &prefs.options)?;
+            agent_spaces::saved::change(t, id, &prefs.options)?;
         }
         None if on => {
             t.execute("INSERT OR IGNORE INTO market_skill_given(name,kind,id) VALUES (?1,?2,?3)", params![skill.name, kind, id]).map_err(|_| STORAGE)?;
@@ -79,8 +85,7 @@ pub(super) fn set(db: &EvaDb, skill: &Summary, to: &To, on: bool) -> Result<Stri
     if !on {
         t.execute("DELETE FROM market_skill_given WHERE name=?1 AND kind=?2 AND id=?3", params![skill.name, kind, id]).map_err(|_| STORAGE)?;
     }
-    t.commit().map_err(|_| STORAGE)?;
-    Ok(label)
+    Ok(())
 }
 
 /// Skills by lower-case name that this agent has without its own list, or that it has in this project.

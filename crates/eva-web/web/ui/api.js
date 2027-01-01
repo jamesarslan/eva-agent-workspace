@@ -114,11 +114,14 @@ function reportConnection(state, label) {
 // Reject every 401 locally. Only ask for sign-in if it belongs to the
 // current session. A remembered login can also change in another tab.
 function rejectUnauthorized(revision, headers, notify = true) {
+  const message = headers["X-Eva-Browser"] === "1"
+    ? "Your Cloudflare Access session ended. Reload this page to sign in again."
+    : plainErrorMessage(401, null);
   if (revision === sessionRevision && headers.Authorization === buildHeaders().Authorization) {
     reportConnection("warn", "Sign in needed");
     if (notify && unauthorizedHandler) unauthorizedHandler();
   }
-  throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
+  throw new ApiError(message, { status: 401, unauthorized: true });
 }
 
 function plainErrorMessage(status, body) {

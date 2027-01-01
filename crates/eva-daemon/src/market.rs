@@ -2,6 +2,7 @@
 //! A download is an in-memory preview. Only the exact reviewed text can be
 //! installed, and a separate agent selection is required before it is offered.
 pub(crate) mod copy;
+mod card;
 pub(crate) mod find;
 pub(crate) mod given;
 mod remote;
@@ -250,16 +251,22 @@ fn install(db: &EvaDb, package: &Package, digest: &str) -> Result<Summary, Strin
     if digest != summary.digest {
         return Err(EXPIRED.into());
     }
+    let mut c = db.open_conn()?;
+    let t = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORAGE)?;
+    insert(&t, package, &summary)?;
+    t.commit().map_err(|_| STORAGE)?;
+    Ok(summary)
+}
+
+fn insert(t: &rusqlite::Transaction<'_>, package: &Package, summary: &Summary) -> Result<(), String> {
     if starters()
         .iter()
         .any(|(s, _)| s.name.eq_ignore_ascii_case(&summary.name))
     {
         return Err("Eva includes a starter skill with this name. Choose a different name.".into());
     }
-    let mut c = db.open_conn()?;
-    let t = c
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| STORAGE)?;
     if t.query_row("SELECT COUNT(*) FROM market_skills", [], |row| {
         row.get::<_, usize>(0)
     })
@@ -272,9 +279,9 @@ fn install(db: &EvaDb, package: &Package, digest: &str) -> Result<Summary, Strin
         .execute(
             "INSERT OR IGNORE INTO market_skills(digest,name,summary,package,installed_at) VALUES (?1,?2,?3,?4,date('now'))",
             params![
-                digest,
+                summary.digest,
                 summary.name,
-                serde_json::to_string(&summary).map_err(|_| STORAGE)?,
+                serde_json::to_string(summary).map_err(|_| STORAGE)?,
                 serde_json::to_string(package).map_err(|_| STORAGE)?
             ],
         )
@@ -285,8 +292,7 @@ fn install(db: &EvaDb, package: &Package, digest: &str) -> Result<Summary, Strin
                 .into(),
         );
     }
-    t.commit().map_err(|_| STORAGE)?;
-    Ok(summary)
+    Ok(())
 }
 /// Install a one-file skill and return the name that agents use for it.
 #[cfg(test)]
@@ -768,8 +774,17 @@ pub(super) async fn act(
         Ok(actor) => actor,
         Err(e) => return e.into_response(),
     };
-    if !agent_spaces::same_desktop(peer, &headers) {
-        return (StatusCode::FORBIDDEN,Json(json!({"error":"Open Eva on the computer running it to browse or change the library."}))).into_response();
+    if !agent_spaces::same_desktop(peer.clone(), &headers) {
+        let mut values = headers.get_all("x-eva-skill-card").iter();
+        let message = values.next().and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
+        if let (Some(message), Ok(Json(action))) = (message.filter(|n| *n > 0), action) {
+            if values.next().is_none() && card::supported(&action)
+                && crate::work_access::chat_owner(&st, peer, &headers, true).await
+            {
+                return result(move || card::run(&st.db, message, action, &actor)).await;
+            }
+        }
+        return (StatusCode::FORBIDDEN,Json(json!({"code":"skill_access","error":"Use the skill card in a verified owner chat. Open Eva on the computer running it for other library changes."}))).into_response();
     }
     let Ok(Json(action)) = action else {
         return (

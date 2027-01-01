@@ -311,6 +311,8 @@ pub struct EvaDb {
     path: PathBuf,
     /// Only true for a reviewed, same-origin stream from this desktop.
     pub(crate) direct_chat: bool,
+    /// A signed Chat owner may ask for a skill card, with no desktop privileges.
+    pub(crate) hub_skills: bool,
     /// A signed hub turn may request a draft after it ends. No desktop privileges.
     pub(crate) hub_dream: bool,
     /// The message was written on another computer of the owner. See [`EvaDb::work_level`].
@@ -394,6 +396,7 @@ impl EvaDb {
             path,
             turn: None,
             direct_chat: false,
+            hub_skills: false,
             hub_dream: false,
             from_afar: false,
             mentions: false,

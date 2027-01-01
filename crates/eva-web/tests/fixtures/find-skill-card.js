@@ -23,6 +23,12 @@ const project = { id: "p1", name: "demo-repo" };
 const notice = data => ({ kind: "find_skill", text: "Skills about video from the public hubs. Nothing is added yet.", data });
 
 // In a chat of a project: three candidates, for this project first.
+const currentFetch = window.fetch;
+const scopes = [];
+window.fetch = (url, opts) => {
+  if (url === "/api/market") scopes.push(opts?.headers?.["X-Eva-Skill-Card"]);
+  return currentFetch(url, opts);
+};
 answers["GET /api/dots/eva/messages"] = () => ({ dot_id: "eva", thread_id: "th-main", messages: [
   { id: 1, dot_id: "eva", sender: "user", turn_id: "one", turn_outcome: "done", content: "add a video skill" },
   { id: 2, dot_id: "eva", sender: "assistant", turn_id: "one", content: "I found three.", created_at: new Date().toISOString(), notices: [notice({ query: "video", items, problems: [], project })] }] });
@@ -53,6 +59,8 @@ await wait(() => rowOf("b").textContent.includes("Added for Eva"), "added for th
 press("Take it back", rowOf("b"));
 await wait(() => button("Add for Eva", rowOf("b")), "taken back");
 check(sent("take")[0].to.agent === "eva", "from whom");
+check(scopes.length >= 5 && scopes.every(id => id === "2"), "only the saved answer scopes the card");
+window.fetch = currentFetch;
 
 // Nobody asked yet: one press searches. Nothing found is said on the same card.
 const { messageCard } = await import("/ui/message-cards.js");

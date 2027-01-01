@@ -476,6 +476,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_verified_phone_can_add_only_the_skill_and_targets_on_a_saved_chat_card() {
+        use crate::market;
+        use axum::{extract::State, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, mut h) = browser();
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.server.browser_access = Some(owner.clone());
+        cfg.server.chat_access = Some(owner);
+        h.insert("user-agent", "Mozilla/5.0 Mobile".parse().unwrap());
+        h.insert("sec-ch-ua-mobile", "?1".parse().unwrap());
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        let db = &st.db;
+        let folder = dir.path().canonicalize().unwrap();
+        db.open_conn().unwrap().execute(
+            "INSERT INTO projects(id,name,folder,created_at) VALUES ('p1','demo-repo',?1,'')",
+            [folder.to_str().unwrap()]).unwrap();
+        let thread = db.create_thread_in_project("eva", "Demo", Some("p1")).unwrap();
+        let item = market::find::written(db, "trim-video", "Use to cut a clip.", "Check the length.").unwrap().shown;
+        let other = market::find::written(db, "other-video", "Use to cut a clip.", "Read the clip.").unwrap().shown;
+        let notice = crate::db::MessageNotice::card(crate::find_skill::NOTICE, "Check this.", json!({
+            "query":"video", "items":[item], "project":{"id":"p1","name":"demo-repo"}
+        }));
+        let message = db.append_message_with_notices("eva", &thread.id, "assistant", "demo", "Review", &[notice]).unwrap();
+        h.insert("x-eva-skill-card", message.id.to_string().parse().unwrap());
+        let post = |headers:HeaderMap, body| market::act(State(st.clone()), peer, headers,
+            Ok(Json(serde_json::from_value(body).unwrap())));
+        let id = &item["id"];
+        let add = json!({"op":"add","id":id,"to":{"agent":"eva"}});
+        for key in ["origin","x-eva-agent","cf-access-jwt-assertion","x-eva-skill-card"] {
+            let mut missing = h.clone();
+            missing.remove(key);
+            assert_eq!(post(missing, add.clone()).await.status(), 403, "{key}");
+        }
+        assert_eq!(post(h.clone(), json!({"op":"health"})).await.status(), 403);
+        for bad in [
+            json!({"op":"find","query":"unrelated"}),
+            json!({"op":"found","id":other["id"]}),
+            json!({"op":"holders","ids":[other["id"]]}),
+            json!({"op":"add","id":other["id"],"to":{"agent":"eva"}}),
+            json!({"op":"add","id":id,"to":{"agent":"scout"}}),
+            json!({"op":"add","id":id,"to":{"project":"p2"}}),
+        ] {
+            assert_eq!(post(h.clone(), bad).await.status(), 400);
+        }
+        assert!(market::installed_for_test(db).is_empty());
+        assert_eq!(post(h.clone(), json!({"op":"found","id":id})).await.status(), 200);
+        assert_eq!(post(h.clone(), add.clone()).await.status(), 200);
+        assert_eq!(post(h.clone(), json!({"op":"holders","ids":[id]})).await.status(), 200);
+        assert_eq!(post(h.clone(), json!({"op":"take","id":id,"to":{"agent":"eva"}})).await.status(), 200);
+        let project = json!({"op":"add","id":id,"to":{"project":"p1"}});
+        assert_eq!(post(h.clone(), project.clone()).await.status(), 200);
+        let held = post(h.clone(), json!({"op":"holders","ids":[id]})).await;
+        let bytes = axum::body::to_bytes(held.into_body(), 4096).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["items"][id.as_str().unwrap()]["to"], json!(["project:p1"]));
+        for change in ["shown=0","shown=1,sandbox_enabled=1"] {
+            db.open_conn().unwrap().execute(&format!("UPDATE projects SET {change} WHERE id='p1'"), []).unwrap();
+            assert_eq!(post(h.clone(), project.clone()).await.status(), 400);
+        }
+        crate::projects::set_thread_project(db, &thread.id, None).unwrap();
+        assert_eq!(post(h, add).await.status(), 400);
+    }
+
+    #[tokio::test]
     async fn verified_hub_owner_can_read_usage_and_edit_only_agent_notes() {
         use crate::{agent_spaces, agent_usage};
         use axum::{
