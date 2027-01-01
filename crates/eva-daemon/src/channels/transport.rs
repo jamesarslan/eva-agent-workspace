@@ -165,7 +165,7 @@ impl Clients for Official {
     }
 }
 
-const MESSAGE_TTL: i64 = 10 * 60;
+pub(super) const MESSAGE_TTL: i64 = 10 * 60;
 const MAX_PROMPT: usize = 4096;
 
 pub(super) struct Incoming {

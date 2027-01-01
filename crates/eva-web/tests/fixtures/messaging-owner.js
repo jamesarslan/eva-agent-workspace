@@ -45,7 +45,7 @@
   const projects = Array.from({ length: 34 }, (_, i) => ({ id: "p" + i, name: i < 2 ? "Orbit" : "Area " + i }));
   const bot = { id, kind: "telegram", label: "Updates", state: "pairing", bot_name: "example_bot", project_ids: [],
     expires_at: new Date(Date.now() + 580000).toISOString(), pair_url: url };
-  let report = { preview: false, can_connect: true, legacy_telegram: false, projects, accounts: [] };
+  let report = { linked_whatsapp: "Waiting for a linked phone.", preview: false, can_connect: true, legacy_telegram: false, projects, accounts: [] };
   const original = window.fetch, open = window.open;
   const writes = [], launches = [], violations = [];
   let reads = 0, delay, release, fail = false, timer;
@@ -93,6 +93,7 @@
     draw();
     $("#settings-cat-messaging").click();
     await wait(() => find("Add bot"), "owner permissions");
+    check(panel().textContent.includes("Waiting for a linked phone."), "linked device status");
     click("Add bot");
     const token = field("token");
     check(token.type === "password" && token.autocomplete === "new-password" && !token.value &&

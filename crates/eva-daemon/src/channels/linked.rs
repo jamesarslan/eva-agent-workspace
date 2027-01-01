@@ -1,0 +1,337 @@
+//! Optional, operator-managed WhatsApp linked device. The external bridge
+//! owns pairing. No provider session material or public callback enters Eva.
+use super::*;
+use ring::hmac;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::time::Duration;
+use transport::{Clients, Incoming};
+
+const OFFLINE: &str = "Check the linked device and its local bridge.";
+const INVALID: &str = "Check the private linked device settings.";
+const WAIT: &str = "Waiting for the local bridge and a linked phone.";
+const READY: &str = "Connected. Only listed senders can start private text chats.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Bridge {
+    port: u16,
+    token: String,
+    number: String,
+    allowed: Vec<String>,
+}
+
+impl Bridge {
+    fn validate(&self) -> Result<()> {
+        if self.port < 1024
+            || !(32..=256).contains(&self.token.len())
+            || !self.token.bytes().all(|b| b.is_ascii_graphic())
+            || !api::digits(&self.number, 7, 15)
+            || !(1..=CAPACITY).contains(&self.allowed.len())
+            || self.allowed.iter().enumerate().any(|(i, n)| {
+                !api::digits(n, 7, 15) || n == &self.number || self.allowed[..i].contains(n)
+            })
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn sessions(&self) -> BTreeMap<String, Arc<Session>> {
+        self.allowed
+            .iter()
+            .map(|peer| {
+                // Stable across restarts and list reordering, distinct for every
+                // device-and-sender pair. Don't put phone numbers in actor IDs.
+                let id = Sha256::digest(format!("linked:{}:{peer}", self.number));
+                let link = Link {
+                    id: format!("linked-{id:x}"),
+                    kind: Kind::Whatsapp,
+                    label: format!("Linked · …{}", &peer[peer.len() - 4..]),
+                    peer: peer.clone(),
+                    remote_id: self.number.clone(),
+                    bot_name: String::new(),
+                    project_ids: Vec::new(),
+                    show_progress: false,
+                    scope_revision: 0,
+                    created: Utc::now().timestamp() - transport::MESSAGE_TTL,
+                    existing: false,
+                };
+                let session = Session::new(link, false);
+                let _ = session.keys.set(Arc::new(Keys::default()));
+                (peer.clone(), session)
+            })
+            .collect()
+    }
+
+    fn incoming(&self, event: &Value) -> Option<Incoming> {
+        let sender = event["senderId"].as_str()?;
+        let peer = sender.strip_suffix("@s.whatsapp.net")?;
+        let chat = event["chatId"].as_str()?;
+        let bot = format!("{}@s.whatsapp.net", self.number);
+        if !self.allowed.iter().any(|n| n == peer)
+            || !event["botIds"].as_array()?.iter().any(|n| n == &bot)
+            || event["isGroup"] != false
+            || event["fromOwner"] != false
+            || event["readReceiptKey"]["fromMe"] != false
+            || event["hasMedia"] != false
+            || !matches!(
+                event["nativeType"].as_str()?,
+                "conversation" | "extendedTextMessage"
+            )
+            || !(chat == sender
+                || chat
+                    .strip_suffix("@lid")
+                    .is_some_and(|s| api::digits(s, 1, 24)))
+        {
+            return None;
+        }
+        let time = &event["timestamp"];
+        Some(Incoming {
+            peer: peer.into(),
+            id: event["messageId"].as_str()?.into(),
+            sent: time.as_i64().or_else(|| time.as_str()?.parse().ok())?,
+            text: event["body"].as_str()?.trim().into(),
+        })
+    }
+
+    // Ask the loopback listener for its authentication proof before disclosing
+    // the bridge token. Never follow a redirect or use a system proxy.
+    fn request(&self, path: &str, body: Option<Value>) -> Result<Value> {
+        let client = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .timeout(Duration::from_secs(8))
+            .redirects(0)
+            .build();
+        let base = format!("http://127.0.0.1:{}", self.port);
+        let nonce = Uuid::new_v4().simple().to_string();
+        let proof = read(
+            client
+                .get(&format!("{base}/auth-proof"))
+                .set("X-Hermes-Bridge-Challenge", &nonce)
+                .call(),
+        )?;
+        let hex = proof["authProof"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.is_ascii())
+            .ok_or(OFFLINE)?;
+        let mut tag = [0; 32];
+        for (i, b) in tag.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| OFFLINE)?;
+        }
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.token.as_bytes());
+        hmac::verify(&key, nonce.as_bytes(), &tag).map_err(|_| OFFLINE)?;
+        let url = format!("{base}/{path}");
+        let auth = format!("Bearer {}", self.token);
+        read(match body {
+            Some(data) => client
+                .post(&url)
+                .set("Authorization", &auth)
+                .send_json(data),
+            None => client.get(&url).set("Authorization", &auth).call(),
+        })
+    }
+}
+
+fn read(response: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
+    let response = response.map_err(|_| OFFLINE)?;
+    if response.status() != 200 {
+        return Err(OFFLINE);
+    }
+    serde_json::from_reader(response.into_reader().take(4 * 1024 * 1024)).map_err(|_| OFFLINE)
+}
+
+impl Clients for Bridge {
+    fn check(&self, _: &mut Link, _: &Keys) -> Result<()> {
+        Err(INVALID) // only the operator can configure this bridge
+    }
+    fn updates(&self, _: &Keys, _: i64) -> Result<Value> {
+        let health = self.request("health", None)?;
+        if health["status"] != "connected" || health["healthy"] != true {
+            return Err(OFFLINE);
+        }
+        self.request("messages", None)
+    }
+    fn send(&self, link: &Link, _: &Keys, text: &str) -> Result<()> {
+        if link.kind != Kind::Whatsapp
+            || link.remote_id != self.number
+            || !self.allowed.contains(&link.peer)
+        {
+            return Err(INVALID);
+        }
+        let data = json!({"chatId":format!("{}@s.whatsapp.net",link.peer),"message":text});
+        let reply = self.request("send", Some(data))?;
+        if reply["success"] != true || reply["messageId"].as_str().is_none_or(str::is_empty) {
+            return Err(OFFLINE);
+        }
+        Ok(())
+    }
+}
+
+type Status = Arc<Mutex<Option<&'static str>>>;
+
+pub(super) fn start(host: &Hub) {
+    let Some(path) = std::env::var_os("EVA_LINKED_WHATSAPP") else {
+        return;
+    };
+    let status = host.linked.clone();
+    let Ok(bridge) = load(std::path::Path::new(&path)) else {
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(INVALID);
+        return;
+    };
+    let bridge = Arc::new(bridge);
+    // Keep these connections out of both the Meta webhook and the dashboard's
+    // writable link map. Each peer has an independent queue, stop and history.
+    let hub = Hub::new(host.st.clone(), bridge.clone(), 0);
+    let peers = bridge.sessions();
+    *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(WAIT);
+    tokio::spawn(poll(hub, bridge, peers, status));
+}
+
+fn load(path: &std::path::Path) -> Result<Bridge> {
+    use std::os::unix::fs::MetadataExt;
+    let info = path.symlink_metadata().map_err(|_| INVALID)?;
+    if !path.is_absolute()
+        || !info.is_file()
+        || info.len() > 8192
+        || info.mode() & 0o077 != 0
+        || info.nlink() != 1
+    {
+        return Err(INVALID);
+    }
+    let bridge: Bridge =
+        serde_json::from_slice(&std::fs::read(path).map_err(|_| INVALID)?).map_err(|_| INVALID)?;
+    bridge.validate()?;
+    Ok(bridge)
+}
+
+async fn poll(
+    hub: Hub,
+    bridge: Arc<Bridge>,
+    peers: BTreeMap<String, Arc<Session>>,
+    status: Status,
+) {
+    loop {
+        let client = bridge.clone();
+        let result = tokio::task::spawn_blocking(move || client.updates(&Keys::default(), 0)).await;
+        let mut detail = WAIT;
+        let mut delay = 5;
+        if let Ok(Ok(Value::Array(events))) = result {
+            detail = READY;
+            delay = 1;
+            for msg in events.iter().filter_map(|v| bridge.incoming(v)) {
+                if let Some(session) = peers.get(&msg.peer) {
+                    if transport::receive(&hub, session, msg).await.is_err() {
+                        detail = "Could not process an incoming message. Check local storage.";
+                    }
+                }
+            }
+            if peers.values().any(|s| s.lock().send_failed) {
+                detail = "A reply failed. Check the linked device and send /where to try again.";
+            }
+        }
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(detail);
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::HeaderMap, routing::post, Json};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn linked_device_keeps_two_private_senders_separate_and_rejects_other_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::tests::offline_state(tmp.path());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let out = sent.clone();
+        let event = |number: &str| {
+            let jid = format!("{number}@s.whatsapp.net");
+            json!({"botIds":["15550120000@s.whatsapp.net"],"senderId":jid,"chatId":jid,
+                "readReceiptKey":{"fromMe":false},"messageId":"same","fromOwner":false,
+                "isGroup":false,"hasMedia":false,"nativeType":"conversation",
+                "timestamp":Utc::now().timestamp(),"body":"/new"})
+        };
+        let a = event("15550120001");
+        let mut b = event("15550120002");
+        b["chatId"] = json!("12345678@lid");
+        let mut events = vec![a.clone(), a.clone(), b, event("15550120003")];
+        for (field, bad) in [
+            ("botIds", json!([])),
+            ("fromOwner", json!(true)),
+            ("isGroup", json!(true)),
+            ("chatId", json!("123@g.us")),
+            ("senderId", json!("123@lid")),
+            ("nativeType", json!("videoMessage")),
+            ("readReceiptKey", json!({"fromMe":true})),
+        ] {
+            let mut item = a.clone();
+            item[field] = bad;
+            item["messageId"] = json!(field);
+            events.push(item);
+        }
+        let app=Router::new()
+            .route("/auth-proof",get(|h:HeaderMap|async move{
+                assert!(h.get("authorization").is_none());
+                let key=hmac::Key::new(hmac::HMAC_SHA256,&[b'x';32]);
+                let tag=hmac::sign(&key,h["x-hermes-bridge-challenge"].as_bytes());
+                Json(json!({"authProof":tag.as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>()}))
+            }))
+            .route("/health",get(||async{Json(json!({"status":"connected","healthy":true}))}))
+            .route("/messages",get(move |h:HeaderMap|async move{
+                assert_eq!(h["authorization"],format!("Bearer {}","x".repeat(32)));
+                Json(events)
+            }))
+            .route("/send",post(move |Json(v):Json<Value>|async move{
+                out.lock().unwrap().push(v["chatId"].as_str().unwrap().to_string());
+                Json(json!({"success":true,"messageId":"ok"}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let file = tmp.path().join("bridge.json");
+        let cfg = json!({"port":port,"number":"15550120000","token":"x".repeat(32),
+            "allowed":["15550120001","15550120002"]});
+        std::fs::write(&file, cfg.to_string()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load(&file).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut wrong = load(&file).unwrap();
+        wrong.token = "z".repeat(32);
+        assert!(
+            tokio::task::spawn_blocking(move || wrong.request("messages", None))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let bridge = Arc::new(load(&file).unwrap());
+        let hub = Hub::new(db, bridge.clone(), 0);
+        let peers = bridge.sessions();
+        let poller = tokio::spawn(poll(hub.clone(), bridge.clone(), peers, Default::default()));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while sent.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        poller.abort();
+        let restarted = bridge.sessions();
+        let c = hub.st.db.open_conn().unwrap();
+        for session in restarted.values() {
+            let id = session.lock().link.id.clone();
+            let counts:(i64,i64)=c.query_row("SELECT (SELECT count(*) FROM messaging_chats WHERE link=?1),(SELECT count(*) FROM messaging_receipts WHERE link=?1)",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(counts, (1, 1));
+        }
+        let mut replies = sent.lock().unwrap().clone();
+        replies.sort();
+        assert_eq!(
+            replies,
+            ["15550120001@s.whatsapp.net", "15550120002@s.whatsapp.net"]
+        );
+        server.abort();
+    }
+}

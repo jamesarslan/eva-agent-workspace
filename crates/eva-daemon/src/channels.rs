@@ -8,6 +8,8 @@ mod text;
 mod transport;
 pub(crate) use text::text_turn;
 mod whatsapp;
+#[cfg(unix)]
+mod linked;
 
 #[cfg(test)]
 mod tests;
@@ -317,6 +319,7 @@ pub(crate) struct Hub {
     listener: Arc<Mutex<Option<watch::Sender<bool>>>>,
     port: u16,
     failed: Arc<AtomicBool>,
+    linked: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl Hub {
@@ -331,6 +334,7 @@ impl Hub {
             listener: Default::default(),
             port,
             failed: Default::default(),
+            linked: Default::default(),
         }
     }
 
@@ -424,6 +428,10 @@ impl Hub {
         }
         if hub.can_connect() && hub.restore().is_err() {
             hub.failed.store(true, Ordering::Release);
+        }
+        #[cfg(unix)]
+        if hub.can_connect() {
+            linked::start(&hub);
         }
         hub
     }

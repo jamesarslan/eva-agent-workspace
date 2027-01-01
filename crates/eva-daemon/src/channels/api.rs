@@ -268,6 +268,7 @@ impl Hub {
         }
         accounts.sort_by_key(|a| a["label"].as_str().unwrap_or("").to_lowercase());
         Ok(json!({"preview":false, "can_connect":self.can_connect(),
+            "linked_whatsapp": *self.linked.lock().unwrap_or_else(|e| e.into_inner()),
             "legacy_telegram":self.legacy(), "existing_telegram":self.existing_option(), "projects":projects,"agents":agents,"accounts":accounts}))
     }
 

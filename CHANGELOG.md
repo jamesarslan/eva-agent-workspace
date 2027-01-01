@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- On Unix, [connect a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device) through a local Hermes bridge. Each permitted sender gets a separate text chat. Check its status in Settings → Messaging.
+
 ## [0.31.0] - 2027-01-01
 
 **Public beta** · [Install Eva](docs/getting-started.md) · [Review bot memory](docs/web.md#review-a-bots-memory) · [Follow a job](docs/web.md#runs)

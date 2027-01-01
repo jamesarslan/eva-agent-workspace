@@ -536,7 +536,7 @@ Bring it back or change it under **Settings → General → Appearance → Compa
 
 Settings also shows the server address and sign-in state. You can change the order Eva tries her models in and choose who does the work for new runs.
 
-- **Messaging** lets you pair a private text chat with [Telegram or WhatsApp Business](messaging.md). Try **Practice commands** to switch assistants, projects and chats without connecting an account.
+- **Messaging** lets you pair a private text chat with [Telegram or WhatsApp Business](messaging.md). Unix hosts with a [linked WhatsApp device](messaging.md#use-a-linked-whatsapp-device) also show its connection status here. Try **Practice commands** to switch assistants, projects and chats without connecting an account.
 - **Search (`Ctrl+K` / `Cmd+K`)** finds a word from any chat, every page and every setting.
 - Use **Find a shortcut** to search the visible settings by name or description. Escape clears a search.
 - **How much to show** controls how much detail Models, Templates, Settings and Build show. **Essentials** is the short version. **All options** adds the full list of models, their order, agent defaults and every template. **Everything** also shows raw paths and folder details. The sidebar is the same at every choice. When a model first answers, Eva moves a new browser from Essentials to All options once; after that only you change it. Your selection has no effect on the computer’s safety level.

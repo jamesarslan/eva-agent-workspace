@@ -61,6 +61,24 @@ In the private chat, try these messages one at a time. Substitute a name from ea
 
 With a shared bot, use `/chat` before each question. Send `/chat /help` for the project shortcuts or `/chat /stop` to interrupt the reply. Ordinary messages and the original `/help`, `/status` and `/stop` still go to the original assistant. Choose **Unlink chats → Unlink now** to remove project access and keep the original bot running.
 
+## Use a linked WhatsApp device
+
+On a Unix host you can use a dedicated WhatsApp number with a separate [Hermes WhatsApp bridge](https://github.com/NousResearch/hermes-agent/tree/main/scripts/whatsapp-bridge). This is an optional third-party linked device. It uses a QR code and needs no public webhook. Eva does not install the bridge or read the phone’s session files.
+
+1. Use a separate, private session folder. Run the bridge’s pairing command with `--pair-only --mode bot --session` followed by that folder. Scan the code from **Linked devices** on the dedicated phone. Keep the QR code, session folder and credentials private.
+2. Run the same bridge with `--mode bot --session` and that folder, plus `--port` and an unused loopback port above 1023. Set `WHATSAPP_GROUP_POLICY=disabled`, `WHATSAPP_DM_POLICY=allowlist` and `WHATSAPP_ALLOWED_USERS` to a comma-separated list of sender numbers. Generate a fresh random `HERMES_WHATSAPP_BRIDGE_TOKEN` of at least 32 characters. Keep it in a private service configuration. Use a version that supports authenticated health, message and send requests with an authentication proof. Only Eva should poll this session.
+3. Save a private JSON file outside projects and shared backups. Set permissions to `0600`. Use the same port and token, the dedicated number and one to eight distinct senders. Use digits with country codes, without plus signs. Replace all examples.
+
+```json
+{"port":18793,"token":"replace-with-a-private-random-value","number":"15550120000","allowed":["15550120001","15550120002"]}
+```
+
+4. Set `EVA_LINKED_WHATSAPP` on the Eva service to the absolute path of that file. Restart Eva with its usual owner authentication. Check **Settings → Messaging → WhatsApp · Linked device** and refresh. Send `/where` from each listed phone. The first message also checks that the linked number matches the configuration.
+
+Each sender gets separate text chats and can use `/agents` and `/agent`. No project folders, commands on the computer, mailbox access or approvals are shared. The dashboard owner can read these chats. The selected model receives their text. The bridge can cache incoming attachments locally. Eva ignores them, group chats, outgoing echoes and senders without a matching phone identity. The bridge clears its queue when polled. An interruption can lose a message or reply. Check before resending.
+
+To remove a sender, stop the bridge, update both lists and restart both services. To disconnect, stop the bridge, unlink the device on the phone, remove the Eva environment setting and restart Eva.
+
 ## Connect WhatsApp Business
 
 This route requires a Meta app, a WhatsApp Business phone number and a public HTTPS callback. If you do not have a webhook endpoint, the Telegram route above works without one.

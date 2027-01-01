@@ -463,6 +463,10 @@ export function messagingPanel(root, { preview, signedIn }) {
         el("a", { class: "link", href: "#/models", text: "Check model accounts" }));
     }
     if (!snapshot) return;
+    if (canRead && !sample && snapshot.linked_whatsapp) {
+      area.append(box("provider", el("h3", { text: "WhatsApp · Linked device" }),
+        hint(text(snapshot.linked_whatsapp)), hint("Managed on this computer. Each sender has a separate chat. Refresh to check the connection.")));
+    }
     const accounts = items(snapshot.accounts);
     const origin = snapshot;
     for (const [kind, name] of Object.entries(providers)) {
