@@ -35,8 +35,10 @@ impl Drop for LiveDevice {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contact {
-    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     can_send: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    can_choose_bots: bool,
     name: String,
     number: String,
 }
@@ -124,10 +126,20 @@ impl Runtime {
     }
 }
 trait Start: Send + Sync {
-    fn launch(&self, cfg: &Config, bridge: &Bridge) -> Result<tokio::process::Child>;
+    fn launch(
+        &self,
+        cfg: &Config,
+        bridge: &Bridge,
+        images: &std::path::Path,
+    ) -> Result<tokio::process::Child>;
 }
 impl Start for Runtime {
-    fn launch(&self, cfg: &Config, bridge: &Bridge) -> Result<tokio::process::Child> {
+    fn launch(
+        &self,
+        cfg: &Config,
+        bridge: &Bridge,
+        images: &std::path::Path,
+    ) -> Result<tokio::process::Child> {
         let dir = self.root.join(&cfg.session);
         for p in [&self.root, &dir] {
             if p.is_symlink() {
@@ -149,6 +161,7 @@ impl Start for Runtime {
             ])
             .arg(&dir)
             .env("HOME", &dir)
+            .env("HERMES_IMAGE_CACHE_DIR", images)
             .env("WHATSAPP_GROUP_POLICY", "disabled")
             .env("WHATSAPP_DM_POLICY", "allowlist")
             .env("WHATSAPP_ALLOWED_USERS", bridge.allowed.join(","))
@@ -187,6 +200,16 @@ pub(in crate::channels) fn restore(host: &Hub) {
 }
 
 impl Device {
+    pub(in crate::channels) fn can_choose_bots(&self, link: &Link) -> bool {
+        self.lock().as_ref().is_some_and(|d| {
+            d.config.number == link.remote_id
+                && d.config
+                    .contacts
+                    .iter()
+                    .any(|c| c.number == link.peer && c.can_choose_bots)
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<LiveDevice>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -343,12 +366,19 @@ impl Device {
         status: Status,
         pairing: bool,
     ) -> Result<()> {
-        let mut child = runtime.launch(cfg, &bridge)?;
+        let images = tempfile::tempdir().map_err(|_| NO_STORAGE)?;
+        let mut child = runtime.launch(cfg, &bridge, images.path())?;
         let mut lines = BufReader::new(child.stdout.take().ok_or(OFFLINE)?).lines();
         let timeout = tokio::time::sleep(Duration::from_secs(180));
         tokio::pin!(timeout);
         let mut connected = false;
-        let mut reader = Box::pin(poll(hub.clone(), bridge.clone(), peers, status.clone()));
+        let mut reader = Box::pin(poll(
+            hub.clone(),
+            bridge.clone(),
+            peers,
+            status.clone(),
+            Some(images.path()),
+        ));
         loop {
             tokio::select! {
                 _=&mut timeout,if !connected=>return Err("Pairing timed out. Remove the connection and try again."),
@@ -467,7 +497,8 @@ pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
             .enumerate()
             .map(|(i, n)| Contact {
                 name: format!("Peer{i}"),
-                can_send: i==0,
+                can_send: i == 0,
+                can_choose_bots: false,
                 number: n.clone(),
             })
             .collect(),
@@ -487,13 +518,29 @@ pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
     assert!(device.select(&["Peer1".into(), "Peer1".into()]).is_err());
     let owner = peers["15550120001"].lock().link.clone();
     let guest = peers["15550120002"].lock().link.clone();
-    device.prepare(&db,"Travel guide").unwrap().save(b"%PDF-1.7").unwrap();
-    assert!(device.command(&db,&guest,"/pdfs").is_err());
-    assert!(device.command(&db,&guest,"Send travel guide to Peer0").is_err());
-    assert!(device.command(&db,&owner,"Send travel guide to +15550120004").is_err());
-    assert!(device.command(&db,&owner,"Send ../travel guide to Peer1").is_err());
-    assert!(device.command(&db,&owner,"/pdfs").unwrap().contains("travel guide"));
-    assert!(device.command(&db,&owner,"Send travel guide to +1 555 012 0002").unwrap().contains("Peer1"));
+    device
+        .prepare(&db, "Travel guide")
+        .unwrap()
+        .save(b"%PDF-1.7")
+        .unwrap();
+    assert!(device.command(&db, &guest, "/pdfs").is_err());
+    assert!(device
+        .command(&db, &guest, "Send travel guide to Peer0")
+        .is_err());
+    assert!(device
+        .command(&db, &owner, "Send travel guide to +15550120004")
+        .is_err());
+    assert!(device
+        .command(&db, &owner, "Send ../travel guide to Peer1")
+        .is_err());
+    assert!(device
+        .command(&db, &owner, "/pdfs")
+        .unwrap()
+        .contains("travel guide"));
+    assert!(device
+        .command(&db, &owner, "Send travel guide to +1 555 012 0002")
+        .unwrap()
+        .contains("Peer1"));
     let saved = device.select(&device.names()).unwrap();
     let again = device.select(&device.names()).unwrap();
     assert_eq!(

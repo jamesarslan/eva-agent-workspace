@@ -12,7 +12,7 @@ use transport::{Clients, Incoming};
 const OFFLINE: &str = "Check the linked device and its local bridge.";
 const INVALID: &str = "Check the private linked device settings.";
 const WAIT: &str = "Waiting for the local bridge and a linked phone.";
-const READY: &str = "Connected. Only listed senders can start private text chats.";
+const READY: &str = "Connected. Only listed senders can start private chats.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,16 +71,20 @@ impl Bridge {
         let peer = sender.strip_suffix("@s.whatsapp.net")?;
         let chat = event["chatId"].as_str()?;
         let bot = format!("{}@s.whatsapp.net", self.number);
+        let image = event["hasMedia"] == true
+            && event["mediaType"] == "image"
+            && event["nativeType"] == "imageMessage";
         if !self.allowed.iter().any(|n| n == peer)
             || !event["botIds"].as_array()?.iter().any(|n| n == &bot)
             || event["isGroup"] != false
             || event["fromOwner"] != false
             || event["readReceiptKey"]["fromMe"] != false
-            || event["hasMedia"] != false
-            || !matches!(
-                event["nativeType"].as_str()?,
-                "conversation" | "extendedTextMessage"
-            )
+            || !(image
+                || event["hasMedia"] == false
+                    && matches!(
+                        event["nativeType"].as_str()?,
+                        "conversation" | "extendedTextMessage"
+                    ))
             || !(chat == sender
                 || chat
                     .strip_suffix("@lid")
@@ -93,7 +97,16 @@ impl Bridge {
             peer: peer.into(),
             id: event["messageId"].as_str()?.into(),
             sent: time.as_i64().or_else(|| time.as_str()?.parse().ok())?,
-            text: event["body"].as_str()?.trim().into(),
+            text: if image {
+                let caption = event["body"].as_str().unwrap_or("").trim();
+                if caption.is_empty() {
+                    "Please describe and analyze this photo.".into()
+                } else {
+                    format!("Photo question: {caption}")
+                }
+            } else {
+                event["body"].as_str()?.trim().into()
+            },
         })
     }
 
@@ -173,7 +186,8 @@ impl Clients for Bridge {
 type Status = Arc<Mutex<Option<&'static str>>>;
 
 pub(super) fn start(host: &Hub) {
-    let Some(path) = std::env::var_os("EVA_LINKED_WHATSAPP") else { device::restore(host);
+    let Some(path) = std::env::var_os("EVA_LINKED_WHATSAPP") else {
+        device::restore(host);
         return;
     };
     let status = host.linked.clone();
@@ -187,7 +201,7 @@ pub(super) fn start(host: &Hub) {
     let hub = Hub::new(host.st.clone(), bridge.clone(), 0);
     let peers = bridge.sessions();
     *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(WAIT);
-    tokio::spawn(poll(hub, bridge, peers, status));
+    tokio::spawn(poll(hub, bridge, peers, status, None));
 }
 
 fn load(path: &std::path::Path) -> Result<Bridge> {
@@ -212,6 +226,7 @@ async fn poll(
     bridge: Arc<Bridge>,
     peers: BTreeMap<String, Arc<Session>>,
     status: Status,
+    images: Option<&std::path::Path>,
 ) {
     loop {
         let client = bridge.clone();
@@ -221,9 +236,21 @@ async fn poll(
         if let Ok(Ok(Value::Array(events))) = result {
             detail = READY;
             delay = 1;
-            for msg in events.iter().filter_map(|v| bridge.incoming(v)) {
+            for event in &events {
+                let Some(msg) = bridge.incoming(event) else {
+                    continue;
+                };
                 if let Some(session) = peers.get(&msg.peer) {
-                    if transport::receive(&hub, session, msg).await.is_err() {
+                    let photo = if event["hasMedia"] == true {
+                        let Some(dir) = images else { continue };
+                        Some(Photo::take(dir,event).ok_or("I could not read this photo. Try sending a JPEG, PNG or WebP under 8 MiB."))
+                    } else {
+                        None
+                    };
+                    if transport::receive_with_photo(&hub, session, msg, photo)
+                        .await
+                        .is_err()
+                    {
                         detail = "Could not process an incoming message. Check local storage.";
                     }
                 }
@@ -256,6 +283,16 @@ mod tests {
                 "timestamp":Utc::now().timestamp(),"body":"/new"})
         };
         let a = event("15550120001");
+        let mut image = a.clone();
+        let file = tmp.path().join("img_abcdef123456.jpg");
+        std::fs::write(&file, b"\xff\xd8\xffdemo").unwrap();
+        image["mediaUrls"] = json!([file]);
+        assert!(Photo::take(&tmp.path().join("elsewhere"), &image).is_none());
+        let photo = Photo::take(tmp.path(), &image).unwrap();
+        assert!(!file.exists() && photo.image().mime == "image/jpeg");
+        let copied = photo.image().path;
+        drop(photo);
+        assert!(!copied.exists());
         let mut b = event("15550120002");
         b["chatId"] = json!("12345678@lid");
         let mut events = vec![a.clone(), a.clone(), b, event("15550120003")];
@@ -319,7 +356,13 @@ mod tests {
         let bridge = Arc::new(load(&file).unwrap());
         let hub = Hub::new(db, bridge.clone(), 0);
         let peers = bridge.sessions();
-        let poller = tokio::spawn(poll(hub.clone(), bridge.clone(), peers, Default::default()));
+        let poller = tokio::spawn(poll(
+            hub.clone(),
+            bridge.clone(),
+            peers,
+            Default::default(),
+            None,
+        ));
         tokio::time::timeout(Duration::from_secs(8), async {
             while sent.lock().unwrap().len() < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -342,8 +385,10 @@ mod tests {
             ["15550120001@s.whatsapp.net", "15550120002@s.whatsapp.net"]
         );
         let store = hub.st.db.clone();
-        tokio::task::spawn_blocking(move || device::check_delivery(bridge,store)).await.unwrap();
-        replies.insert(0,replies[1].clone());
+        tokio::task::spawn_blocking(move || device::check_delivery(bridge, store))
+            .await
+            .unwrap();
+        replies.insert(0, replies[1].clone());
         assert_eq!(*pdf.lock().unwrap(), replies);
         server.abort();
     }

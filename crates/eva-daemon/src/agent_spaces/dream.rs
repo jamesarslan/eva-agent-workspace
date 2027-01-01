@@ -413,6 +413,7 @@ pub(super) fn apply(
           WHERE t.id=?1 AND t.dot_id=?2 AND t.deleted_at IS NULL AND COALESCE(t.project_id,'')=?3
           AND (?3='' OR p.sandbox_enabled=0) AND m.id=?4 AND m.sender='assistant' AND d.enabled=1
           AND COALESCE((SELECT value FROM settings WHERE key='skills.learning'),'on')='on'
+          AND NOT EXISTS(SELECT 1 FROM messaging_chats WHERE thread=t.id)
           AND NOT EXISTS(SELECT 1 FROM messages WHERE thread_id=t.id AND id>m.id))",
         params![thread,id,project,message],|r| r.get(0)).ok()?;
     if !valid {

@@ -347,9 +347,12 @@ function phoneForm(device, cancel, save) {
     const phone = el("input", { type: "tel", required: true, autocomplete: "off", value: c.number ? "+" + c.number : "" });
     const send = el("input", {type:"checkbox"});
     send.checked = c.can_send === true;
-    phone.addEventListener("input", () => { send.checked = false; });
+    const bots = el("input", {type:"checkbox"});
+    bots.checked = c.can_choose_bots === true;
+    phone.addEventListener("input", () => { send.checked = false; bots.checked = false; });
     const row = box("fields", field("Name in chat", name), field("Allowed number", phone),
       el("label", {class:"msg-agree"}, send, el("span",{text:"Can send ready PDFs to listed people without another approval"})),
+      el("label", {class:"msg-agree"}, bots, el("span",{text:"Can list and switch to other bots"})),
       button("Remove person", () => { row.remove(); update(); }, "quiet"));
     rows.append(row);
     update();
@@ -363,6 +366,7 @@ function phoneForm(device, cancel, save) {
     edit ? hint("Saving restarts the linked connection. Only listed people can chat or receive approved PDFs.") :
       box("fields", field("Eva’s dedicated WhatsApp number", number)),
     hint("Include country codes. Each person has separate chats. The dashboard owner can see them. Models see names and message text."),
+    hint("Each person starts with Eva, personal notes and photo questions. No workspace access. Photos and saved notes go to the model. The dashboard owner can see conversations."),
     hint("In Native Chat, ask Eva to prepare a PDF for WhatsApp. After you review it, trusted senders can use /pdfs and Send travel guide to Family for seven days."),
     rows, box("bar", add), error,
     el("label", { class:"msg-agree" }, agree, el("span", { text:"I control this dedicated number. These people can chat with Eva and use model credits." })),
@@ -372,8 +376,8 @@ function phoneForm(device, cancel, save) {
     e.preventDefault();
     if (!form.reportValidity() || !agree.checked) return;
     const contacts = [...rows.children].map(row => {
-      const [name, phone, send] = row.querySelectorAll("input");
-      return { name:name.value.trim(), number:digits(phone.value), ...(send.checked ? {can_send:true} : {}) };
+      const [name, phone, send, bots] = row.querySelectorAll("input");
+      return { name:name.value.trim(), number:digits(phone.value), ...(send.checked ? {can_send:true} : {}), ...(bots.checked ? {can_choose_bots:true} : {}) };
     });
     const own = edit ? device.number : digits(number.value);
     const numbers = [own, ...contacts.map(c => c.number)];
@@ -543,7 +547,7 @@ export function messagingPanel(root, { preview, signedIn }) {
     const canRead = preview || authenticated();
     const intro = box("intro", hint(sample ?
       "Preview only. These accounts are examples. No messages are sent." :
-      "Pair one sender with private text chats. Send /agents to choose an assistant. Replies use Plan mode and can use model credits. No plugin access or approvals carry over."),
+      "Each person has separate chats. Replies can use model credits. No plugin access or approvals carry over."),
       box("bar", practice, canRead && (!sample || !snapshot) && reload));
     area.replaceChildren(intro);
     if (!canRead) area.append(hint("Sign in as the owner to manage connections."));
@@ -567,7 +571,7 @@ export function messagingPanel(root, { preview, signedIn }) {
       } else {
         const pairing = device.state === "pairing";
         const status = text(snapshot.linked_whatsapp);
-        const people = items(device.contacts).map(c => text(c.name) + " · …" + text(c.number).slice(-4) + (c.can_send ? " · Can send PDFs" : ""));
+        const people = items(device.contacts).map(c => text(c.name) + " · …" + text(c.number).slice(-4) + (c.can_send ? " · Can send PDFs" : "") + (c.can_choose_bots ? " · Other bots" : " · Eva only"));
         section.append(el("strong", {text:"Eva · …" + text(device.number).slice(-4)}),
           hint("Allowed people · " + people.join(", ")));
         if (pairing) {
@@ -589,7 +593,7 @@ export function messagingPanel(root, { preview, signedIn }) {
           section.append(hint(status || "Checking the linked phone…"));
           if (device.state === "paired") {
             actions.append(button("Edit people", () => switchTo("phone")));
-            section.append(hint("Message /where from an allowed phone. In Eva chat, ask to send a PDF on WhatsApp using the names above. Review the recipients before sending."));
+            section.append(hint("Ask a question or send a photo to Eva. Use /remember with a short note, /memory to review and /forget 1 to remove a note. Trusted PDF senders can use /pdfs."));
           }
         }
         const controls = box("bar");

@@ -34,6 +34,31 @@ fn link() -> Link {
     }
 }
 
+#[test]
+fn linked_people_keep_their_own_notes_and_cannot_switch_into_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = offline_state(tmp.path());
+    let mut first = link();
+    first.id = "linked-first".into();
+    first.kind = Kind::Whatsapp;
+    let mut second = first.clone();
+    second.id = "linked-second".into();
+    assert!(!answer(&st, &first, "/agents").contains("scout"));
+    for attempt in ["/agent scout", "/workspace demo", "/projects", "/watch"] {
+        assert!(command(&st, &first, attempt, false).is_err());
+    }
+    answer(&st, &first, "/remember I prefer tea");
+    answer(&st, &second, "Remember that I prefer coffee");
+    answer(&st, &first, "/new");
+    let chat = Chat::current(&st.db, &first.id).unwrap().unwrap();
+    assert_eq!(phone_notes::for_thread(&st.db, &chat.thread).unwrap().unwrap(), [(1, "I prefer tea".to_owned())]);
+    assert!(command(&st, &second, "/switch 1", false).is_err());
+    assert!(!answer(&st, &second, "/memory").contains("tea"));
+    answer(&st, &first, "/forget 1");
+    assert!(!answer(&st, &first, "/memory").contains("tea"));
+    assert!(answer(&st, &second, "/memory").contains("coffee"));
+}
+
 #[tokio::test]
 async fn slash_commands_keep_stable_numbers_and_never_switch_between_connections() {
     let tmp = tempfile::tempdir().unwrap();

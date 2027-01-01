@@ -479,14 +479,15 @@ fn senders(api: &dyn Receiver, ui: &mut dyn Dialog, device: &Value) -> Result<()
             .filter(|s| digits(s) && s.len() >= 7)
             .ok_or(CHECK)?;
         ui.note(&format!(
-            "{} · …{}{}",
+            "{} · …{}{}{}",
             clean(c["name"].as_str().ok_or(CHECK)?),
             &n[n.len() - 4..],
-            if c["can_send"] == true { " · Can send ready PDFs" } else { "" }
+            if c["can_send"] == true { " · Can send ready PDFs" } else { "" },
+            if c["can_choose_bots"] == true { " · Other bots" } else { " · Eva only" }
         ))?;
     }
     match ui
-        .ask("Type add, remove, allow-pdf or deny-pdf, or press Enter to finish. ", false)?
+        .ask("Type add, remove, allow-pdf, deny-pdf, allow-bots or deny-bots, or press Enter to finish. ", false)?
         .as_str()
     {
         "" => return Ok(()),
@@ -506,10 +507,15 @@ fn senders(api: &dyn Receiver, ui: &mut dyn Dialog, device: &Value) -> Result<()
             ))?;
             contacts.push(json!({"name":name,"number":n}));
         }
-        choice @ ("allow-pdf" | "deny-pdf") => {
+        choice @ ("allow-pdf" | "deny-pdf" | "allow-bots" | "deny-bots") => {
             let name = ui.ask("Saved name > ", false)?;
             let c = contacts.iter_mut().find(|c| c["name"] == name).ok_or("Unknown name.")?;
-            if choice == "allow-pdf" {
+            if choice == "allow-bots" {
+                ui.note("This person can list and switch to other bots. No workspace access.")?;
+                c["can_choose_bots"] = json!(true);
+            } else if choice == "deny-bots" {
+                c.as_object_mut().ok_or(CHECK)?.remove("can_choose_bots");
+            } else if choice == "allow-pdf" {
                 ui.note("This person can send ready PDFs to any listed person without another approval.")?;
                 c["can_send"] = json!(true);
             } else {

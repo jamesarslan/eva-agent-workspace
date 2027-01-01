@@ -8,7 +8,7 @@ In **Settings → Messaging**, choose **Practice commands**. Follow the prompts 
 
 Sign in as the owner of the computer running Eva. In **Models**, check that the assistant you want to use has a working default account. Paired chats support Eva Native or Classic with a text-only model, OMP and Pi. Other command-line agents cannot answer through a paired chat. OMP or Pi may require local setup or a vendor sign-in on that computer. Keep Eva running to receive messages.
 
-Each connection pairs with one person and has its own private text chats. Messages go through your messaging provider and can use model credits. The selected assistant uses its account defaults in **Plan** mode. A connection cannot read your other chat history, call plugins, approve actions, run commands or open a remote shell. Send plain text. Attachments and video are unsupported.
+Each connection pairs with one person and has its own private text chats. Messages go through your messaging provider and can use model credits. The selected assistant uses its account defaults in **Plan** mode. A connection cannot read your other chat history, call plugins, approve actions, run commands or open a remote shell. For Telegram and WhatsApp Business, send plain text. A linked device set up in Settings also accepts photo questions as described below.
 
 **Allowed projects** starts with no folders. Select only the projects you want available to this connection, up to 32. Eva lists visible projects with folders that exist and are outside a sandbox.
 
@@ -73,6 +73,14 @@ Install the upstream bridge with its dependencies in the usual Hermes checkout u
 2. Select **Show QR code**. On the dedicated phone open **Linked devices → Link a device**. Scan the private code in the original tab. If you linked a different phone, unlink it there before retrying.
 3. Send /where from an allowed number. Use **Edit people** or run **eva messaging senders** in a terminal on the host. Saving restarts the connection. Each person has a separate chat. The dashboard owner can see these chats. Models see their text.
 4. In an Eva Native chat with file delivery, ask to send an existing PDF over WhatsApp. Name everyone in one request. Review the file, caption and people on one approval card. A provider receipt means accepted for sending. It does not confirm delivery. If interrupted, check the phone before trying again.
+
+### Personal WhatsApp chats
+
+People on the list start with Eva only. Each person has separate chats and notes. In **Edit people**, you can allow one number to list and switch to other bots. The terminal choices are **allow-bots** and **deny-bots**. Neither choice gives access to workspaces, commands, plugins, mail or dashboard approvals. The dashboard owner can see conversations. Treat a shared or reassigned number as the same person until you remove it.
+
+- Send a normal question, or send one JPEG, PNG or WebP up to 8 MiB with an optional question as the caption. This needs the managed bridge and a Native model that accepts pictures. Eva uses a temporary copy and sends the picture to the selected model. The answer stays in this chat. A photo caption cannot run commands.
+- Use **/remember I prefer short answers** or **Remember that I prefer short answers** to save a note. Use **/memory** to review, **/forget 1** to remove a note, or **/forget all** to clear the list. Up to 24 short notes follow this number across **/new** and go to its model. Clearing notes leaves earlier messages intact.
+- Use **/new** for a fresh conversation, **/chats** to list conversations and **/switch 1** to return to the first one.
 
 ### Send a ready PDF directly from WhatsApp
 

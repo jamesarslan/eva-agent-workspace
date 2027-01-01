@@ -300,7 +300,7 @@
     $(".msg-setup input[required][type=checkbox]").click();
     click("Save people");
     await wait(() => find("Edit people"), "saving allowed people");
-    check(writes[11].id === id && writes[11].contacts.length === 2 && writes[11].contacts[0].can_send && !writes[11].contacts[1].can_send && panel().textContent.includes("Other · …0002"), "allowed people");
+    check(writes[11].id === id && writes[11].contacts.length === 2 && writes[11].contacts[0].can_send && !writes[11].contacts[1].can_send && !writes[11].contacts[1].can_choose_bots && panel().textContent.includes("Other · …0002"), "allowed people");
     check(!panel().textContent.includes("1555012"), "phone numbers visible outside edit");
     click("Add bot");
     const remembered = field("token");

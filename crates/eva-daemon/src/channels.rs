@@ -4,6 +4,9 @@
 mod api;
 mod conversation;
 mod existing;
+mod photo;
+mod phone_notes;
+pub(crate) use photo::Photo;
 mod text;
 mod transport;
 pub(crate) use text::text_turn;
@@ -46,6 +49,10 @@ pub(crate) fn init_schema(c: &Connection) -> std::result::Result<(), String> {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS one_selected_chat ON messaging_chats(link)
             WHERE selected=1;
+        CREATE TABLE IF NOT EXISTS phone_notes(
+            link TEXT NOT NULL, number INTEGER NOT NULL, note TEXT NOT NULL,
+            PRIMARY KEY(link, number)
+        );
         CREATE TABLE IF NOT EXISTS messaging_receipts(
             link TEXT NOT NULL, event TEXT NOT NULL, received INTEGER NOT NULL,
             PRIMARY KEY(link, event)

@@ -298,6 +298,15 @@ fn queued_reply(
 }
 
 pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) -> Result<()> {
+    receive_with_photo(hub, session, msg, None).await
+}
+
+pub(super) async fn receive_with_photo(
+    hub: &Hub,
+    session: &Arc<Session>,
+    msg: Incoming,
+    photo: Option<Result<Photo>>,
+) -> Result<()> {
     let _guard = session.serial.lock().await;
     if session.closed() || msg.text.is_empty() || msg.id.is_empty() || msg.id.len() > 256 {
         return Ok(());
@@ -344,22 +353,30 @@ pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) ->
         Some("That looks like a credential. It was not sent to the model. Manage credentials in Eva’s settings.".into())
     } else {
         #[cfg(unix)]
-        if link.kind == Kind::Whatsapp && link.id.starts_with("linked-")
-            && (text == "/pdfs" || text.to_lowercase().starts_with("/send ")
+        if link.kind == Kind::Whatsapp
+            && link.id.starts_with("linked-")
+            && (text == "/pdfs"
+                || text.to_lowercase().starts_with("/send ")
                 || text.to_lowercase().starts_with("send ") && text.to_lowercase().contains(" to "))
         {
             // Only a new, deduplicated inbound message can initiate delivery.
             // Neither the model nor a quoted chat can invoke this route.
             let db = hub.st.db.clone();
             let sender = link.clone();
-            let answer = tokio::task::spawn_blocking(move || db.whatsapp.command(&db, &sender, &text))
-                .await.unwrap_or(Err("Check WhatsApp before trying again.")).unwrap_or_else(String::from);
+            let answer =
+                tokio::task::spawn_blocking(move || db.whatsapp.command(&db, &sender, &text))
+                    .await
+                    .unwrap_or(Err("Check WhatsApp before trying again."))
+                    .unwrap_or_else(String::from);
             if let Some(permit) = pending {
                 permit.send((hub.clone(), link, answer));
             }
             return Ok(());
         }
-        conversation::dispatch(hub, session, &link, &text)
+        match photo {
+            Some(Err(why)) => Some(why.into()),
+            other => conversation::dispatch(hub, session, &link, &text, other.and_then(Result::ok)),
+        }
     };
     if let Some(text) = immediate {
         if let Some(permit) = pending {

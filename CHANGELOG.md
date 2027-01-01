@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Linked WhatsApp users can ask about a photo and save personal notes across chats. Each starts with Eva only. Allow other bots separately in **Edit people**.
+
 - A trusted person can send a prepared PDF from linked WhatsApp. Enable sending in **Settings → Messaging → Edit people**, then use **/pdfs** and **Send travel guide to Family**.
 
 - Verified hub owners can opt in to **Allow everything** for one Native chat. Open the shield to start Work, or choose **+ → Include another chat** for context.
