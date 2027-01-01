@@ -1520,7 +1520,13 @@ function syncLatestReply() {
   atLatest = followingReply();
   if (atLatest) endAt = $("view-host")?.scrollTop || 0;
   const button = $("chat-jump-latest");
-  if (button) button.hidden = atLatest;
+  if (!button) return;
+  // An inline decision already is the next step. Keep its controls clear of
+  // the floating jump button, including when a folder field expands on a phone.
+  const pending = !atLatest && conversation?.querySelector('.approval-card.is-inline[data-approval-status="pending"]');
+  const card = pending && pending.getBoundingClientRect();
+  button.hidden = atLatest || !!(card && card.bottom > $("view-host").getBoundingClientRect().top
+    && card.top < button.closest(".chat-composer-wrap").getBoundingClientRect().top);
 }
 // Whoever reads the end of a conversation stays there when it grows, also when a card reads something
 // first and fills itself later. A person who opens something in it keeps that where it is.

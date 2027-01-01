@@ -10944,6 +10944,10 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
       name.dispatchEvent(new Event("input", { bubbles: true }));
       if (!card.querySelector(".approval-run-where").textContent.includes("/home/user/eva-scratch/Demo job")) issues.push("wrong destination");
       noOverflow("new folder");
+      const host = byId("view-host");
+      host.scrollTop = Math.max(0, host.scrollHeight - host.clientHeight - 24);
+      host.dispatchEvent(new Event("scroll"));
+      if (byId("chat-jump-latest")?.getClientRects().length) issues.push("Latest floating over an open decision");
       Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Allow once")?.click();
       await waitForState(() => sent.length && !live(), "approved new folder");
       if (sent[0]?.body.overrides?.repo !== "new:Demo job") issues.push("name lost on approval");
