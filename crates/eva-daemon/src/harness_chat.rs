@@ -7521,7 +7521,7 @@ pub(crate) mod tests {
             let tools = tool_names_in_request(&recs[0]);
             assert!(tools.contains("check_runs") && tools.contains("send_file"), "{tools:?}");
             assert!(!tools.contains("write_file"), "read-only lane offered write_file");
-            assert_eq!(last_tool_result_in_request(&recs[1]), "Eva has not started any job in the last 7 days.");
+            assert_eq!(last_tool_result_in_request(&recs[1]), "Eva has not started any job in this chat in the last 7 days.");
         }
 
         // Case B: with omp binary present -> live_lookup offered and description states slow/external
