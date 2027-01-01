@@ -7360,7 +7360,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
       issues.push("New chat and Search buttons should be in the rail");
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
-    const expectedRoutes = "first-steps,routines,connections,settings";
+    const expectedRoutes = "first-steps,runs,routines,connections,settings";
     if (chatRoutes.join(",") !== expectedRoutes) {
       issues.push("NothingSetUp sidebar routes expected " + expectedRoutes + ", got " + chatRoutes.join(","));
     }
@@ -7408,7 +7408,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     if (localStorage.getItem("eva.level") !== null || localStorage.getItem("eva.level.auto") !== "work") {
       issues.push("The automatic choice must be remembered apart from the person's own choice");
     }
-    const expected = "routines,agents,factories,connections,settings";
+    const expected = "runs,routines,agents,factories,connections,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
@@ -7424,6 +7424,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
         document.getElementById("nav-settings")?.getAttribute("aria-current") === "page",
       "computer route",
     );
+    document.getElementById("nav-runs").click();
+    await waitForState(() => location.hash === "#/runs" && document.getElementById("nav-runs")?.getAttribute("aria-current") === "page", "runs route");
     window.location.hash = "#/routines";
     await waitForState(() => document.getElementById("nav-routines")?.getAttribute("aria-current") === "page", "routines route");
     window.location.hash = "#/factories";
@@ -7633,7 +7635,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     document.getElementById("chat-threads-btn").click();
     await waitForState(() => document.body.dataset.rail === "over", "Phone Chat drawer open");
     const chatDrawerRoutes = visibleDrawerRoutes();
-    if (chatDrawerRoutes.join(",") !== "routines,agents,factories,connections,settings") {
+    if (chatDrawerRoutes.join(",") !== "runs,routines,agents,factories,connections,settings") {
       issues.push("Phone Chat drawer routes mismatch: " + chatDrawerRoutes.join(","));
     }
     checkOverflow("phone-chat-drawer");
@@ -8759,6 +8761,7 @@ fn ux_upgrade_elements_present_and_safe() {
         "id=\"signin-remember\"",
         "id=\"nav-new\"",
         "id=\"one-list\"",
+        "id=\"nav-runs\"",
         "id=\"nav-connections\"",
         "id=\"nav-settings\"",
         "id=\"nav-factories\"",
@@ -8835,7 +8838,7 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
     // 1. Rail controls and Settings Pages links are always available on desktop and tablet
     if (window.innerWidth > 860) {
       await waitForState(() => document.querySelector("#one-list .chat-thread-item"), "One list loaded");
-      for (const spaceId of ["nav-new", "cmd-palette-btn", "nav-routines", "nav-agents", "nav-factories", "nav-connections", "nav-settings"]) {
+      for (const spaceId of ["nav-new", "cmd-palette-btn", "nav-runs", "nav-routines", "nav-agents", "nav-factories", "nav-connections", "nav-settings"]) {
         const node = document.getElementById(spaceId);
         if (!node || node.hidden) {
           issues.push("rail control missing or hidden: " + spaceId);

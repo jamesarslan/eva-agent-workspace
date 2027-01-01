@@ -5102,6 +5102,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     // `cancel` propagates promptly to `cancel_arc`.
     let turn_result = std::thread::scope(|scope| {
         let ui_tx_worker = ui_tx;
+        let run_notices = Arc::clone(&notices_shared);
         let cancel_worker = cancel_stop.clone();
         let lane_ro_worker = Arc::clone(&lane_read_only);
         let approval_state_worker = Arc::clone(&approval_state);
@@ -5205,6 +5206,19 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 }) => {
                     clock_worker.go_on();
                     in_thinking = false;
+                    if *ok && name == "start_workbench_run" {
+                        // Reconnecting clients replay the latest event of each kind. Include all
+                        // this turn's launches, with only the structured link data from the tool.
+                        if let Ok(notices) = run_notices.lock() {
+                            let runs: Vec<_> = notices.iter()
+                                .filter(|n| n.kind == "task_started")
+                                .map(|n| n.data.as_ref())
+                                .collect();
+                            if !runs.is_empty() {
+                                let _ = ui_tx_worker.send(UiMsg::News("workbench", json!({"runs": runs})));
+                            }
+                        }
+                    }
                     if name == "task" || eva_actions::reads_outside_content(name) {
                         outside_content.store(true, Ordering::Relaxed);
                     }
@@ -7165,7 +7179,7 @@ pub(crate) mod tests {
             &dir,
             "wb",
             &format!(
-                "if [ \"$1\" = \"status\" ]; then echo '{{\"instances\":[]}}'; exit 0; fi\necho \"$@\" >> \"{}\"\necho \"Detached background factory spawned (pid=777)\"",
+                "if [ \"$1\" = \"status\" ]; then echo '{{\"instances\":[]}}'; exit 0; fi\necho \"$@\" >> \"{}\"\necho \"Detached background factory spawned (pid=777) run-20261206-101500-abcd\"",
                 wb_log.display()
             ),
         );
@@ -7235,7 +7249,9 @@ pub(crate) mod tests {
         let (saved, _) = handle.join().unwrap().unwrap();
         assert!(wb_log.exists(), "expected wb to run after approval");
         assert!(
-            saved.notices.iter().any(|n| n.kind == "task_started"),
+            saved.notices.iter().any(|n| n.kind == "task_started" && n.data.as_ref().is_some_and(|d|
+                d["run_id"] == "run-20261206-101500-abcd" && d["repo"] == "demo-repo"
+            )),
             "expected task_started notice: {:?}",
             saved.notices
         );

@@ -12,6 +12,7 @@ use crate::db::{EvaDb, MessageNotice};
 pub(crate) const INSTRUCTION: &str = "\n\n<eva_app>\n\
 For questions about Eva, link the page from this list, like [Connectors](#/connectors). Use only real buttons.\n\
 The sidebar lists pinned bots, chats, sessions and requests. On phones open Chats. Search finds messages, pages and settings.\n\
+- [Runs](#/runs) for Workbench progress and results\n\
 - [Connectors](#/connectors) for mail, Slack and app access\n\
 - [Chat](#/): questions and project work in one conversation\n\
 - [Tools](#/connections): web search on or off, browser, voice, their apps and MCP servers\n\
@@ -29,7 +30,7 @@ By Search or your link:\n\
 - [Watch](#/watch-factory): see agents at work\n\
 - [Templates](#/templates): ready-made prompts\n\
 - [Library](#/library): earlier answers by agent and folder\n\
-- [Runs](#/runs), [Session history](#/sessions): earlier jobs\n\
+- [Session history](#/sessions): earlier jobs\n\
 In Chat, the project, the mode and the model with its level are at the message box, plus adds files, pictures, videos, apps, skills and templates, and / lists commands. Messages have Copy, the last answer Regenerate, the last question Edit. The menu of an answer makes a skill of it. The menu of a chat renames, archives or deletes it.\n\
 Bring a chat along, in Search, opens a chat they had in Claude Code, Codex, OMP, Pi or OpenCode here.\n\
 In Models, Manage beside an account changes its key. Transfer setup there takes settings to another computer.\n\

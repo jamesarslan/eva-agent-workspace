@@ -172,7 +172,7 @@ export function parseHash(rawHash) {
 
 // The entry of the menu that a page belongs to. A page without one is reached by Search, by its old
 // address, or from the page that names it.
-const BELONGS = { usage: "settings", models: "settings", machines: "settings", computer: "settings", terminal: "settings",
+const BELONGS = { "run-detail": "runs", usage: "settings", models: "settings", machines: "settings", computer: "settings", terminal: "settings",
   market: "connections", plugins: "connections", packs: "connections" };
 export function navKeyForRoute(routeName) {
   return BELONGS[routeName] || routeName;

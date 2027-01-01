@@ -910,6 +910,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/chat-runs.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/chat-runs.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/chat-streams.js",
         Asset {
             bytes: include_bytes!("../web/ui/chat-streams.js"),

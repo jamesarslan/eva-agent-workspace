@@ -959,7 +959,13 @@ pub fn delegate_from_chat_notice(
                 note.push(' ');
                 note.push_str(n);
             }
-            Some(crate::db::MessageNotice::new("task_started", note))
+            let mut notice = crate::db::MessageNotice::new("task_started", note);
+            if chat.is_some() {
+                if let Some(id) = crate::wb_plugin::id_of_started(&wb.wb_bin, &out).filter(|id| crate::runs::valid_run_id(id)) {
+                    notice.data = Some(serde_json::json!({"run_id": id, "repo": db.secrets_vault.scrub_output(&repo_name(&d.repo))}));
+                }
+            }
+            Some(notice)
         }
         Err(e) => Some(crate::db::MessageNotice::new(
             "task_not_started",

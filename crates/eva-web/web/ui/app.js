@@ -1648,7 +1648,7 @@ const PALETTE_ITEMS = [
   { id: "view-templates", group: "Page", label: "Templates", hint: "Starter prompts", href: "#/templates", keywords: "prompts gallery" },
   { id: "view-models", group: "Page", label: "Models", hint: "Accounts, keys and servers of your own", href: "#/models", keywords: "ai llm providers local cloud model server address gemini gemini key api key vertex judge" },
   { id: "view-settings", group: "Page", label: "Settings", hint: "Preferences & updates", href: "#/settings", keywords: "theme maintenance version backup safety mode full access allow everything smart no questions judge second check phone iphone mobile pair qr telegram" },
-  { id: "view-runs", group: "Page", label: "Runs", hint: "Jobs Eva started and their results", href: "#/runs", keywords: "jobs tasks history" },
+  { id: "view-runs", group: "Page", label: "Runs", hint: "Jobs Eva started and their results", href: "#/runs", keywords: "workbench jobs tasks history" },
   { id: "view-sessions", group: "Page", label: "Session history", hint: "Past coding sessions", href: "#/sessions", keywords: "coding terminal history sessions archived" },
   { id: "view-routines", group: "Page", label: "Routines", hint: "What Eva does every day or week", href: "#/routines", keywords: "schedules automation cron morning evening night weekly monday reminder timer repeat" },
   { id: "view-packs", group: "Page", label: "Packs", hint: "Optional extras for this computer", href: "#/packs", keywords: "bundles install" },
@@ -3013,7 +3013,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       quickRun:
         healthHasFeature("run_start") ||
         Boolean(state.harnessData && state.harnessData.wb_options)
-          ? state.chatQuickRun
+          ? quickRunForChat()
           : null,
       onToggleQuickRun: () => toggleChatQuickRun(),
       onChangeQuickRun: (field, value) => changeChatQuickRun(field, value),
@@ -4028,7 +4028,6 @@ async function loadRuns({ silent = false } = {}) {
         if (!$("template-picker") && !(silent && focusIsInside("new-run-panel"))) renderKeepingFocus();
       } else if (state.route.name === "chat") {
         patchChatAttentionStrip(state.runsData);
-        syncLaunchedQuickRunLink(state.runsData);
       }
     }
   }
@@ -9291,40 +9290,9 @@ function activeChatProjectId() {
   return (activeThread && activeThread.project_id) || "";
 }
 
-function syncLaunchedQuickRunLink(runsData) {
-  const launched = state.chatQuickRun && state.chatQuickRun.launched;
-  if (!launched || launched.runId) return;
-  const runs = Array.isArray(runsData && runsData.runs) ? runsData.runs : [];
-  if (!runs.length) return;
-  const taskLead = String(launched.task || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find(Boolean) || "";
-  const match =
-    runs.find(
-      (r) =>
-        r &&
-        r.id &&
-        (r.state === "running" || r.state === "waiting") &&
-        (!launched.folderName || r.repo === launched.folderName) &&
-        taskLead &&
-        String(r.title || "").toLowerCase().includes(taskLead.slice(0, 40).toLowerCase()),
-    ) ||
-    runs.find(
-      (r) =>
-        r &&
-        r.id &&
-        r.state === "running" &&
-        (!launched.folderName || r.repo === launched.folderName),
-    ) ||
-    null;
-  if (!match || !match.id) return;
-  launched.runId = match.id;
-  const link = $("chat-quick-run-link");
-  if (link) {
-    link.setAttribute("href", "#/runs/" + encodeURIComponent(match.id));
-    link.textContent = "Open live run ›";
-  }
+function quickRunForChat() {
+  const qr = state.chatQuickRun;
+  return qr.launched && qr.launched.chat !== composerKey() ? { ...qr, launched: null } : qr;
 }
 
 async function loadChatQuickRunChoices() {
@@ -9472,6 +9440,7 @@ async function submitChatQuickRun() {
   if (state.route.name === "chat") renderKeepingFocus();
 
   let started = false;
+  const chat = composerKey();
   try {
     const res = await startRun({
       dotId: RUNS_DOT_ID,
@@ -9481,15 +9450,7 @@ async function submitChatQuickRun() {
       task,
     });
     started = true;
-    let runId = "";
-    if (res && typeof res === "object") {
-      if (typeof res.run_id === "string" && res.run_id.trim()) runId = res.run_id.trim();
-      else if (typeof res.id === "string" && res.id.trim()) runId = res.id.trim();
-      else if (typeof res.output === "string") {
-        const m = res.output.match(/\brun-\d{8}-\d{6}-[a-z0-9]+\b/i);
-        if (m) runId = m[0];
-      }
-    }
+    const runId = res?.run_id || res?.id || "";
     qr.open = false;
     qr.task = "";
     if (folder.kind === "new") {
@@ -9497,14 +9458,13 @@ async function submitChatQuickRun() {
       qr.newName = "";
       qr.folder = "";
     }
-    if (String(state.chatDraft || "").trim() === task) {
+    if (chat === composerKey() && String(state.chatDraft || "").trim() === task) {
       state.chatDraft = "";
     }
     qr.launched = {
       runId,
-      folderName: folder.name,
+      chat,
       message: "Started a run in " + folder.name + ".",
-      task,
     };
   } catch (err) {
     if (err && err.unauthorized) {
@@ -9516,18 +9476,12 @@ async function submitChatQuickRun() {
     qr.busy = false;
   }
 
-  if (state.needsSignIn) return;
+  if (state.needsSignIn || qr !== state.chatQuickRun || chat !== composerKey()) return;
   if (state.route.name === "chat") {
     renderCurrentRoute();
     focusById(started ? "chat-input" : "chat-quick-run-submit");
   }
   announce(started ? qr.launched.message : qr.error);
-  if (started) {
-    loadRuns({ silent: true });
-    window.setTimeout(() => {
-      if (!state.needsSignIn) loadRuns({ silent: true });
-    }, 2500);
-  }
 }
 
 function handleChangeChatMode(mode) {
