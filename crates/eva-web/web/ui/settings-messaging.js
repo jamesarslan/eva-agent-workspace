@@ -555,8 +555,7 @@ export function messagingPanel(root, { preview, signedIn }) {
       const actions = box("bar", title);
       const section = box("provider", actions);
       if (device.state === "missing") {
-        section.append(hint("To pair by QR code, install the Hermes WhatsApp bridge on this computer first."),
-          el("a", {class:"link",text:"Bridge setup",href:"https://github.com/NousResearch/hermes-agent/tree/main/scripts/whatsapp-bridge",target:"_blank",rel:"noreferrer"}));
+        section.append(hint("To pair by QR code, the host needs Node and the Hermes WhatsApp bridge. See “Use a linked WhatsApp device” in the messaging guide."));
       } else if (device.state === "available") {
         actions.append(button("Link WhatsApp", () => switchTo("phone"), "primary"));
         section.append(hint("Use a dedicated number. Choose who can chat, then scan a QR code with that phone."));
