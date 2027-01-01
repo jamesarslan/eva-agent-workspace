@@ -340,7 +340,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     const status = stack(), can = el("span"), rules = appRules(app, { changed: () => { say(); appsChanged(); } });
     const barred = chat?.agent && !agents.some(a => a.id === chat.agent && a.can_use);
     const able = agents.filter(a => a.can_use);
-    const all = able.length === agents.length ? "All of Eva’s agents can use it." : able.length ? names(able.map(a => a.name)) + " can use it." : "No agent can use it yet, because their settings allow no apps.";
+    const all = !able.length ? "No agent has access yet." : able.length === agents.length ? "All of Eva’s agents can use it." : names(able.map(a => a.name)) + " can use it.";
     let who = all;
     const say = () => { can.textContent = who + " " + inShort(rules.now()); };
     const look = letItLook(app) && action(letItLook(app), async () => { await rules.letLook(); look.remove(); });
@@ -355,7 +355,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     card.replaceChildren(row(el("strong", { text: label + " is ready" }), chip(count(toolCount(app), "tool"), "ok")),
       el("p", { class: "app-line" }, can, change),
       app.looks_only ? sub("It is connected for looking only. Its page has the button that lets it make changes.") : "",
-      barred ? note(agent + " cannot use it, because its settings allow no apps.", "warn") : "",
+      barred ? note(agent + " does not have access to this app.", "warn") : "",
       more, status, row(look, action("Done", () => {
         card.replaceChildren(row(el("strong", { text: label + " is ready" }), link("Open its page", pageOf(id))));
         changed(true);
@@ -365,8 +365,8 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     changed(false, id);
   }
 
-  // The row already shows the whole command, so nothing is left to ask.
-  const ready = !server.own_form && !server.missing_program && !server.fields.some(f => f.required || f.secret);
+  // An imported command still needs to show the choice before a full grant.
+  const ready = !full && !server.own_form && !server.missing_program && !server.fields.some(f => f.required || f.secret);
   if (open) form();
   else card.replaceChildren(title(server.connected.length ? chip("In Eva", "ok") : null, chip(names(server.programs))), code(server.runs),
     server.connected.length ? "" : row(action("Use in Eva too", () => ready ? connect() : form())));

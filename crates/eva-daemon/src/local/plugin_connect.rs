@@ -275,10 +275,20 @@ fn connect_here<V: Vault>(state: &LocalState, db: &EvaDb, actor: &str, store: &m
         result["problem"] = json!(problem);
     }
     if let Some(account) = result["account"].as_str().map(str::to_string) {
-        if result["new"] == true && !body.full_access {
+        if result["new"] == true && !state.cfg.server.new_app_full_access {
             give_to_all(state, db, &account);
         }
-        result["agents"] = json!(agents(state, db, &account)?);
+        let mut audience = agents(state, db, &account)?;
+        if state.cfg.server.new_app_full_access {
+            // Restricted agents keep their chosen apps, even when the owner
+            // clears the full access box. Show who can actually use this app.
+            let saved = store.account(&account).map_err(map_plugin_err)?;
+            let using = users(state, db, &saved)?;
+            for row in &mut audience {
+                row["can_use"] = json!(row["id"].as_str().is_some_and(|id| using.contains(id)));
+            }
+        }
+        result["agents"] = json!(audience);
         db.append_audit(actor, "plugin_connect", &format!("account={account}"));
     }
     state.provider.plugins_changed();

@@ -1905,7 +1905,7 @@ async fn api_plugin_account_create(
             return Err(eva_local::LocalError::BadRequest("App permissions changed. Open Connectors again.".into()));
         }
         let account = s.provider.create_plugin_account(body)?;
-        if let Some(db) = s.db.as_ref().filter(|_| !full && account.enabled_harnesses.iter().any(|id| id == "eva")) {
+        if let Some(db) = s.db.as_ref().filter(|_| !s.cfg.server.new_app_full_access && account.enabled_harnesses.iter().any(|id| id == "eva")) {
             plugin_connect::give_to_all(&s, db, &account.id);
         }
         Ok(account)

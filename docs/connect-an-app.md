@@ -4,7 +4,7 @@ Issues from Linear, pages from Notion, your mail, a database: connect the app on
 
 ## In one step
 
-Open **Tools** on the page. The box under **Your apps** takes what you have: a name such as `Linear`, the address of an MCP server, or the block from its README. Press **Continue**, look at what Eva understood, press **Connect** or sign in.
+Open **Connectors**. Choose **Browse** to find an app or **MCP servers** to add a server. Check [app permissions](plugins.md#full-app-access) before connecting. Enter a name such as `Linear`, the address of an MCP server, or the block from its README. Press **Continue**, look at what Eva understood, press **Connect** or sign in.
 
 With `https://mcp.context7.com/mcp` it took a few seconds:
 

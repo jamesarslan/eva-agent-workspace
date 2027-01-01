@@ -1,6 +1,18 @@
 # Plugins
 
-Plugins connect Eva to services that use the Model Context Protocol (MCP). In **Plugins → Quick setup**, choose a task and check the requirements on the computer running Eva. Choose **Install & connect** for a new [local adapter](#installing-a-local-adapter) or **Save & Connect** for a hosted service or an installed adapter. Eva then lists the tools of the app. All of Eva's agents can use it at once: it reads alone and asks before changes. See [What an app may do](#what-an-app-may-do).
+Open **Connectors** to search apps and accounts. **Browse** has mail, Slack and the app catalogue. **Saved** lists your connections. Open one to check it, change permissions or remove it. **MCP servers** accepts server addresses and commands. **Starter kits** groups apps by task.
+
+For mail and Slack, **Use in Eva Native** starts checked on supported hosts. Leave it on to give Eva the reader after verification. Clear it to save the account without sharing it. You can change this later in **Saved**. Existing connections keep their permissions.
+
+### Full app access
+
+To start with **Full app access** checked for new, eligible apps, set `new_app_full_access = true` in the existing `[server]` section of the host's `eva.toml` and restart Eva. This option is off on a new installation. Only enable it for apps you trust. It allows eligible agents to use the app's read, change and sensitive tool groups, including actions that can send or delete data. Clear the box before connecting to use the usual approval settings.
+
+Agents with a list of allowed apps keep that list. A provider's own scopes, read-only adapters, tool checks and project permissions still apply. The setting does not change saved connections, your personal browser or dedicated mail and Slack readers. To change one saved connection, open **Saved** and select the app.
+
+### Quick setup
+
+Choose **Install & connect** for a new [local adapter](#installing-a-local-adapter) or **Save & Connect** for a hosted service or an installed adapter. See [What an app may do](#what-an-app-may-do).
 
 | Quick setup | What you need | First task |
 |---|---|---|
@@ -24,7 +36,7 @@ Press **Continue**. Eva shows what it understood: the address it will contact, o
 
 Press **Connect**. Eva contacts or starts the server and lists its tools. If the server does not answer, Eva says why and saves nothing. If it refuses the key from your text, the card has a field for another one. Brave Search and Tavily list their tools with any key, so for these two Eva also makes one small search to find out whether the key works. It does the same when you press **Test** or save a new key.
 
-The app is on right away, for all of Eva's agents whose own settings allow apps. It works from the next message in Eva Native, in Chat, Work and `eva run`. The card says what it may do, and **Done** only closes it:
+The app is ready for agents allowed to use it. It works from the next message in Eva Native, in Chat, Work and `eva run`. The card shows access. **Done** closes it. These are the usual permissions without [Full app access](#full-app-access).
 
 - An app of Eva's catalogue **reads alone and asks before changes**. Databases, cloud accounts and Slack also start for looking only: Eva starts their server so that it offers no tools that change something. The page of the app has the button **Let it make changes**.
 - A server you pasted **asks before each step**, because Eva does not know it. When some of its tools only look, one button lets those run: **Let the 2 tools that only look run**.

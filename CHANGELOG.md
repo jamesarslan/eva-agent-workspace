@@ -8,7 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- Open **Connectors** from Settings, Tools or the chat menu to add mail and Slack accounts, check access and manage apps.
+- Open pinned bots above chat history. Pick one to continue its conversation or use **+** for a new chat in its project.
+- Open **Connectors** from Settings, Tools or the chat menu. Search apps, add mail and Slack, and manage saved accounts in one place. Owners can set a [default for new app permissions](docs/plugins.md#full-app-access).
+- Personal hosts can [verify a Cloudflare Access identity](docs/hosting.md) to open the dashboard without copying an Eva token.
 - Finish a hosted ChatGPT sign-in in the current browser with its one-time return address. Supported app sign-ins offer the same option. Separate Claude Code profiles can take the code from the provider's page.
 
 - Keep questions, file changes and follow-ups in one Eva chat. Choose where to start a conversation, add a project to a paired chat and reopen it from another device. Separate terminal sessions are available under **+**.
