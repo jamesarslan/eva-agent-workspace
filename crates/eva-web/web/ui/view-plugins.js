@@ -1442,9 +1442,9 @@ export function renderPlugins(root, props) {
     onRetry,
   } = props;
   const previous = root.querySelector(".plugins-hub");
-  const priorPage = previous?.dataset.pluginPanel;
+  const priorPage = previous?.dataset.pluginPanel ?? props.catalogFilters?.tab;
   let category = previous?.querySelector("#plugins-filter")?.value ?? previous?.dataset.category ??
-    (transferredPlugins ? "transfer" : "");
+    (transferredPlugins ? "transfer" : props.catalogFilters?.category || "");
   // A new connection leaves the Available filter. Reveal the saved account
   // only after it succeeds so failed installations keep their context.
   if (category === "new" && pluginFormSavingKey?.startsWith("add:") && pluginAccountNotice) category = "";
@@ -1519,6 +1519,10 @@ export function renderPlugins(root, props) {
   const nav = el("div", { class: "tab-bar plugin-pages", attrs: { role: "tablist", "aria-label": "Plugins" } });
   function showPage(id) {
     page.dataset.pluginPanel = id;
+    if (props.catalogFilters && id !== "kits") {
+      props.catalogFilters.tab = id;
+      props.catalogFilters.category = page.querySelector("#plugins-filter")?.value ?? category;
+    }
     for (const tab of nav.children) {
       const current = tab.dataset.pluginPage === id;
       tab.setAttribute("aria-selected", String(current));

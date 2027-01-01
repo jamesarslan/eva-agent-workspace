@@ -17,7 +17,7 @@ export const appHref = id => "#/plugins?app=" + encodeURIComponent(id);
 // Self-contained marks keep the directory usable offline and avoid loading
 // third-party images as someone browses accounts.
 export function appMark(plugin) {
-  const id = plugin.id.replace(/-imap-read$|-read$|-cli$/, "");
+  const id = (plugin.id || "").replace(/-imap-read$|-read$|-cli$/, "");
   const path = (d, fill) => svgNode("path", { d, fill });
   const marks = {
     gmail: () => [path("M2 6v14h4V9l-4-3","#4285f4"), path("M22 6v14h-4V9l4-3","#34a853"),
@@ -59,7 +59,7 @@ export function accountState(plugin, account) {
   if (account.needs_key || account.ready === false) return { text: "Something is missing, such as its key", tone: "warn", fix: "form" };
   if (!account.enabled_harnesses?.length) {
     // Opting out of a reader's narrow grant must not suggest sharing it with everyone.
-    if ([MY_CHROME, "slack", "imap"].includes(plugin.id) || plugin.id.endsWith("-read")) {
+    if ([MY_CHROME, "slack", "imap"].includes(plugin.id) || plugin.id?.endsWith("-read")) {
       return { text: "Not shared", tone: "" };
     }
     return { text: "On for nobody", tone: "warn", fix: "everyone" };

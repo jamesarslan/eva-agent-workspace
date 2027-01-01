@@ -140,7 +140,7 @@ import {
   relayFreehandCallback,
 } from "./api.js";
 import { $, announce, clear, el, prefersReducedMotion, runWantsReply, shortRunTitle } from "./dom.js";
-import { clearDrafts, dropDraft, openDraft, parkOpenDrafts, pendingReturn, resumeHere, setOpener, takeDraft } from "./drafts.js";
+import { clearDrafts, dropDraft, openDraft, parkOpenDrafts, pendingReturn, resumeHere, setOpener, takeDraft, viewState } from "./drafts.js";
 import { commandBox, notice, setMark, workLevelRaiseCommand, workLevelTitle } from "./components.js";
 import {
   LEVEL_META,
@@ -3762,7 +3762,10 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     });
   } else if (name === "plugins") {
     updatePageChrome("Connectors", "Tools");
+    // Remember ordinary browsing in this tab without filtering a direct setup link.
+    const catalogFilters = params.section === "connectors" ? viewState("connectors") : null;
     renderPlugins(host, {
+      catalogFilters,
       app: params.app || "",
       fromSetup: params.from === "setup",
       loading: state.pluginsLoading,
@@ -3771,7 +3774,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       pluginsData: state.pluginsData,
       kitsData: state.kitsData,
       activeTab: state.pluginsTab,
-      searchQuery: state.pluginsSearch,
+      searchQuery: catalogFilters?.query ?? state.pluginsSearch,
       openServers: params.from === "servers",
       transferredPlugins: state.transferredPlugins,
       canUseAccounts: healthHasFeature("account_hub"),
@@ -3835,7 +3838,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
       },
       onSearchChange: (val) => {
-        state.pluginsSearch = val;
+        if (catalogFilters) catalogFilters.query = val;
+        else state.pluginsSearch = val;
         renderCurrentRoute();
       },
       onRetry: () => {

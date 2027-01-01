@@ -159,7 +159,10 @@
   q("#plugins-filter").dispatchEvent(new Event("change"));
   q("#plugins-search-input").value = "github";
   q("#plugins-search-input").dispatchEvent(new Event("input", { bubbles: true }));
-  await wait(() => q('#plugin-catalog [data-plugin-id="github"]'), "could not return to all plugins");
+  // GitHub is already saved in this preview. It must reappear with a working Manage link.
+  const github = await wait(() => q('#plugin-catalog [data-your-plugin="a1b2c3d4e5f60001"]'), "could not return to all plugins");
+  expect(github.querySelector('a[aria-label="Manage GitHub work"][href="#/plugins?app=a1b2c3d4e5f60001"]'),
+    "the saved account has no Manage link");
   location.hash = "#/models";
   await wait(() => q("#models-transfer"), "Models again");
   await review();
