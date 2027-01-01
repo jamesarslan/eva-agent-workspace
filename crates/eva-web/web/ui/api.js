@@ -448,8 +448,8 @@ export function fetchRuns(scope = "all", limit = 100, machine = "") {
   return request("/api/runs?" + params.toString());
 }
 
-export function fetchRunDetail(id, { signal } = {}) {
-  return request("/api/runs/" + encodeURIComponent(id), { signal });
+export function fetchRunDetail(id, { signal, progress = false } = {}) {
+  return request("/api/runs/" + encodeURIComponent(id) + (progress ? "?progress=true" : ""), { signal });
 }
 
 // Starts a run in a folder on the server. `dotId` names the assistant whose permission to start
@@ -663,6 +663,8 @@ function dispatchSseBlock(block, handlers) {
     handlers.onSteer(payload);
   } else if (eventName === "steered" && handlers.onSteered) {
     handlers.onSteered(payload);
+  } else if (eventName === "workbench" && handlers.onWorkbench) {
+    handlers.onWorkbench(payload);
   } else if (eventName === "activity" && handlers.onActivity) {
     handlers.onActivity(payload);
   } else if (eventName === "status" && handlers.onStatus) {

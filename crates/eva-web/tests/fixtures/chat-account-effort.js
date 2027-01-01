@@ -15,9 +15,11 @@
     billing: provider + " · " + model });
   const accounts = [
     account("one", "Studio router", "OpenRouter", "openrouter/auto", "max", ["low", "medium", "high", "xhigh", "max"]),
-    account("two", "Team router", "OpenRouter", "openrouter/auto", "auto", ["low", "medium", "high", "xhigh", "max"]),
+    account("two", "OpenRouter", "OpenRouter", "openrouter/auto", "auto", ["low", "medium", "high", "xhigh", "max"]),
     account("three", "Own server", "OpenAI-compatible", "demo-local", "high", []),
     { ...account("four", "Desk server", "OpenAI-compatible", "demo-desk", "auto", ["low", "medium", "high", "default"]), default_thinking: "medium" },
+    { ...account("alternate", "Review", "OpenRouter", "demo/review", "auto", ["low", "high"]),
+      account_id: "one", account_label: "Studio router" },
   ];
   const lane = { id: "lane:box", kind: "lane", engine: "harness", selector: "lane:box", model: "demo-box", model_label: "Demo box",
     provider_label: "Box", category: "local", ready: true, can_use_in_chat: true, thinking_levels: [], default_thinking: "high" };
@@ -30,6 +32,12 @@
     menuKit.account("lane:box", "Box", ["harness", "Eva Native"], [menuKit.row("demo-box", "Demo Box", { engine: "harness", model: "lane:box" }, { default_effort: "high" })]),
     saved(accounts[0], "Auto"), saved(accounts[1], "Auto"), saved(accounts[2], "Demo Local"), saved(accounts[3], "Demo Desk"),
   ] };
+  // Two menu rows under the same sign-in send different profile IDs. Their catalog
+  // labels can still name the account's old main model after a change.
+  menu.accounts[1].models.push(menuKit.row("demo/review", "Review", { engine: "harness", profile: "shared:alternate" },
+    { efforts: ["low", "high"] }));
+  menu.accounts[1].on = menu.accounts[1].total = 2;
+  for (const entry of catalog.filter(c => c.provider_label === "OpenRouter")) entry.model_label = "OpenRouter · demo/old";
   const messages = [], posts = [];
   let loads = 0;
   window.fetch = async (target, options = {}) => {
@@ -63,7 +71,7 @@
       menuKit.menu(picker).textContent.includes("no levels to choose"), "offered a level Eva does not know for " + name);
     $("#" + picker).click();
   };
-  const send = async (message, moved) => {
+  const send = async (message, moved, remember = "") => {
     const input = $("#chat-input");
     input.value = message;
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -72,6 +80,11 @@
     $("#chat-send-btn").click();
     if (moved) {
       await wait(() => $("#chat-handoff-send"), "no question about another account");
+      if (remember) {
+        const label = $("#chat-handoff strong")?.textContent;
+        check(label === remember, "wrong handoff destination: " + label);
+        $("#chat-handoff-always").click();
+      }
       $("#chat-handoff-send").click();
     }
     await wait(() => $(".chat-thread")?.textContent.includes("Reply " + (before + 1)), "no answer to " + message);
@@ -88,7 +101,7 @@
     await noLevels("Demo Box");
     await menuKit.open(picker);
     const groups = [...menuKit.menu(picker).querySelectorAll(".model-group-name")].map(n => n.textContent);
-    check(groups.join() === "Box,Studio router,Team router,Own server,Desk server", "accounts look the same: " + groups);
+    check(groups.join() === "Box,Studio router,OpenRouter,Own server,Desk server", "accounts look the same: " + groups);
     check(menuKit.rows(picker).filter(r => menuKit.name(r) === "Auto").length === 2, "one account hides the model of the other");
 
     // The saved effort of an account is marked and can be changed for the next messages.
@@ -124,6 +137,35 @@
     await menuKit.level(picker, "Demo Desk", "Model’s own");
     await wait(() => shown() === "Demo Desk · Model’s own", "the model's own level was not chosen: " + shown());
     check((await send("Third", true)).chat_model === "thinking:default", "the model's own level was not sent");
+    // A one-time review applies to the actual model, even if its profile ID survives an edit.
+    await menuKit.pick(picker, "Auto", "shared:two");
+    $("#chat-send-btn").click();
+    await wait(() => $("#chat-handoff[open]"), "no review before switching accounts");
+    $("#chat-handoff-send").click();
+    await wait(() => $("#chat-switch-note"), "review was not remembered");
+    check($("#chat-switch-note").textContent.endsWith("Eva Native · OpenRouter · openrouter/auto."), "duplicate provider");
+    accounts[1].model = "demo/revised";
+    const before = loads;
+    $("#refresh-btn").click();
+    await wait(() => loads > before && $("#chat-send-btn")?.getAttribute("aria-label") === "Review switch",
+      "an old review still applies to a changed model");
+    check(!$("#chat-switch-note"), "old model notice remained");
+    const recipient = "Eva Native · Studio router · OpenRouter · ";
+    await menuKit.pick(picker, "Review", "shared:one");
+    const reviewed = await send("Review once", true, recipient + "demo/review");
+    check(reviewed.route.profile_id === "shared:alternate" && !reviewed.chat_model, "handoff and request disagree");
+    const checkNotice = model => {
+      const notice = $("#chat-switch-note")?.textContent;
+      check(notice === "Your next message and this chat’s history go to " + recipient + model + ".", "wrong privacy notice: " + notice);
+    };
+    await menuKit.pick(picker, "Auto", "shared:one");
+    checkNotice("openrouter/auto");
+    check((await send("Use the main model")).route.profile_id === "shared:one", "wrong main model");
+    await menuKit.level(picker, "Review", "High", "shared:one");
+    checkNotice("demo/review");
+    const sibling = await send("Use the other model");
+    check(sibling.route.profile_id === "shared:alternate" && sibling.chat_model === "thinking:high", "wrong model or effort");
+    check(!$("#chat-switch-note"), "notice remained after switching");
     check(document.documentElement.scrollWidth <= innerWidth + 1, "overflow");
     return "ok";
   } catch (e) {

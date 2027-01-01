@@ -73,7 +73,7 @@ export const RUN_MODES = [
 // The folders a run can start in, as the run route lists them.
 export function runFolderChoices(route) {
   const list = route && Array.isArray(route.run_folders) ? route.run_folders : [];
-  return list
+  const choices = list
     .filter((f) => f && typeof f.path === "string" && f.path)
     .map((f) => {
       const name = f.name || f.path;
@@ -82,11 +82,16 @@ export function runFolderChoices(route) {
       const usable = f.exists !== false || kind === "scratch";
       let label = name;
       if (kind === "default") label = name + " (your main project)";
-      else if (kind === "scratch") label = name + " (scratch folder, for one-off jobs)";
+      else if (kind === "scratch") label = "No project · " + name + " (scratch folder, for one-off jobs)";
       else if (kind === "project") label = name + " (project)";
       if (!usable) label += " (not found on the server)";
       return { kind, path: f.path, name, usable, label, exists: f.exists !== false };
     });
+  const scratch = choices.find((f) => f.kind === "scratch");
+  if (scratch && route.allow_new_folder) {
+    choices.push({ kind: "new", path: "new:", root: scratch.path, label: "Create folder…", usable: true, name: "a new folder" });
+  }
+  return choices;
 }
 
 // The agents a run can use now: installed, and allowed by the run route.
@@ -118,6 +123,7 @@ export function checkSubfolder(raw) {
 // The folder a run is asked to start in: the chosen folder, or the typed path inside it.
 export function buildRunRepo(folder, subfolder) {
   if (!folder) return "";
+  if (folder.kind === "new") return "new:" + String(subfolder || "").trim();
   const sub = String(subfolder || "")
     .trim()
     .replace(/^(\.[/\\])+/, "")
@@ -175,6 +181,7 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
 
   // Where the run would start, for the folder and the typed path as they are now.
   const whereText = (chosen, sub) => {
+    if (chosen.kind === "new") return buildRunRepo({ path: chosen.root }, checkSubfolder(sub) ? "" : sub);
     const repo = buildRunRepo(chosen, checkSubfolder(sub) ? "" : sub);
     return repo === "scratch" ? chosen.path : repo;
   };
@@ -188,6 +195,8 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
   const showWhere = () => {
     const chosen = usableFolders.find((f) => f.path === folderSelect.value) || folder;
     whereNode.textContent = whereText(chosen, subInput.value);
+    subLabel.textContent = chosen.kind === "new" ? "New folder name" : "Folder inside it (optional)";
+    subInput.placeholder = chosen.kind === "new" ? "For example, inventory" : "for example services/api";
   };
   const folderSelect = el(
     "select",
@@ -197,6 +206,11 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
       attrs: { "aria-describedby": "new-run-folder-hint" },
       on: {
         change: (ev) => {
+          if (ev.target.value === "new:" || subInput.dataset.creating === "yes") {
+            subInput.value = "";
+            onChange("subfolder", "");
+          }
+          subInput.dataset.creating = ev.target.value === "new:" ? "yes" : "no";
           onChange("folder", ev.target.value);
           showWhere();
         },
@@ -227,6 +241,9 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
     },
   });
 
+  const subLabel = el("label", { class: "field-label", attrs: { for: "new-run-subfolder" }, text: "Folder inside it (optional)" });
+  subInput.dataset.creating = folder.kind === "new" ? "yes" : "no";
+  showWhere();
   const modeField = el(
     "fieldset",
     { class: "field new-run-modes" },
@@ -300,7 +317,7 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
     el(
       "div",
       { class: "field" },
-      el("label", { class: "field-label", attrs: { for: "new-run-subfolder" }, text: "Folder inside it (optional)" }),
+      subLabel,
       subInput,
       fieldErr("subfolder")
         ? el("small", { class: "field-error", id: "new-run-subfolder-error", text: fieldErr("subfolder") })

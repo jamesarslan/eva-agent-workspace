@@ -92,7 +92,7 @@
     await wait(() => button(document, "Review switch"), "nothing says that the model reads this chat");
     button(document, "Review switch").click();
     await wait(() => $("#chat-handoff[open]"), "no question before the chat is sent");
-    check($("#chat-handoff").innerText.startsWith("Send this chat to Eva Native · My server?") && $("#chat-handoff").innerText.includes("It will read all questions and replies"),
+    check($("#chat-handoff").innerText.startsWith("Send this chat to Eva Native · My server · OpenAI-compatible · demo?") && $("#chat-handoff").innerText.includes("It will read all questions and replies"),
       "unclear question: " + $("#chat-handoff").innerText);
     return "ok";
   } finally {

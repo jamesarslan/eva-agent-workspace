@@ -2711,12 +2711,38 @@ async fn api_list(State(s): State<RunsState>, headers: HeaderMap, Query(q): Quer
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Listing runs failed."),
     }
 }
-async fn api_detail(State(s): State<RunsState>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Response {
+
+#[derive(Deserialize)]
+struct DetailQuery {
+    #[serde(default)]
+    progress: bool,
+}
+
+// A chat link only needs the public state and stage, never checkpoint contents, logs, task
+// text or paths. Use the same cached snapshot and owner check as the full Runs page.
+fn progress_json(inst: &Value) -> Value {
+    let status = st(&inst["status"]);
+    let (state, state_label) = state_of(status);
+    let stage = st(&inst["stage_id"]);
+    let title = workflow_stages("", "", true).contains(&stage).then(|| stage_label(stage, status));
+    json!({"run": {
+        "id": inst["instance_id"], "state": state, "state_label": state_label,
+        "stage_title": title, "progress_pct": num(&inst["progress_pct"]),
+    }})
+}
+
+async fn api_detail(State(s): State<RunsState>, headers: HeaderMap, AxPath(id): AxPath<String>, Query(q): Query<DetailQuery>) -> Response {
     if let Err(e) = owner(&s.cfg, &headers) {
         return e;
     }
     let (cfg, db) = (Arc::clone(&s.cfg), s.db.clone());
-    match tokio::task::spawn_blocking(move || run_detail(&cfg, &db, &id)).await {
+    match tokio::task::spawn_blocking(move || {
+        if q.progress {
+            find_instance(&cfg, &id).map(|inst| progress_json(&inst))
+        } else {
+            run_detail(&cfg, &db, &id)
+        }
+    }).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err((code, c, msg))) => err(code, c, msg),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Reading the run failed."),
@@ -2932,6 +2958,20 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn send_reply(cfg: &EvaConfig, id: &str, text: &str, execute: bool) -> Result<String, ReplyRefusal> {
         send_reply_checked(cfg, id, text, execute, None)
+    }
+
+    #[test]
+    fn chat_run_progress_only_returns_state_and_known_stages() {
+        let mut inst = json!({"instance_id":"run-20261206-101500-abcd", "status":"running", "stage_id":"build",
+            "progress_pct":45, "task":"task text", "checkpoint_json":{"repo":"/work/demo-repo"}, "events":["private"]});
+        assert_eq!(progress_json(&inst), json!({"run":{
+            "id":"run-20261206-101500-abcd", "state":"running", "state_label":"Running", "stage_title":"Build", "progress_pct":45.0
+        }}));
+        inst["stage_id"] = json!("custom stage text");
+        inst["status"] = json!("failed");
+        let p = progress_json(&inst);
+        assert!(p["run"]["stage_title"].is_null());
+        assert_eq!(p["run"]["state"], "failed");
     }
 
     const LIST: &str = include_str!("../tools/testdata/runs/list.json");

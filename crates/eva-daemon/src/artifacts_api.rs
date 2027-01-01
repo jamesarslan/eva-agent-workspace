@@ -184,7 +184,7 @@ fn has_raw_traversal(raw: &str) -> bool {
         .any(|c| matches!(c, Component::ParentDir))
 }
 
-fn is_denied_secret_filename(file_name: &str) -> bool {
+pub(crate) fn is_denied_secret_filename(file_name: &str) -> bool {
     let low = file_name.trim().to_ascii_lowercase();
     if low.is_empty() {
         return true;
@@ -293,6 +293,50 @@ pub fn validate_artifact_path(
 ) -> Result<ValidatedArtifact, ArtifactError> {
     let roots = allowed_artifact_roots(data_dir, db);
     validate_artifact_path_with_roots(raw_path, &roots)
+}
+
+/// Publish only the already checked bytes, never the hidden worktree or its parent.
+/// A separate private folder keeps identical filenames from different runs independent.
+pub(crate) fn stage_job_artifact(db: &EvaDb, name: &str, bytes: &[u8]) -> Option<ValidatedArtifact> {
+    use cap_fs_ext::DirExt;
+    use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+    use std::io::Write;
+
+    if bytes.len() as u64 > MAX_ARTIFACT_BYTES || name.starts_with('.') || name.contains(['/', '\\', ':'])
+        || name.contains(char::is_control) || name.trim() != name || classify_extension(name).is_none()
+        || crate::job_files::looks_like_secret_name(name) || crate::job_files::text_holds_secret(bytes)
+    {
+        return None;
+    }
+    let data_dir = db.data_dir().canonicalize().ok()?;
+    let data = Dir::open_ambient_dir(&data_dir, cap_std::ambient_authority()).ok()?;
+    let mut folder = DirBuilder::new();
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::{DirBuilderExt, OpenOptionsExt};
+        folder.mode(0o700);
+        options.mode(0o600);
+    }
+    if let Err(e) = data.create_dir_with("artifacts", &folder) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return None;
+        }
+    }
+    let root = data.open_dir_nofollow("artifacts").ok()?;
+    let id = format!("job-{}", uuid::Uuid::new_v4().simple());
+    root.create_dir_with(&id, &folder).ok()?;
+    let dir = root.open_dir_nofollow(&id).ok()?;
+    let path = data_dir.join("artifacts").join(&id).join(name);
+    let result = dir.open_with(name, &options).and_then(|mut file| file.write_all(bytes)).ok()
+        .and_then(|()| validate_artifact_path(&data_dir, db, path.to_str()?).ok())
+        .filter(|valid| valid.canonical_path == path && valid.size_bytes == bytes.len() as u64);
+    if result.is_none() {
+        let _ = dir.remove_file(name);
+        let _ = root.remove_dir(&id);
+    }
+    result
 }
 
 /// Core validation helper accepting explicit canonicalized `roots` (used directly in unit tests).

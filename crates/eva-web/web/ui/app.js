@@ -1520,7 +1520,13 @@ function syncLatestReply() {
   atLatest = followingReply();
   if (atLatest) endAt = $("view-host")?.scrollTop || 0;
   const button = $("chat-jump-latest");
-  if (button) button.hidden = atLatest;
+  if (!button) return;
+  // An inline decision already is the next step. Keep its controls clear of
+  // the floating jump button, including when a folder field expands on a phone.
+  const pending = !atLatest && conversation?.querySelector('.approval-card.is-inline[data-approval-status="pending"]');
+  const card = pending && pending.getBoundingClientRect();
+  button.hidden = atLatest || !!(card && card.bottom > $("view-host").getBoundingClientRect().top
+    && card.top < button.closest(".chat-composer-wrap").getBoundingClientRect().top);
 }
 // Whoever reads the end of a conversation stays there when it grows, also when a card reads something
 // first and fills itself later. A person who opens something in it keeps that where it is.
@@ -1648,7 +1654,7 @@ const PALETTE_ITEMS = [
   { id: "view-templates", group: "Page", label: "Templates", hint: "Starter prompts", href: "#/templates", keywords: "prompts gallery" },
   { id: "view-models", group: "Page", label: "Models", hint: "Accounts, keys and servers of your own", href: "#/models", keywords: "ai llm providers local cloud model server address gemini gemini key api key vertex judge" },
   { id: "view-settings", group: "Page", label: "Settings", hint: "Preferences & updates", href: "#/settings", keywords: "theme maintenance version backup safety mode full access allow everything smart no questions judge second check phone iphone mobile pair qr telegram" },
-  { id: "view-runs", group: "Page", label: "Runs", hint: "Jobs Eva started and their results", href: "#/runs", keywords: "jobs tasks history" },
+  { id: "view-runs", group: "Page", label: "Runs", hint: "Jobs Eva started and their results", href: "#/runs", keywords: "workbench jobs tasks history" },
   { id: "view-sessions", group: "Page", label: "Session history", hint: "Past coding sessions", href: "#/sessions", keywords: "coding terminal history sessions archived" },
   { id: "view-routines", group: "Page", label: "Routines", hint: "What Eva does every day or week", href: "#/routines", keywords: "schedules automation cron morning evening night weekly monday reminder timer repeat" },
   { id: "view-packs", group: "Page", label: "Packs", hint: "Optional extras for this computer", href: "#/packs", keywords: "bundles install" },
@@ -2814,8 +2820,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       // Said before it happens, also when nobody has to be asked.
       switchNote: (destination.outsideWorker || destination.standIn) && !destination.issue
         ? [workerNotice(destination), destination.standIn && "If this model does not answer, " + destination.standIn.name + " reads this chat and answers."].filter(Boolean).join(" ")
-        : destination.review && !destination.ask && !destination.local && !destination.sameModel
-        ? "Your next message and this chat’s history go to " + (modelName(destination.target) || destination.label) + "." : "",
+        : destination.review && !destination.issue && !destination.ask && !destination.local && !destination.sameModel
+        ? "Your next message and this chat’s history go to " + chatRecipient(destination) + "." : "",
       chatQueue: state.chatQueue,
       onSteerQueue: steerChat,
       onSendHeldQueue: (item) => {
@@ -3013,7 +3019,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       quickRun:
         healthHasFeature("run_start") ||
         Boolean(state.harnessData && state.harnessData.wb_options)
-          ? state.chatQuickRun
+          ? quickRunForChat()
           : null,
       onToggleQuickRun: () => toggleChatQuickRun(),
       onChangeQuickRun: (field, value) => changeChatQuickRun(field, value),
@@ -4028,7 +4034,6 @@ async function loadRuns({ silent = false } = {}) {
         if (!$("template-picker") && !(silent && focusIsInside("new-run-panel"))) renderKeepingFocus();
       } else if (state.route.name === "chat") {
         patchChatAttentionStrip(state.runsData);
-        syncLaunchedQuickRunLink(state.runsData);
       }
     }
   }
@@ -4110,6 +4115,9 @@ async function submitNewRun() {
     focusById(focusId);
     announce(message);
   };
+  if (folder.kind === "new" && !String(nr.subfolder || "").trim()) {
+    return fail("subfolder", "Name the new folder first.", "new-run-subfolder");
+  }
   const subProblem = checkSubfolder(nr.subfolder);
   if (subProblem) return fail("subfolder", subProblem, "new-run-subfolder");
   const task = String(nr.task || "").trim();
@@ -4536,9 +4544,7 @@ function mountChatWorkspace(viewHost, destination) {
   else if (destination.project && (!project || project.sandbox_enabled)) reason = "Choose a local project outside a sandbox.";
   else if (state.chatStreaming) reason = "Wait for the current turn to finish.";
   else if (state.chatLoading || !state.chatLoaded) reason = "Loading this conversation…";
-  const selector = destination.agent === "omp" ? state.chatOmpModel :
-    destination.agent === "harness" ? state.chatNativeModel : state.chatCliModels[destination.agent] || "";
-  const modelName = chatModelName(state.chatAccounts, { agent: destination.agent, profile: destination.profile, selector }) ||
+  const modelName = chatModelName(state.chatAccounts, destination) ||
     (destination.checking ? "Checking model…" : destination.profile ? destination.label : "");
   const approval = readOnly ? "Read only" : destination.agent !== "harness" ? "Agent permissions" :
     full ? ALLOW_ALL_LABEL : project && !destination.projectTools ? "Read-only project" :
@@ -4665,9 +4671,16 @@ function pickedInChat(reply) {
   return kind.slice("chat_model:".length);
 }
 
-function modelName(target) {
-  return catalogChoices(state.chatAccounts).find((c) => c.model.engine === "harness" && c.model.model === target)?.label ||
-    "Eva’s default model";
+// Saved models under one API sign-in have separate profile IDs but the same empty
+// target. Use the profile the request will send, including for effort-only choices.
+function chatRecipient({ agent, profile, target, label, profileModel }) {
+  const engine = chatEngineLabel(agent);
+  const account = profile && directChatAccounts(state.chatAccounts, agent).find(row => row.id === profile);
+  const choice = !profile && target && catalogChoices(state.chatAccounts).find(c =>
+    matchesModel(c.model, { engine: agent, profile, model: target }));
+  const parts = account ? [engine, account.account_label || account.label, account.provider, profileModel]
+    : choice ? [choice.label] : [engine, target || label];
+  return [...new Set(parts.filter(Boolean).flatMap(part => part.split(" · ")))].join(" · ");
 }
 
 // Eva answers a message without a model, such as one from Telegram, with the model of its agent.
@@ -5003,7 +5016,7 @@ function answerWithDefault({ engine, profile }, question = null) {
   const again = question ? { text: question.content, question } : state.chatSendIssue && state.unsentMessage?.again;
   applyChatRoute(engine, profile, "");
   // The button named the model, so nothing asks again before this chat goes there.
-  state.chatSwitchAgreed = [composerKey(), engine, profile, modelTarget(engine, "")].join("\n");
+  state.chatSwitchAgreed = chatDestination().switchKey;
   renderKeepingFocus();
   if (again) sendChatMessage(again.text, undefined, true, again.question);
   else sendChatMessage(state.chatDraft);
@@ -6229,7 +6242,7 @@ function agentTerms() {
 
 const agentRevisionNow = () => state.agentSettings[state.chatDotId]?.revision || 0;
 
-const REVIEWED = ["agent", "profile", "selector", "project", "mode", "projectTools", "projectPolicy", "agentRouting", "nativeReview"];
+const REVIEWED = ["agent", "profile", "profileModel", "selector", "project", "mode", "projectTools", "projectPolicy", "agentRouting", "nativeReview"];
 const sameChoice = (a, b) => REVIEWED.every((name) => a[name] === b[name]);
 
 const unread = () => !state.chatLoaded && !state.chatNewDraft;
@@ -9283,40 +9296,9 @@ function activeChatProjectId() {
   return (activeThread && activeThread.project_id) || "";
 }
 
-function syncLaunchedQuickRunLink(runsData) {
-  const launched = state.chatQuickRun && state.chatQuickRun.launched;
-  if (!launched || launched.runId) return;
-  const runs = Array.isArray(runsData && runsData.runs) ? runsData.runs : [];
-  if (!runs.length) return;
-  const taskLead = String(launched.task || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find(Boolean) || "";
-  const match =
-    runs.find(
-      (r) =>
-        r &&
-        r.id &&
-        (r.state === "running" || r.state === "waiting") &&
-        (!launched.folderName || r.repo === launched.folderName) &&
-        taskLead &&
-        String(r.title || "").toLowerCase().includes(taskLead.slice(0, 40).toLowerCase()),
-    ) ||
-    runs.find(
-      (r) =>
-        r &&
-        r.id &&
-        r.state === "running" &&
-        (!launched.folderName || r.repo === launched.folderName),
-    ) ||
-    null;
-  if (!match || !match.id) return;
-  launched.runId = match.id;
-  const link = $("chat-quick-run-link");
-  if (link) {
-    link.setAttribute("href", "#/runs/" + encodeURIComponent(match.id));
-    link.textContent = "Open live run ›";
-  }
+function quickRunForChat() {
+  const qr = state.chatQuickRun;
+  return qr.launched && qr.launched.chat !== composerKey() ? { ...qr, launched: null } : qr;
 }
 
 async function loadChatQuickRunChoices() {
@@ -9406,7 +9388,7 @@ function closeChatQuickRun() {
 
 function changeChatQuickRun(field, value) {
   const qr = state.chatQuickRun;
-  if (!["task", "profile", "workflow", "folder"].includes(field)) return;
+  if (!["task", "profile", "workflow", "folder", "newName"].includes(field)) return;
   qr[field] = value;
   if (field === "task" && qr.errorField === "task" && String(value || "").trim()) {
     qr.error = "";
@@ -9464,34 +9446,31 @@ async function submitChatQuickRun() {
   if (state.route.name === "chat") renderKeepingFocus();
 
   let started = false;
+  const chat = composerKey();
   try {
     const res = await startRun({
       dotId: RUNS_DOT_ID,
-      repo: folder.value,
+      repo: folder.kind === "new" ? "new:" + String(qr.newName || "").trim() : folder.value,
       profile: chosenProfile,
       workflow,
       task,
     });
     started = true;
-    let runId = "";
-    if (res && typeof res === "object") {
-      if (typeof res.run_id === "string" && res.run_id.trim()) runId = res.run_id.trim();
-      else if (typeof res.id === "string" && res.id.trim()) runId = res.id.trim();
-      else if (typeof res.output === "string") {
-        const m = res.output.match(/\brun-\d{8}-\d{6}-[a-z0-9]+\b/i);
-        if (m) runId = m[0];
-      }
-    }
+    const runId = res?.run_id || res?.id || "";
     qr.open = false;
     qr.task = "";
-    if (String(state.chatDraft || "").trim() === task) {
+    if (folder.kind === "new") {
+      folder.name = qr.newName.trim();
+      qr.newName = "";
+      qr.folder = "";
+    }
+    if (chat === composerKey() && String(state.chatDraft || "").trim() === task) {
       state.chatDraft = "";
     }
     qr.launched = {
       runId,
-      folderName: folder.name,
+      chat,
       message: "Started a run in " + folder.name + ".",
-      task,
     };
   } catch (err) {
     if (err && err.unauthorized) {
@@ -9503,18 +9482,12 @@ async function submitChatQuickRun() {
     qr.busy = false;
   }
 
-  if (state.needsSignIn) return;
+  if (state.needsSignIn || qr !== state.chatQuickRun || chat !== composerKey()) return;
   if (state.route.name === "chat") {
     renderCurrentRoute();
     focusById(started ? "chat-input" : "chat-quick-run-submit");
   }
   announce(started ? qr.launched.message : qr.error);
-  if (started) {
-    loadRuns({ silent: true });
-    window.setTimeout(() => {
-      if (!state.needsSignIn) loadRuns({ silent: true });
-    }, 2500);
-  }
 }
 
 function handleChangeChatMode(mode) {
@@ -9777,6 +9750,10 @@ function chatDestination() {
   const row = profile && (lent || (api
     ? directChatAccounts(state.chatAccounts, agent).find((item) => item.id === profile)
     : signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile)));
+  // Changing an account's main model can keep its profile ID. A review of the
+  // old destination does not cover that change.
+  const profileModel = api && row?.model || "";
+  const switchKey = JSON.stringify([composerKey(), agent, profile, target, profileModel]);
   // No review when nothing leaves this computer or when the same model answers again.
   const localPin = space?.options?.local_model_only &&
     matchesModel(space.options.model, {engine:agent,profile,model:target});
@@ -9809,7 +9786,7 @@ function chatDestination() {
   // Eva's own models are all set up by this person, so a switch between them needs no question.
   const evaModel = m => !m || (m.route_engine === "harness" && !m.route_profile);
   const ask = review && !local && !sameModel && !(agent === "harness" && !profile && evaModel(prev) && evaModel(retry)) &&
-    !state.chatSwitchesAccepted.has(composerKey()) && state.chatSwitchAgreed !== [composerKey(), agent, profile, target].join("\n");
+    !state.chatSwitchesAccepted.has(composerKey()) && state.chatSwitchAgreed !== switchKey;
   // Other models answer when this account cannot.
   const covered = agent === "harness" && profile && !space?.options.model.engine && othersAnswer(profile, selector);
   const waitingForOmp = agent === "omp" && state.chatAccountsRequest?.ompOnly;
@@ -9910,7 +9887,7 @@ function chatDestination() {
     description: "Hosted Chat checks changes and commands. You can allow similar reads in this chat when offered.",
   }] : choices;
   return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
-    sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview };
+    sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview, profileModel, switchKey };
 }
 
 // Keep each agent's last choice in this conversation, including an explicit
@@ -9947,8 +9924,8 @@ async function reviewChatSwitch() {
   if (!(await confirmChatHandoff(destination, { send: false }))) return;
   if (state.needsSignIn || state.route.name !== "chat" || key !== composerKey() || revision !== currentSessionRevision()) return;
   const after = chatDestination();
-  if (after.agent !== destination.agent || after.profile !== destination.profile || after.target !== destination.target) return;
-  state.chatSwitchAgreed = [key, destination.agent, destination.profile, destination.target || ""].join("\n");
+  if (after.switchKey !== destination.switchKey) return;
+  state.chatSwitchAgreed = destination.switchKey;
   renderKeepingFocus();
   $("chat-input")?.focus();
 }
@@ -9960,9 +9937,7 @@ function confirmChatHandoff(destination, { send: sendsNow = true } = {}) {
   before?.remove();
   return new Promise(resolve => {
     const name = chatEngineLabel(destination.agent);
-    const chosen = destination.target && catalogChoices(state.chatAccounts).find(c =>
-      c.model.engine === destination.agent && c.model.model === destination.target);
-    const label = chosen?.label || name + " · " + (destination.target || destination.label);
+    const label = chatRecipient(destination);
     const cancel = el("button", { class: "btn", type: "button", text: "Cancel",
       on: { click: () => dialog.close("cancel") } });
     const always = el("input", { type: "checkbox", id: "chat-handoff-always" });

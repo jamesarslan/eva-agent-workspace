@@ -66,6 +66,7 @@ export function createAnswer(chat, question, host) {
     activityText: "Starting…",
     text: "",
     finishedSteps: [],
+    runs: [],
     helpers: [],
     approval: null,
     approvals: [],
@@ -166,6 +167,12 @@ export function createAnswer(chat, question, host) {
       }
     },
     onSteered: (info) => host.steered(answer, info),
+    onWorkbench: ({ runs }) => {
+      if (answer.left || !Array.isArray(runs)) return;
+      view.runs = runs;
+      hear();
+      paint();
+    },
     onActivity: (snap) => {
       if (snap.running === false && (!helperTurn || !snap.turn_id || snap.turn_id === helperTurn)) endHelpers();
       hear();

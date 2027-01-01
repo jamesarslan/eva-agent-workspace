@@ -204,6 +204,19 @@ impl McpClient {
         timeout: Duration,
         ctx: &eva_harness::ToolContext<'_>,
     ) -> Result<CallToolResult, McpError> {
+        self.native_call_with_image(name, args, timeout, ctx, |_, _| {})
+    }
+
+    /// Let a trusted caller take a single inline image while parsing the response.
+    /// Never retain the payload in the result, native text or the response cache.
+    pub fn native_call_with_image(
+        &self,
+        name: &str,
+        args: Value,
+        timeout: Duration,
+        ctx: &eva_harness::ToolContext<'_>,
+        image: impl FnOnce(&str, &str),
+    ) -> Result<CallToolResult, McpError> {
         let cancel = ctx.cancel;
         if cancel.load(Ordering::Relaxed) {
             return Err(McpError::Cancelled {
@@ -255,7 +268,12 @@ impl McpClient {
             Some(key) if crate::slack::handles(name) => {
                 crate::slack::call(key, name, &args, timeout, ctx)
             }
-            _ => self.call_tool(name, args.clone(), Some(timeout), Some(cancel)),
+            _ => self.call_tool_value(name, args.clone(), Some(timeout), Some(cancel)).and_then(|value| {
+                if let Some((mime, data)) = inline_image(&value) {
+                    image(mime, data);
+                }
+                CallToolResult::from_value(value)
+            }),
         };
         // Some adapters return an API error envelope without setting MCP isError.
         // Leave arbitrary records (including a lone "error" property) alone.
@@ -312,6 +330,18 @@ impl McpClient {
     }
 }
 
+fn inline_image(value: &Value) -> Option<(&str, &str)> {
+    if value.get("isError").is_some_and(|flag| flag.as_bool() != Some(false))
+        || value["structuredContent"]["ok"] == false
+    {
+        return None;
+    }
+    let mut images = value["content"].as_array()?.iter().filter(|part| part["type"] == "image");
+    let item = images.next()?;
+    if images.next().is_some() { return None; }
+    Some((item["mimeType"].as_str()?, item["data"].as_str()?))
+}
+
 fn check(def: &McpToolDef, args: &Value) -> Result<(), String> {
     if !args.is_object() {
         return Err(format!(
@@ -336,6 +366,22 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize},
         Arc,
     };
+
+    #[test]
+    fn only_a_single_successful_mcp_image_reaches_the_attachment_sink() {
+        let image = json!({"type":"image","mimeType":"image/png","data":"abc"});
+        let path = json!({"type":"text","text":"file:///tmp/other.png"});
+        assert_eq!(inline_image(&json!({"content":[path, image]})), Some(("image/png","abc")));
+        for result in [
+            json!({"isError":true,"content":[image]}),
+            json!({"structuredContent":{"ok":false},"content":[image]}),
+            json!({"content":[image, image]}),
+            json!({"content":[path]}),
+            json!({"content":[{"type":"resource","resource":image}]}),
+        ] {
+            assert!(inline_image(&result).is_none());
+        }
+    }
 
     struct Fake(Arc<AtomicUsize>);
     impl Transport for Fake {

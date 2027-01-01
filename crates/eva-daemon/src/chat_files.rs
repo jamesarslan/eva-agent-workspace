@@ -47,6 +47,34 @@ fn folder(data_dir: &Path) -> PathBuf {
     data_dir.join("chat-files")
 }
 
+/// Keep only the bytes Playwright just returned, under a new ID of Eva's own.
+pub(crate) fn screenshot(db: &EvaDb, label: &str, bytes: &[u8]) -> Result<sent_files::Arrived, String> {
+    let dir = folder(&db.data_dir());
+    if dir.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+        return Err(NOT_SAVED.into());
+    }
+    sent_files::keep_bytes(db, &dir, label, sent_files::Place::Chat, bytes)
+}
+
+/// A pending capture is private to the turn and dropped if that turn never saves its answer.
+pub(crate) fn attach_screenshot(
+    db: &EvaDb,
+    reply: &mut crate::db::ChatMessage,
+    image: sent_files::Arrived,
+) -> Result<(), String> {
+    let file = image.keep(|file| {
+        let changed = db.open_conn()?.execute(
+            "INSERT INTO chat_files(id,dot_id,thread_id,message_id,name,kind,mime,size,created)
+             SELECT ?1,dot_id,thread_id,id,?2,'image',?3,?4,unixepoch() FROM messages
+             WHERE id=?5 AND dot_id=?6 AND thread_id=?7 AND sender='assistant'",
+            params![file.id, file.name, file.mime, file.size, reply.id, reply.dot_id, reply.thread_id],
+        ).map_err(text)?;
+        (changed == 1).then_some(()).ok_or_else(|| NOT_SAVED.to_string())
+    })?;
+    reply.files.push(file);
+    Ok(())
+}
+
 impl EvaDb {
     fn add_chat_file(&self, dot: &str, thread: &str, file: &ChatFile) -> Result<(), String> {
         self.open_conn()?

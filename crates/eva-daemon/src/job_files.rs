@@ -1,13 +1,16 @@
 //! What the jobs Eva started have done, and which of their files may be sent to the owner.
 //!
 //! Used by two chat tools in `harness_chat`: `check_runs` (read-only: state, checks, duration and
-//! the files a finished job added or changed) and `send_file` (one file to the owner on Telegram,
-//! always after the owner's approval). Everything shown names a folder by its name and a file by
+//! the files a finished job added or changed) and `send_file` (one file in Web Chat or, after
+//! approval, on Telegram). Everything shown names a folder by its name and a file by
 //! its path inside that folder, never an absolute path.
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
 use serde_json::Value;
 
 use crate::config::{expand_tilde, EvaConfig};
@@ -45,14 +48,80 @@ pub const MAX_CAPTION_CHARS: usize = 200;
 
 /// A run id as wb writes them; anything else is not echoed back.
 fn plain_run_id(id: &str) -> Option<&str> {
-    let id = id.trim();
-    let ok = !id.is_empty() && id.len() <= 80 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let ok = id.starts_with("run-") && id.len() > 4 && id.len() <= 80
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     ok.then_some(id)
 }
 
-/// The folder a launch was started in (from the launch record; wb's `repo` is a name only).
-fn launch_folder(launch: &LaunchRecord) -> PathBuf {
-    expand_tilde(launch.repo.trim())
+/// The chat is supplied by the tool host, never by the caller's arguments.
+#[derive(Clone)]
+pub(crate) struct ChatJobs {
+    dot: String,
+    thread: String,
+}
+
+impl ChatJobs {
+    pub(crate) fn new(dot: &str, thread: &str) -> Self {
+        Self { dot: dot.into(), thread: thread.into() }
+    }
+
+    fn launches(&self, db: &EvaDb) -> Result<Vec<LaunchRecord>, String> {
+        let mut rows = wb_plugin::recent_launches(db)?;
+        rows.retain(|row| row.dot_id.as_ref() == Some(&self.dot) && row.thread_id.as_ref() == Some(&self.thread));
+        Ok(rows)
+    }
+}
+
+/// Keep a handle to the verified folder. Never reopen a path supplied by wb or by the model.
+pub(crate) struct Folder {
+    dir: Dir,
+    path: PathBuf,
+}
+
+impl Folder {
+    pub(crate) fn open(path: &Path) -> Option<Self> {
+        if !path.is_absolute() || !path.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let path = path.canonicalize().ok()?;
+        let dir = Dir::open_ambient_dir(&path, cap_std::ambient_authority()).ok()?;
+        Some(Self { dir, path })
+    }
+}
+
+/// A checked-out run must never silently use the parent or another run when its tree is gone.
+fn launch_folder(repo: &str, id: &str, branch: &str) -> Option<Folder> {
+    let id = plain_run_id(id)?;
+    let mut folder = Folder::open(&expand_tilde(repo.trim()))?;
+    if !branch.is_empty() && branch != format!("wb/{id}") {
+        return None;
+    }
+    let mut tree = folder.dir.try_clone().ok()?;
+    for part in [".workbench-cli", "worktrees", id] {
+        match tree.symlink_metadata(part) {
+            Ok(meta) if meta.is_dir() => tree = tree.open_dir_nofollow(part).ok()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && branch.is_empty() && part != id => {
+                // Plain folders run in place. Refuse missing Git worktrees even with older wb
+                // versions which may omit the branch from a status response.
+                match folder.dir.symlink_metadata(".git") {
+                    Ok(meta) if meta.is_dir() => {
+                        let git = folder.dir.open_dir_nofollow(".git").ok()?;
+                        if !matches!(git.symlink_metadata("HEAD"), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                            return None;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return None,
+                }
+                return Some(folder);
+            }
+            _ => return None,
+        }
+    }
+    folder.dir = tree;
+    folder.path.push(".workbench-cli/worktrees");
+    folder.path.push(id);
+    Some(folder)
 }
 
 fn ago_words(now: f64, then: f64) -> String {
@@ -69,7 +138,7 @@ fn ago_words(now: f64, then: f64) -> String {
 
 /// The plain answer of `check_runs`: the jobs Eva started in the last 7 days (newest first, at
 /// most 5), or only the one whose run id is `run_id`. Calls `wb status --json` once.
-pub fn check_runs_text(cfg: &EvaConfig, db: &EvaDb, run_id: Option<&str>) -> String {
+pub(crate) fn check_runs_text(cfg: &EvaConfig, db: &EvaDb, chat: &ChatJobs, run_id: Option<&str>) -> String {
     let wanted = match run_id {
         Some(raw) => match plain_run_id(raw) {
             Some(id) => Some(id),
@@ -77,12 +146,12 @@ pub fn check_runs_text(cfg: &EvaConfig, db: &EvaDb, run_id: Option<&str>) -> Str
         },
         None => None,
     };
-    let mut launches = match wb_plugin::recent_launches(db) {
+    let mut launches = match chat.launches(db) {
         Ok(l) => l,
         Err(_) => return "Eva could not read her list of started jobs just now.".to_string(),
     };
     if launches.is_empty() {
-        return format!("Eva has not started any job in the last {} days.", wb_plugin::FINISHED_NOTICE_MAX_AGE_DAYS);
+        return format!("Eva has not started any job in this chat in the last {} days.", wb_plugin::FINISHED_NOTICE_MAX_AGE_DAYS);
     }
     let status = wb_plugin::fetch_wb_status(&cfg.workbench);
     let wb_ok = status.get("error").is_none();
@@ -194,22 +263,28 @@ fn run_block(launch: &LaunchRecord, inst: Option<&Value>, wb_ok: bool, now: f64,
             if checked == Checked::Failed {
                 lines.push("Its check did not pass.".to_string());
             }
-            lines.push("It ended without delivering.".to_string());
+            lines.push("It ended without delivering a verified result.".to_string());
         }
         _ => {}
     }
-    if state == "done" {
-        lines.extend(files_lines(&launch_folder(launch), &folder_name, started_at, updated_at, private));
+    if matches!(state, "done" | "failed") {
+        if state == "failed" || checked == Checked::Failed {
+            lines.push("Any files below are unverified. Check them before use.".into());
+        }
+        match launch_folder(&launch.repo, run_id, inst["branch"].as_str().unwrap_or("")) {
+            Some(folder) => lines.extend(files_lines(&folder, &folder_name, started_at, updated_at, private)),
+            None => lines.push("The job's own folder is unavailable. Eva cannot list its files.".into()),
+        }
     }
     lines.join("\n")
 }
 
 /// The "Files it added or changed" lines of a finished run.
-fn files_lines(dir: &Path, folder_name: &str, started: Option<f64>, updated: Option<f64>, private: &[String]) -> Vec<String> {
+fn files_lines(dir: &Folder, folder_name: &str, started: Option<f64>, updated: Option<f64>, private: &[String]) -> Vec<String> {
     files_lines_bounded(dir, folder_name, started, updated, private, WALK_MAX_ENTRIES)
 }
 
-fn files_lines_bounded(dir: &Path, folder_name: &str, started: Option<f64>, updated: Option<f64>, private: &[String], max_entries: usize) -> Vec<String> {
+fn files_lines_bounded(dir: &Folder, folder_name: &str, started: Option<f64>, updated: Option<f64>, private: &[String], max_entries: usize) -> Vec<String> {
     let (Some(from), Some(to)) = (started, updated) else {
         return vec!["wb did not say when the run worked, so Eva cannot tell which files it made.".to_string()];
     };
@@ -252,7 +327,22 @@ pub struct ChangedFiles {
 }
 
 fn is_skipped_dir(name: &str) -> bool {
-    name.starts_with('.') || SKIPPED_DIRS.contains(&name)
+    !safe_name(name) || SKIPPED_DIRS.contains(&name) || looks_like_secret_name(name)
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && name.trim() == name
+        && !name.contains(['/', '\\', ':']) && !name.contains(char::is_control)
+}
+
+/// Each component must be a real directory, including after a rename during the walk.
+fn descend(base: &Dir, relative: &Path) -> Option<Dir> {
+    let mut at = base.try_clone().ok()?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else { return None };
+        at = at.open_dir_nofollow(name).ok()?;
+    }
+    Some(at)
 }
 
 /// Regular files under `dir` changed between `from` and `to` (epoch seconds), newest first.
@@ -260,21 +350,22 @@ fn is_skipped_dir(name: &str) -> bool {
 /// `max_entries` entries ([`WALK_MAX_ENTRIES`] in use). Never follows a link. Skips hidden entries, `target`,
 /// `node_modules`, `__pycache__`, folders `[runs] private_folders` hides, and files whose name
 /// looks like a secret. `Err` only when `dir` itself cannot be read.
-fn changed_files_bounded(dir: &Path, from: f64, to: f64, private: &[String], max_entries: usize) -> Result<ChangedFiles, ()> {
-    std::fs::read_dir(dir).map_err(|_| ())?;
+fn changed_files_bounded(dir: &Folder, from: f64, to: f64, private: &[String], max_entries: usize) -> Result<ChangedFiles, ()> {
+    dir.dir.entries().map_err(|_| ())?;
     let mut files = Vec::new();
     let mut budget = max_entries;
     let mut cut = false;
-    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::from([(dir.to_path_buf(), String::new(), 0)]);
-    'walk: while let Some((d, rel_dir, depth)) = queue.pop_front() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+    let mut queue = VecDeque::from([(String::new(), 0)]);
+    'walk: while let Some((rel_dir, depth)) = queue.pop_front() {
+        let Some(d) = descend(&dir.dir, Path::new(&rel_dir)) else { continue };
+        let Ok(rd) = d.entries() else { continue };
         for ent in rd.flatten() {
             if budget == 0 {
                 cut = true;
                 break 'walk;
             }
             budget -= 1;
-            let name = ent.file_name().to_string_lossy().to_string();
+            let Ok(name) = ent.file_name().into_string() else { continue };
             let Ok(ft) = ent.file_type() else { continue };
             if ft.is_symlink() {
                 continue;
@@ -285,20 +376,23 @@ fn changed_files_bounded(dir: &Path, from: f64, to: f64, private: &[String], max
                     continue;
                 }
                 if depth + 1 < WALK_MAX_DEPTH {
-                    queue.push_back((ent.path(), rel, depth + 1));
+                    queue.push_back((rel, depth + 1));
                 } else {
                     cut = true;
                 }
                 continue;
             }
-            if !ft.is_file() || name.starts_with('.') || looks_like_secret_name(&name) {
+            if !ft.is_file() || !safe_name(&name) || looks_like_secret_name(&name) {
                 continue;
             }
-            let Ok(meta) = ent.metadata() else { continue };
+            let Ok(meta) = d.symlink_metadata(&name) else { continue };
+            if !meta.is_file() || meta.nlink() != 1 {
+                continue;
+            }
             let modified = meta
                 .modified()
                 .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0);
             if modified >= from && modified <= to {
@@ -326,15 +420,17 @@ pub fn looks_like_secret_name(name: &str) -> bool {
         || n.starts_with("id_ed25519")
         || n.starts_with("secrets.")
         || n.starts_with("credentials")
+        || matches!(n.split('.').next(), Some("auth" | "tokens" | "token" | "cookies" | "passwords" | "application_default_credentials"))
+        || crate::artifacts_api::is_denied_secret_filename(&n)
 }
 
 /// The folder of a run Eva launched in the last 7 days, paired with wb's run the way the "job
 /// finished" notice pairs them: (real folder, folder name). One `wb status --json` call.
-pub fn run_folder(cfg: &EvaConfig, db: &EvaDb, run_id: &str) -> Result<(PathBuf, String), String> {
+pub(crate) fn run_folder(cfg: &EvaConfig, db: &EvaDb, chat: &ChatJobs, run_id: &str) -> Result<(Folder, String, bool), String> {
     let Some(id) = plain_run_id(run_id) else {
         return Err("That does not look like a run id (it looks like run-20261206-101500-abcd), so nothing was sent.".to_string());
     };
-    let mut launches = wb_plugin::recent_launches(db).map_err(|_| "Eva could not read her list of started jobs, so nothing was sent.".to_string())?;
+    let mut launches = chat.launches(db).map_err(|_| "Eva could not read her list of started jobs, so nothing was sent.".to_string())?;
     if launches.is_empty() {
         return Err(format!("Eva has not started any job in the last {} days, so there is no job folder to send from.", wb_plugin::FINISHED_NOTICE_MAX_AGE_DAYS));
     }
@@ -344,16 +440,23 @@ pub fn run_folder(cfg: &EvaConfig, db: &EvaDb, run_id: &str) -> Result<(PathBuf,
     }
     let instances = status.get("instances").and_then(Value::as_array).cloned().unwrap_or_default();
     wb_plugin::remember_run_ids(db, &mut launches, &instances);
-    let launch = launches
+    let (launch, inst) = launches
         .iter()
-        .find(|l| l.run(&instances).is_some_and(|i| i["instance_id"].as_str() == Some(id)))
+        .find_map(|l| l.run(&instances).filter(|i| i["instance_id"].as_str() == Some(id)).map(|i| (l, i)))
         .ok_or_else(|| {
             format!(
                 "Run {id} is not one of the jobs Eva started in the last {} days, so Eva will not send files from its folder.",
                 wb_plugin::FINISHED_NOTICE_MAX_AGE_DAYS
             )
         })?;
-    Ok((launch_folder(launch), crate::route::repo_name(&launch.repo)))
+    let state = crate::runs::state_of(inst["status"].as_str().unwrap_or("")).0;
+    if !matches!(state, "done" | "failed") {
+        return Err("That job has no finished result to send.".into());
+    }
+    let folder = launch_folder(&launch.repo, id, inst["branch"].as_str().unwrap_or(""))
+        .ok_or("Eva could not open that job's own folder, so nothing was sent.")?;
+    let unverified = state == "failed" || wb_plugin::checked_of(inst) == Checked::Failed;
+    Ok((folder, crate::route::repo_name(&launch.repo), unverified))
 }
 
 /// A file `send_file` may send, after every check passed.
@@ -365,6 +468,7 @@ pub struct SendableFile {
     pub rel: String,
     pub name: String,
     pub bytes: u64,
+    pub data: Vec<u8>,
 }
 
 impl SendableFile {
@@ -411,36 +515,62 @@ pub fn text_holds_secret(bytes: &[u8]) -> bool {
     !crate::evidence_gate::scan_deterministic_secrets(&String::from_utf8_lossy(bytes)).is_empty()
 }
 
+// Long text reports can carry secrets past the first megabyte. Bound each scan and
+// overlap the windows so a credential split at a boundary is still detected.
+fn report_holds_secret(name: &str, data: &[u8]) -> bool {
+    let text = name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "json" | "csv" | "log" | "svg")
+    });
+    if !text {
+        return text_holds_secret(data);
+    }
+    data.contains(&0) || (0..data.len()).step_by(MAX_SCANNED_BYTES as usize - 4096).any(|start| {
+        text_holds_secret(&data[start..data.len().min(start + MAX_SCANNED_BYTES as usize)])
+    })
+}
+
 /// Checks `raw` (a path relative to `base`) for `send_file`. Every refusal is one plain sentence
 /// that names the place as `folder_name/path`, never an absolute path.
-pub fn check_sendable(base: &Path, folder_name: &str, raw: &str, private: &[String]) -> Result<SendableFile, String> {
+pub(crate) fn check_sendable(base: &Folder, folder_name: &str, raw: &str, private: &[String]) -> Result<SendableFile, String> {
     let raw = raw.trim();
     let raw = raw.strip_prefix("./").unwrap_or(raw);
-    let raw_path = Path::new(raw);
-    if raw.is_empty() || raw_path.is_absolute() || raw_path.components().any(|c| matches!(c, Component::RootDir | Component::Prefix(_))) {
+    let path = Path::new(raw);
+    if raw.is_empty() || path.is_absolute() || path.components().any(|c| matches!(c, Component::RootDir | Component::Prefix(_))) {
         return Err(format!("Give the file's path inside {folder_name} (for example models/lamp.glb), not an absolute path. Nothing was sent."));
     }
-    let base_real = std::fs::canonicalize(base).map_err(|_| format!("Eva could not open the folder {folder_name}, so nothing was sent."))?;
-    let real = std::fs::canonicalize(base_real.join(raw_path))
-        .map_err(|_| format!("There is no file {} in {folder_name}, so nothing was sent.", shown(raw)))?;
-    let Ok(rel_path) = real.strip_prefix(&base_real) else {
-        return Err(format!("{} leads outside {folder_name}, so Eva will not send it.", shown(raw)));
-    };
-    let meta = std::fs::metadata(&real).map_err(|_| format!("Eva could not read {} in {folder_name}, so nothing was sent.", shown(raw)))?;
-    if !meta.is_file() {
-        return Err(format!("{} in {folder_name} is not a regular file, so nothing was sent.", shown(raw)));
+    let outside = || format!("{} leads outside {folder_name} or through a link, so Eva will not send it.", shown(raw));
+    if raw.split(['/', '\\']).any(|s| s == "..") {
+        return Err(outside());
     }
-    let rel = rel_path.to_string_lossy().replace('\\', "/");
-    let name = real.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let rel = raw.replace('\\', "/");
+    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
     let place = if folder_name.is_empty() { rel.clone() } else { format!("{folder_name}/{rel}") };
-
-    let folder_of = |p: &Path| p.parent().map(|f| f.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-    if crate::runs::is_private_folder(&folder_of(rel_path), private) || crate::runs::is_private_folder(&folder_of(raw_path), private) {
+    if crate::runs::is_private_folder(parent, private) || (!parent.is_empty() && parent.split('/').any(is_skipped_dir)) {
         return Err(format!("{place} is in a backup or private folder, so Eva keeps it on the server and did not send it."));
     }
-    let raw_name = raw_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    if looks_like_secret_name(&name) || looks_like_secret_name(&raw_name) {
+    if !safe_name(name) || looks_like_secret_name(name) || crate::work_policy::is_secret_path(name) {
         return Err(format!("{place} looks like a key, password or credentials file, so Eva will not send it."));
+    }
+    let dir = descend(&base.dir, Path::new(parent)).ok_or_else(outside)?;
+    let meta = dir.symlink_metadata(name)
+        .map_err(|_| format!("There is no file {} in {folder_name}, so nothing was sent.", shown(raw)))?;
+    if meta.is_symlink() {
+        return Err(outside());
+    }
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(format!("{} in {folder_name} is not a regular file, so nothing was sent.", shown(raw)));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = dir.open_with(name, &options).map_err(|_| outside())?;
+    let meta = file.metadata().map_err(|_| outside())?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(outside());
     }
     let bytes = meta.len();
     if bytes > MAX_SEND_BYTES {
@@ -450,13 +580,15 @@ pub fn check_sendable(base: &Path, folder_name: &str, raw: &str, private: &[Stri
             format_decimal_bytes(MAX_SEND_BYTES)
         ));
     }
-    if bytes <= MAX_SCANNED_BYTES {
-        let data = std::fs::read(&real).map_err(|_| format!("Eva could not read {place}, so nothing was sent."))?;
-        if text_holds_secret(&data) {
-            return Err(format!("{place} looks like it holds a secret (a password, key or token), so Eva will not send it."));
-        }
+    let mut data = Vec::new();
+    file.take(bytes + 1).read_to_end(&mut data).map_err(|_| format!("Eva could not read {place}, so nothing was sent."))?;
+    if data.len() as u64 != bytes {
+        return Err(format!("{place} changed while Eva was reading it, so nothing was sent."));
     }
-    Ok(SendableFile { real, rel, name, bytes })
+    if report_holds_secret(name, &data) {
+        return Err(format!("{place} looks like it holds a secret (a password, key or token), so Eva will not send it."));
+    }
+    Ok(SendableFile { real: base.path.join(&rel), name: name.into(), rel, bytes, data })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -476,7 +608,7 @@ fn has_picture_extension(name: &str) -> bool {
 /// The pictures a finished job made in `dir` that may be sent as photos: png, jpg, jpeg or webp
 /// files that changed while the job ran, that [`check_sendable`] allows and that fit the photo
 /// limit. Newest first, at most [`MAX_JOB_PICTURES`].
-pub fn job_pictures(dir: &Path, folder_name: &str, started: Option<f64>, updated: Option<f64>, private: &[String]) -> Vec<SendableFile> {
+fn job_pictures(dir: &Folder, folder_name: &str, started: Option<f64>, updated: Option<f64>, private: &[String]) -> Vec<SendableFile> {
     let (Some(from), Some(to)) = (started, updated) else { return Vec::new() };
     let Ok(found) = changed_files_bounded(dir, from - START_SLACK_SECS, to.max(from) + END_SLACK_SECS, private, WALK_MAX_ENTRIES) else {
         return Vec::new();
@@ -498,7 +630,7 @@ pub(crate) fn offer_job_pictures(db: &EvaDb, launch: &LaunchRecord, inst: &Value
     let run_id = inst["instance_id"].as_str().and_then(plain_run_id)?;
     let folder_name = crate::route::repo_name(&launch.repo);
     let pictures = job_pictures(
-        &launch_folder(launch),
+        &launch_folder(&launch.repo, run_id, inst["branch"].as_str().unwrap_or(""))?,
         &folder_name,
         wb_plugin::json_secs(&inst["started_at"]),
         wb_plugin::json_secs(&inst["updated_at"]),
@@ -517,6 +649,7 @@ pub(crate) fn offer_job_pictures(db: &EvaDb, launch: &LaunchRecord, inst: &Value
     let payload = serde_json::json!({
         "run_id": run_id,
         "launch_id": launch.id,
+        "branch": inst["branch"].as_str().unwrap_or(""),
         "files": pictures.iter().map(|p| p.rel.clone()).collect::<Vec<_>>(),
     });
     let dedupe = format!("{JOB_PICTURES_KIND}:{run_id}");
@@ -568,11 +701,13 @@ fn send_job_pictures_with(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, acto
     let repo: Option<String> = db
         .open_conn()
         .ok()
-        .and_then(|c| c.query_row("SELECT repo FROM run_launches WHERE id = ?1", [launch_id], |r| r.get(0)).ok());
+        .and_then(|c| c.query_row("SELECT repo FROM run_launches WHERE id = ?1 AND (run_id = ?2 OR run_id IS NULL)", [launch_id, run_id], |r| r.get(0)).ok());
     let Some(repo) = repo.filter(|_| !files.is_empty()) else {
         return "Eva could not find the job's folder any more, so no picture was sent.".to_string();
     };
-    let base = expand_tilde(repo.trim());
+    let Some(base) = launch_folder(&repo, run_id, payload["branch"].as_str().unwrap_or("")) else {
+        return "Eva could not find the job's folder any more, so no picture was sent.".to_string();
+    };
     let folder_name = crate::route::repo_name(&repo);
     let private = &cfg.runs.private_folders;
     let mut sent = Vec::new();
@@ -591,14 +726,8 @@ fn send_job_pictures_with(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, acto
             }
         };
         let place = file.place(&folder_name);
-        let bytes = match std::fs::read(&file.real) {
-            Ok(b) if b.len() as u64 == file.bytes => b,
-            _ => {
-                problems.push(format!("{place} changed while Eva was sending it, so it was not sent."));
-                continue;
-            }
-        };
-        match send(&file, &place, &bytes) {
+        let bytes = &file.data;
+        match send(&file, &place, bytes) {
             Ok(()) => {
                 db.append_audit(actor, "send_job_picture", &format!("file={} bytes={} run={run_id}", file.name, file.bytes));
                 sent.push(file.name.clone());
@@ -695,18 +824,19 @@ mod tests {
         write(&dir.join(".git/objects/aa"), b"x", start + 210.0);
         write(&dir.join("node_modules/pkg/index.js"), b"x", start + 210.0);
         write(&dir.join("out/lamp/.env"), b"x", start + 210.0);
-        let found = changed_files_bounded(&dir, start - 5.0, start + 300.0, &crate::config::default_private_folders(), WALK_MAX_ENTRIES).unwrap();
+        let folder = Folder::open(&dir).unwrap();
+        let found = changed_files_bounded(&folder, start - 5.0, start + 300.0, &crate::config::default_private_folders(), WALK_MAX_ENTRIES).unwrap();
         let rels: Vec<&str> = found.files.iter().map(|f| f.rel.as_str()).collect();
         assert_eq!(rels, vec!["out/lamp/lamp.png", "out/lamp/lamp.glb"]);
         assert!(!found.cut);
 
-        let lines = files_lines(&dir, "demo-repo", Some(start), Some(start + 240.0), &[]);
+        let lines = files_lines(&folder, "demo-repo", Some(start), Some(start + 240.0), &[]);
         assert_eq!(lines[0], "Files it added or changed (newest first):");
         assert!(lines.iter().any(|l| l == "- out/lamp/lamp.png (300 B)"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("large")), "{lines:?}");
 
         // A walk that hits its bound says so.
-        let small = files_lines_bounded(&dir, "demo-repo", Some(start), Some(start + 240.0), &[], 120);
+        let small = files_lines_bounded(&folder, "demo-repo", Some(start), Some(start + 240.0), &[], 120);
         assert_eq!(small.last().map(String::as_str), Some("The folder is large; only part of it was looked at."), "{small:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -723,7 +853,8 @@ mod tests {
         write(&base.join("backup/lamp.glb"), b"plain", 1.0);
         let private = crate::config::default_private_folders();
 
-        let ok = check_sendable(&base, "demo-repo", "./out/lamp.glb", &private).unwrap();
+        let folder = Folder::open(&base).unwrap();
+        let ok = check_sendable(&folder, "demo-repo", "./out/lamp.glb", &private).unwrap();
         assert_eq!((ok.rel.as_str(), ok.name.as_str(), ok.bytes), ("out/lamp.glb", "lamp.glb", 4));
         assert!(!ok.is_photo());
 
@@ -736,24 +867,24 @@ mod tests {
             ("missing.glb", "There is no file missing.glb"),
             ("out", "not a regular file"),
         ] {
-            let err = check_sendable(&base, "demo-repo", raw, &private).unwrap_err();
+            let err = check_sendable(&folder, "demo-repo", raw, &private).unwrap_err();
             assert!(err.contains(says), "{raw}: {err}");
             assert!(!err.contains(&root.display().to_string()), "absolute path in {err}");
         }
         let abs = outside.join("other.txt").display().to_string();
-        assert!(check_sendable(&base, "demo-repo", &abs, &private).unwrap_err().contains("not an absolute path"));
+        assert!(check_sendable(&folder, "demo-repo", &abs, &private).unwrap_err().contains("not an absolute path"));
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside.join("other.txt"), base.join("link.txt")).unwrap();
-            let err = check_sendable(&base, "demo-repo", "link.txt", &private).unwrap_err();
+            let err = check_sendable(&folder, "demo-repo", "link.txt", &private).unwrap_err();
             assert!(err.contains("leads outside demo-repo"), "{err}");
         }
 
         let big = base.join("big.bin");
         let f = std::fs::File::create(&big).unwrap();
         f.set_len(MAX_SEND_BYTES + 1).unwrap();
-        let err = check_sendable(&base, "demo-repo", "big.bin", &private).unwrap_err();
+        let err = check_sendable(&folder, "demo-repo", "big.bin", &private).unwrap_err();
         assert!(err.contains("more than the 45.0 MB"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }

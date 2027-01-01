@@ -154,6 +154,10 @@ impl<'a> Visible<'a> {
 pub(super) struct Repeats {
     /// Raised by every step that may have changed a file.
     write_epoch: u64,
+    /// The launch itself completes synchronously. Its job continues outside this turn.
+    handed_off: bool,
+    /// Trying a new spelling of a blocked path is not a new source of files.
+    failed_deliveries: u8,
     reads: HashMap<ReadKey, ReadRecord>,
     queries: HashMap<CallKey, QueryRecord>,
     /// Reads that were answered with "You already have …". The next one like it runs.
@@ -169,6 +173,26 @@ pub(super) struct Repeats {
 }
 
 impl Repeats {
+    /// Hiding the tool also prevents additional calls in the same response.
+    pub(super) fn pause_reason(&self, tool: &str) -> Option<&'static str> {
+        match tool {
+            "start_workbench_run" if self.handed_off =>
+                Some("A job already started for this request. Use check_runs for its actual state and files. Wait for the owner's next message before starting another job."),
+            "send_file" if self.failed_deliveries >= 3 =>
+                Some("File delivery paused after three failures. Stop guessing paths. Check the job's outputs or ask the owner to attach the missing file."),
+            _ => None,
+        }
+    }
+
+    pub(super) fn note_delivery(&mut self, tool: &str, failed: bool) {
+        match (tool, failed) {
+            ("start_workbench_run", false) => self.handed_off = true,
+            ("send_file", true) => self.failed_deliveries = self.failed_deliveries.saturating_add(1),
+            ("send_file" | "write_file" | "edit_file", false) => self.failed_deliveries = 0,
+            _ => {}
+        }
+    }
+
     /// Something other than a read ran, so files may have changed.
     pub(super) fn files_may_have_changed(&mut self) {
         self.write_epoch = self.write_epoch.saturating_add(1);
@@ -539,6 +563,24 @@ fn write_exact_canonical_json(value: &Value, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handoff_and_repeated_file_failures_pause_only_the_relevant_actions() {
+        let mut turn = super::Repeats::default();
+        turn.note_delivery("start_workbench_run", true);
+        assert!(turn.pause_reason("start_workbench_run").is_none());
+        turn.note_delivery("start_workbench_run", false);
+        assert!(turn.pause_reason("start_workbench_run").unwrap().contains("check_runs"));
+        for _ in 0..3 {
+            turn.note_delivery("send_file", true);
+            turn.note_delivery("list_dir", false);
+        }
+        assert!(turn.pause_reason("send_file").is_some());
+        assert!(turn.pause_reason("check_runs").is_none());
+        turn.note_delivery("write_file", false);
+        assert!(turn.pause_reason("send_file").is_none());
+        assert!(super::Repeats::default().pause_reason("start_workbench_run").is_none());
+    }
 
     #[test]
     fn only_a_command_that_ran_may_have_changed_files() {

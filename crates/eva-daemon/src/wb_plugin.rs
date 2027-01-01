@@ -413,7 +413,10 @@ fn post_finished_notices(db: &EvaDb, open: &[LaunchRecord], instances: &[Value],
             let thread = launch.thread_id.as_deref().unwrap_or("");
             let thread_ok = thread.is_empty() || db.get_thread(thread).ok().flatten().is_some_and(|t| t.dot_id == dot);
             if thread_ok {
-                let notice = crate::db::MessageNotice::new(TASK_FINISHED_KIND, short);
+                let mut notice = crate::db::MessageNotice::new(TASK_FINISHED_KIND, short);
+                if crate::runs::valid_run_id(run_id) {
+                    notice.data = Some(serde_json::json!({"run_id": run_id}));
+                }
                 match db.append_message_with_notices(dot, thread, "assistant", "", &text, &[notice]) {
                     Ok(_) => posted_in = format!("dot={dot} thread={thread}"),
                     Err(e) => eprintln!("eva-d: posting the finished notice of {run_id} failed: {e}"),
@@ -1021,7 +1024,9 @@ mod tests {
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0].sender, "assistant");
         assert_eq!(msgs[0].content, CHECKED_TEXT);
-        assert_eq!(msgs[0].notices, vec![crate::db::MessageNotice::new("task_finished", "Job finished in demo-repo.")]);
+        assert_eq!(msgs[0].notices, vec![crate::db::MessageNotice::card(
+            "task_finished", "Job finished in demo-repo.", serde_json::json!({"run_id": "run-20261206-101500-abcd"})
+        )]);
         for text in [&msgs[0].content, &p1.finished[0]] {
             assert!(!text.contains("/work/"), "notice shows a path: {text}");
         }
@@ -1336,7 +1341,7 @@ mod tests {
         assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty(), "the other run was taken for ours");
         assert!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().is_empty());
         let eva_cfg = crate::config::EvaConfig { workbench: f.cfg.clone(), ..Default::default() };
-        let listed = crate::job_files::check_runs_text(&eva_cfg, &f.db, None);
+        let listed = crate::job_files::check_runs_text(&eva_cfg, &f.db, &crate::job_files::ChatJobs::new("eva", &thread.id), None);
         assert!(listed.contains(&format!("Run: {ours}")) && listed.contains("still running"), "{listed}");
         assert!(!listed.contains(other), "{listed}");
 

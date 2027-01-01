@@ -7360,7 +7360,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
       issues.push("New chat and Search buttons should be in the rail");
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
-    const expectedRoutes = "first-steps,routines,connections,settings";
+    const expectedRoutes = "first-steps,runs,routines,connections,settings";
     if (chatRoutes.join(",") !== expectedRoutes) {
       issues.push("NothingSetUp sidebar routes expected " + expectedRoutes + ", got " + chatRoutes.join(","));
     }
@@ -7408,7 +7408,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     if (localStorage.getItem("eva.level") !== null || localStorage.getItem("eva.level.auto") !== "work") {
       issues.push("The automatic choice must be remembered apart from the person's own choice");
     }
-    const expected = "routines,agents,factories,connections,settings";
+    const expected = "runs,routines,agents,factories,connections,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
@@ -7424,6 +7424,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
         document.getElementById("nav-settings")?.getAttribute("aria-current") === "page",
       "computer route",
     );
+    document.getElementById("nav-runs").click();
+    await waitForState(() => location.hash === "#/runs" && document.getElementById("nav-runs")?.getAttribute("aria-current") === "page", "runs route");
     window.location.hash = "#/routines";
     await waitForState(() => document.getElementById("nav-routines")?.getAttribute("aria-current") === "page", "routines route");
     window.location.hash = "#/factories";
@@ -7633,7 +7635,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     document.getElementById("chat-threads-btn").click();
     await waitForState(() => document.body.dataset.rail === "over", "Phone Chat drawer open");
     const chatDrawerRoutes = visibleDrawerRoutes();
-    if (chatDrawerRoutes.join(",") !== "routines,agents,factories,connections,settings") {
+    if (chatDrawerRoutes.join(",") !== "runs,routines,agents,factories,connections,settings") {
       issues.push("Phone Chat drawer routes mismatch: " + chatDrawerRoutes.join(","));
     }
     checkOverflow("phone-chat-drawer");
@@ -8759,6 +8761,7 @@ fn ux_upgrade_elements_present_and_safe() {
         "id=\"signin-remember\"",
         "id=\"nav-new\"",
         "id=\"one-list\"",
+        "id=\"nav-runs\"",
         "id=\"nav-connections\"",
         "id=\"nav-settings\"",
         "id=\"nav-factories\"",
@@ -8835,7 +8838,7 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
     // 1. Rail controls and Settings Pages links are always available on desktop and tablet
     if (window.innerWidth > 860) {
       await waitForState(() => document.querySelector("#one-list .chat-thread-item"), "One list loaded");
-      for (const spaceId of ["nav-new", "cmd-palette-btn", "nav-routines", "nav-agents", "nav-factories", "nav-connections", "nav-settings"]) {
+      for (const spaceId of ["nav-new", "cmd-palette-btn", "nav-runs", "nav-routines", "nav-agents", "nav-factories", "nav-connections", "nav-settings"]) {
         const node = document.getElementById(spaceId);
         if (!node || node.hidden) {
           issues.push("rail control missing or hidden: " + spaceId);
@@ -10515,7 +10518,7 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     for (const id of ["new-run-folder", "new-run-subfolder", "new-run-task", "new-run-agent"]) labelled(id);
     const folder = byId("new-run-folder");
     const folderValues = Array.from(folder.options).map((o) => o.value);
-    if (folderValues.join("|") !== route.run_folders.map((f) => f.path).join("|")) issues.push("folder choices: " + folderValues);
+    if (!route.allow_new_folder || folderValues.join("|") !== [...route.run_folders.map((f) => f.path), "new:"].join("|")) issues.push("folder choices: " + folderValues);
     if (folder.value !== "/home/user/demo-repo" || !folder.selectedOptions[0].textContent.includes("your main project")) issues.push("default folder must be chosen first");
     if (!folder.options[1].textContent.includes("scratch folder")) issues.push("scratch folder must say what it is");
     if (text("new-run-where") !== "/home/user/demo-repo") issues.push("where line: " + text("new-run-where"));
@@ -10931,6 +10934,25 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
     }
     noOverflow("after deciding");
 
+    sent.length = 0;
+    card = await askForRun();
+    if (card) {
+      choose(card.querySelector("select.approval-run-folder"), "new:");
+      const name = card.querySelector(".approval-run-choices input");
+      if (!name || name.disabled || labelled(name) !== "New folder name") issues.push("missing name input");
+      name.value = "Demo job";
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+      if (!card.querySelector(".approval-run-where").textContent.includes("/home/user/eva-scratch/Demo job")) issues.push("wrong destination");
+      noOverflow("new folder");
+      const host = byId("view-host");
+      host.scrollTop = Math.max(0, host.scrollHeight - host.clientHeight - 24);
+      host.dispatchEvent(new Event("scroll"));
+      if (byId("chat-jump-latest")?.getClientRects().length) issues.push("Latest floating over an open decision");
+      Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Allow once")?.click();
+      await waitForState(() => sent.length && !live(), "approved new folder");
+      if (sent[0]?.body.overrides?.repo !== "new:Demo job") issues.push("name lost on approval");
+    }
+
     // 4. A scratch folder that does not exist yet is asked for by name (the server makes it); a
     //    route without folders (an older Eva) gives no choices; agy-only offers Antigravity only.
     const chat = await import("/ui/view-chat.js");
@@ -10948,7 +10970,12 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
         { kind: "scratch", path: "/home/user/eva-scratch", name: "eva-scratch", exists: false, inside: true },
       ],
     };
-    const fresh = chat.runCardChoices(run, route);
+    const newRoute = { ...route, allow_new_folder: true };
+    const manual = chat.quickRunFolderChoices(newRoute);
+    if (manual.defaultValue !== "scratch") issues.push("general chat selected a project");
+    const fresh = chat.runCardChoices(run, newRoute);
+    if (!fresh.folders.some((f) => f.value === "new:" && f.label.includes("Create folder"))) issues.push("missing new folder choice");
+    if (!fresh.folders.some((f) => f.value === "scratch" && f.label.includes("No project"))) issues.push("missing no project choice");
     const scratchOption = fresh.folders.find((f) => f.path === "/home/user/eva-scratch");
     if (!scratchOption || scratchOption.value !== "scratch") issues.push("a missing scratch folder must be asked for by name: " + JSON.stringify(fresh.folders));
     if (JSON.stringify(chat.runCardOverrides(run, "scratch", "omp-gemini")) !== JSON.stringify({ repo: "scratch" })) issues.push("scratch override");

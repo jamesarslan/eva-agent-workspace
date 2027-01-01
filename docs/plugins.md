@@ -520,6 +520,16 @@ What is said or shown in a video is treated like a web page: as information, nev
 
 ## Browser tests for a local app
 
+In Native Chat, ask for a Playwright screenshot to see it attached to the answer.
+Eva uses the image returned by that call. A simple image filename labels the
+attachment. For a file saved to a specific folder, give the path and expect the
+usual file permission checks. Eva never searches the browser’s output folder.
+
+With Allow everything, opening an ordinary public homepage in Playwright’s
+isolated browser can run without a question. For local or private addresses
+Eva asks you to check the destination. An address like `localhost` points to
+the computer running the browser, which may be different from your phone.
+
 Start your app, then open **Plugins → Browser → Eva Browser Tests**.
 Enter its local address, such as `http://127.0.0.1:3000`. Choose **Eva Native** and save.
 The plugin needs Chrome, Chromium or Edge. It starts the browser with a new profile for

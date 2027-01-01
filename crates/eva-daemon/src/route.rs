@@ -685,8 +685,16 @@ pub fn resolve_delegation_in(
     let one_off = project.is_none() && looks_like_one_off(user_text, task_text);
     let default_repo_missing = project.is_none()
         && (default_repo.is_empty() || !expand_tilde(&default_repo).is_dir());
+    // A pasted address or repository link in the request is not a request
+    // to run this computer's main project's build for unrelated files.
+    let file_job = project.is_none() && !looks_like_project_work("", task_text)
+        && [task_text, user_text].iter().any(|text| {
+            let words = spaced_words(text);
+            ["screenshot", "screenshots", "inventory", "documents", "receipts", "spreadsheet"]
+                .iter().any(|word| words.contains(&format!(" {word} ")))
+        });
     let wants_scratch = no_folder_named
-        && (default_repo_missing
+        && (file_job || default_repo_missing
             || message_asks_scratch(user_text)
             || (!project_work && (model_says_scratch || one_off)));
     let repo = if wants_scratch {
@@ -951,7 +959,13 @@ pub fn delegate_from_chat_notice(
                 note.push(' ');
                 note.push_str(n);
             }
-            Some(crate::db::MessageNotice::new("task_started", note))
+            let mut notice = crate::db::MessageNotice::new("task_started", note);
+            if chat.is_some() {
+                if let Some(id) = crate::wb_plugin::id_of_started(&wb.wb_bin, &out).filter(|id| crate::runs::valid_run_id(id)) {
+                    notice.data = Some(serde_json::json!({"run_id": id, "repo": db.secrets_vault.scrub_output(&repo_name(&d.repo))}));
+                }
+            }
+            Some(notice)
         }
         Err(e) => Some(crate::db::MessageNotice::new(
             "task_not_started",
@@ -1024,6 +1038,7 @@ pub fn route_json(cfg: &EvaConfig, db: &EvaDb, env: &BinEnv) -> Value {
         "workflows": workflows,
         // The folders a run may start in (`crate::run_folders`), the projects' folders included.
         "run_folders": crate::run_folders::folders_json(&effective_workbench(cfg, db)),
+        "allow_new_folder": true,
     })
 }
 
@@ -1265,6 +1280,10 @@ pub(crate) mod tests {
             let d = resolve_delegation(&cfg_s, None, &json!({"task": task}), text, &all);
             assert_eq!(d.repo, scratch.display().to_string(), "{text} / {task}");
             assert_eq!(d.notes.len(), 1, "{:?}", d.notes);
+        }
+        for task in ["Read the files and make an inventory", "Locate the screenshot and report its size"] {
+            let d = resolve_delegation(&cfg_s, None, &json!({"task": task}), "Files in Documents. Repo link provided for reference.", &all);
+            assert_eq!(d.repo, scratch.display().to_string());
         }
         // A one-off word inside project work does not move the work, and a named folder always wins.
         let d = resolve_delegation(&cfg_s, None, &json!({"task": "Fix the Blender export bug"}), "The Blender export is broken, fix it", &all);

@@ -660,6 +660,41 @@ body:not(.keyboard-open) .chat-view.is-start .chat-composer-wrap { position: sta
   overflow-wrap: anywhere;
 }
 
+.chat-run {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+
+.chat-run:hover, .chat-run:focus-visible { border-color: currentColor; }
+.chat-run .icon { flex: none; color: inherit; margin: 0; }
+.chat-run .icon:last-child { transform: rotate(-90deg); }
+.chat-run-info {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-run-title { color: var(--text); font-weight: var(--weight-medium); }
+.chat-run-state { font-variant-numeric: tabular-nums; }
+.chat-run[data-state="failed"], .chat-run[data-state="waiting"] { color: var(--warn-text, var(--warn)); }
+.chat-run[data-state="done"] { color: var(--ok-text, var(--ok)); }
+.chat-run-list { display: block; width: fit-content; }
+#chat-streaming-runs:empty { display: none; }
+
 /* A prepared agent or schedule, waiting for one click */
 .setup-card {
   display: grid;
@@ -1147,7 +1182,17 @@ body:not(.keyboard-open) .chat-view.is-start .chat-composer-wrap { position: sta
   min-width: 0;
 }
 
+.approval-run-task {
+  max-height: min(26vh, 15rem);
+  margin: var(--space-2) 0;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
 .approval-run-choices .field {
+  min-width: 0;
   margin: 0;
 }
 

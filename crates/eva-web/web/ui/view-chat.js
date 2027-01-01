@@ -1,5 +1,6 @@
 // Chat start page: attention strip, top approvals, streaming conversation, folded activity steps, and earlier chats panel.
 import { DEFAULT_THREAD_ID } from "./chat-pins.js";
+import { runHref, runLink } from "./chat-runs.js";
 import { reviewSuggestions } from "./agent-suggestions.js";
 import { assistantIntent, scheduleIntent } from "./chat-schedule.js";
 import { setupCard } from "./setup-card.js";
@@ -732,6 +733,24 @@ export function runCardOverrides(run, folder, agent) {
   return Object.keys(out).length ? out : null;
 }
 
+function newFolderField(id, active, value, disabled, update) {
+  const input = el("input", {
+    type: "text", id, value: value || "", disabled: disabled || !active,
+    placeholder: "For example, inventory", maxLength: 80, required: true,
+    attrs: { autocomplete: "off", autocapitalize: "off" },
+    on: { input: () => update(input.value) },
+  });
+  const field = el("div", { class: "field", hidden: !active },
+    el("label", { class: "field-label", attrs: { for: id }, text: "New folder name" }),
+    input,
+  );
+  return { field, input, toggle(show) {
+    field.hidden = !show;
+    input.disabled = disabled || !show;
+    if (show) input.focus();
+  } };
+}
+
 function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoice }) {
   const { folders, agents, onlyAgy } = runCardChoices(run, route);
   const suffix = card.id + (inline ? "-inline" : "");
@@ -747,7 +766,15 @@ function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoi
     const hit = folders.find((f) => f.value === value);
     return hit ? hit.path : value;
   };
-  const whereNode = el("code", { class: "approval-run-path", text: pathOf(chosenFolder) });
+  const scratch = runFolderChoices(route).find((f) => f.kind === "scratch");
+  const destination = (folder, name) => folder === "new:" && scratch
+    ? scratch.path + (scratch.path.includes("\\") ? "\\" : "/") + (String(name || "").trim() || "…")
+    : pathOf(folder);
+  const whereNode = el("code", { class: "approval-run-path", text: destination(chosenFolder, choice?.newName) });
+  const create = newFolderField("approval-run-new-" + suffix, chosenFolder === "new:", choice?.newName, disabled, (name) => {
+    whereNode.textContent = destination("new:", name);
+    if (onRunChoice) onRunChoice(card.id, "newName", name);
+  });
   const agentNode = el("strong", { text: nameOf(chosenAgent) });
   const folderSelect = el(
     "select",
@@ -758,7 +785,8 @@ function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoi
       attrs: { "aria-describedby": "approval-run-where-" + suffix },
       on: {
         change: (ev) => {
-          whereNode.textContent = pathOf(ev.target.value);
+          create.toggle(ev.target.value === "new:");
+          whereNode.textContent = destination(ev.target.value, create.input.value);
           if (onRunChoice) onRunChoice(card.id, "repo", ev.target.value);
         },
       },
@@ -803,6 +831,7 @@ function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoi
           })
         : null,
     ),
+    create.field,
     el(
       "p",
       { class: "approval-run-where hint", id: "approval-run-where-" + suffix },
@@ -992,9 +1021,11 @@ export function buildApprovalCard(
       payload?.session_allow_key === "read_outside",
   );
   const targets = approvalTargetText(card, payload, dots);
-  const action = approvalActionDetails(card, draft, payload, inline);
+  const run = runCardInfo(card, payload);
+  const editableRun = run && run.task && Array.isArray(runRoute?.run_folders);
+  const action = editableRun ? null : approvalActionDetails(card, draft, payload, inline);
   const folder = String(payload?.folder || payload?.workspace || "").trim();
-  const titleText = card.title || "Approval needed";
+  const titleText = editableRun ? "Start a Workbench run" : card.title || "Approval needed";
   const statusChip = isOutsideFolder ? chip("Outside project folder", "warn") : null;
   const bodyText = approvalWhatWillHappen(card, draft, payload, dots);
 
@@ -1028,6 +1059,12 @@ export function buildApprovalCard(
     bodyText ? el("p", { class: "approval-card-body", text: bodyText }) : null,
   );
 
+  if (editableRun) {
+    const plan = run.workflow === "explain-loop" ? "Review the plan before building"
+      : run.workflow === "direct" || run.workflow === "sdlc" ? "Plan and build without pausing" : run.workflow;
+    root.append(el("p", { class: "hint", text: plan }),
+      el("div", { class: "approval-run-task", tabIndex: 0, attrs: { role: "region", "aria-label": "Task" }, text: run.task }));
+  }
   // Eva names the command, folder, change and reason. Older cards have only a text.
   const facts = isHarness && payload?.why ? stepFacts(payload) : [];
   if (facts.length) {
@@ -1092,7 +1129,6 @@ export function buildApprovalCard(
   }
 
   // A waiting Workbench run: the person may change its folder and agent before approving.
-  const run = runCardInfo(card, payload);
   const runChoicesNode =
     run && runRoute && Array.isArray(runRoute.run_folders)
       ? buildRunChoices(card, run, {
@@ -1109,7 +1145,8 @@ export function buildApprovalCard(
     if (!run || !runChoicesNode) return null;
     const folder = runChoicesNode.querySelector("select.approval-run-folder");
     const agent = runChoicesNode.querySelector("select.approval-run-agent");
-    return runCardOverrides(run, folder && folder.value, agent && !agent.disabled ? agent.value : "");
+    const repo = folder?.value === "new:" ? "new:" + runChoicesNode.querySelector("input").value.trim() : folder?.value;
+    return runCardOverrides(run, repo, agent && !agent.disabled ? agent.value : "");
   };
 
   if (cardErr) {
@@ -1361,7 +1398,7 @@ function formatToolDuration(entry) {
   return "";
 }
 
-export function buildWhatEvaDid(toolsUsed, omitted = 0, fallbackSteps = null) {
+export function buildWhatEvaDid(toolsUsed, omitted = 0, fallbackSteps = null, runs = []) {
   const entries =
     Array.isArray(toolsUsed) && toolsUsed.length
       ? toolsUsed
@@ -1391,6 +1428,7 @@ export function buildWhatEvaDid(toolsUsed, omitted = 0, fallbackSteps = null) {
     const dur = formatToolDuration(item);
     const failed = Boolean(item && item.failed);
     const isNotRun = isDeclinedOrRefusedEntry(item);
+    const started = !failed && !isNotRun && (item.name === "start_workbench_run" || /^Started Workbench run in /.test(text));
     list.append(
       el(
         "li",
@@ -1399,7 +1437,7 @@ export function buildWhatEvaDid(toolsUsed, omitted = 0, fallbackSteps = null) {
           "span",
           { class: "chat-step-main" },
           failed ? mark("warn") : null,
-          el("span", { text }),
+          started ? el("a", { class: "link", text, href: runHref(runs.length === 1 ? runs[0] : null) }) : el("span", { text }),
           failed && !saysRefused(text)
             ? el("span", {
                 class: "chat-step-failed-label",
@@ -1507,6 +1545,7 @@ export function buildMessageNotices(notices, { hasPendingApprovals = false, onOp
         class:"btn link sm chat-notice-link", type:"button", text:"Review suggestions", on:{click:onSuggestions},
       }) : null,
       kind === "memory_saved" ? undoNote(item) : null,
+      kind === "task_started" || kind === "task_finished" ? runLink(item.data, { finished: kind === "task_finished" }) : null,
       videoFix(kind),
       accountFix(kind, item.data),
       kind === "default_model" && item.data?.asks ? chatTakeover(item.data, text) : null,
@@ -1765,7 +1804,8 @@ export function quickRunFolderChoices(runRoute, projects = null, activeProjectId
       kind: f.kind,
     }));
 
-  let defaultValue = folders[0] ? folders[0].value : "";
+  const scratch = folders.find((f) => f.kind === "scratch");
+  let defaultValue = scratch && !activeProjectId ? scratch.value : folders[0]?.value || "";
   if (activeProjectId && Array.isArray(projects)) {
     const proj = projects.find((p) => p && p.id === activeProjectId && p.folder);
     if (proj) {
@@ -1884,10 +1924,6 @@ export function buildTodoStrip(todos, { collapsed = false, onToggle = null } = {
 function buildQuickRunNotice(quickRun, onDismissQuickRunNotice) {
   if (!quickRun || quickRun.open || !quickRun.launched) return null;
   const launched = quickRun.launched;
-  const href = launched.runId
-    ? "#/runs/" + encodeURIComponent(launched.runId)
-    : "#/runs";
-  const linkLabel = launched.runId ? "Open live run ›" : "Open Runs ›";
   return el(
     "div",
     {
@@ -1903,7 +1939,7 @@ function buildQuickRunNotice(quickRun, onDismissQuickRunNotice) {
         class: "chat-quick-run-notice-text",
         text: launched.message || "Run started.",
       }),
-      el("a", { class: "link", id: "chat-quick-run-link", href, text: linkLabel }),
+      runLink({ run_id: launched.runId }, { id: "chat-quick-run-link" }),
     ),
     onDismissQuickRunNotice
       ? el(
@@ -2074,6 +2110,8 @@ function buildQuickRunPanel({
     ),
   );
 
+  const createFolder = newFolderField("chat-quick-run-name", chosenFolder === "new:", quickRun.newName, busy,
+    (name) => onChangeQuickRun?.("newName", name));
   const folderSelect = el(
     "select",
     {
@@ -2081,6 +2119,7 @@ function buildQuickRunPanel({
       disabled: busy || !folders.length,
       on: {
         change: (ev) => {
+          createFolder.toggle(ev.target.value === "new:");
           if (onChangeQuickRun) onChangeQuickRun("folder", ev.target.value);
         },
       },
@@ -2189,6 +2228,7 @@ function buildQuickRunPanel({
         }),
         folderSelect,
       ),
+      createFolder.field,
     ),
     workflowField,
     el(
@@ -2412,7 +2452,8 @@ function buildMessageItem(
     : [];
 
   const whatEvaDid = !isUser
-    ? buildWhatEvaDid(msg.tools_used, msg.tools_used_omitted || 0, msg.steps)
+    ? buildWhatEvaDid(msg.tools_used, msg.tools_used_omitted || 0, msg.steps,
+        (msg.notices || []).filter((n) => n?.kind === "task_started").map((n) => n.data))
     : null;
 
   return el(
@@ -2483,8 +2524,10 @@ function buildStreamingItem(
   });
   if (todoStrip) liveTodosHost.append(todoStrip);
 
+  const liveRuns = el("div", { id: "chat-streaming-runs" }, (streaming.runs || []).map((run) => runLink(run)));
+  streamValues.set(liveRuns, streaming.runs);
   const liveStepsHost = el("div", { id: "chat-streaming-steps" });
-  const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps);
+  const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps, streaming.runs);
   if (liveSteps) liveStepsHost.append(liveSteps);
   streamValues.set(liveTodosHost, streaming.todos);
   streamValues.set(liveStepsHost, streaming.finishedSteps);
@@ -2540,6 +2583,7 @@ function buildStreamingItem(
     ...inlineApprovals,
     ...inlineQuestions,
     body,
+    liveRuns,
     liveStepsHost,
   );
 }
@@ -2610,11 +2654,14 @@ export function patchChatStreaming(streaming) {
       body.hidden = true;
     }
   }
+  const runHost = document.getElementById("chat-streaming-runs");
+  const runsChanged = runHost && streamFieldChanged(runHost, streaming.runs);
+  if (runsChanged) runHost.replaceChildren(...(streaming.runs || []).map((run) => runLink(run)));
   const stepsHost = document.getElementById("chat-streaming-steps");
-  if (stepsHost && streamFieldChanged(stepsHost, streaming.finishedSteps)) {
+  if (stepsHost && (streamFieldChanged(stepsHost, streaming.finishedSteps) || runsChanged)) {
     const wasOpen = Boolean(stepsHost.querySelector("details[open]"));
     clear(stepsHost);
-    const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps);
+    const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps, streaming.runs);
     if (liveSteps) {
       if (wasOpen) liveSteps.setAttribute("open", "");
       stepsHost.append(liveSteps);

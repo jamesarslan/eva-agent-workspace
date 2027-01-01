@@ -743,3 +743,8 @@ fn chat_notebook_keeps_a_recap_separate_until_the_owner_saves() {
 fn a_conversation_keeps_its_history_when_work_starts_and_access_changes() {
     check_viewports(include_str!("fixtures/project-conversation.js"), "same chat after opening a project");
 }
+
+#[test]
+fn workbench_links_follow_the_launched_run_during_and_after_chat() {
+    check_viewports(include_str!("fixtures/chat-runs.js"), "Workbench links and progress in Chat");
+}
