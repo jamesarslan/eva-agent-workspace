@@ -315,6 +315,8 @@ pub struct EvaDb {
     pub(crate) direct_chat: bool,
     /// An owner writing a reviewed message in hosted Chat, including attachments.
     pub(crate) hub_chat: bool,
+    /// Set only after verifying both Chat and Work for this Native browser request.
+    pub(crate) hosted_mode_owner: Option<String>,
     /// A signed Chat owner may ask for a skill card, with no desktop privileges.
     pub(crate) hub_skills: bool,
     /// A signed hub turn may request a draft after it ends. No desktop privileges.
@@ -403,6 +405,7 @@ impl EvaDb {
             whatsapp: Default::default(),
             direct_chat: false,
             hub_chat: false,
+            hosted_mode_owner: None,
             hub_skills: false,
             hub_dream: false,
             from_afar: false,

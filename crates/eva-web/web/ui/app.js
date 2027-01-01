@@ -7294,7 +7294,7 @@ const askingOff = followAskingOff(() => {
 });
 const chatAskingWatch = Object.assign(Object.create(askingOff), {
   // A grant made at the computer does not cover messages sent through a hosted page.
-  isOff: () => askingOff.state?.chat_mode_here !== false && askingOff.isOff(),
+  isOff: () => (askingOff.state?.hosted_full || askingOff.state?.chat_mode_here !== false) && askingOff.isOff(),
   start: async (boxes) => {
     if (!await askingOff.start(boxes)) return false;
     void refreshWaitingCards();
@@ -9897,7 +9897,7 @@ function chatDestination() {
   // Keep the requested mode on the wire. The daemon restricts non-local turns
   // and distinguishes a deliberate Strict choice (also asks before each page).
   const accessOptions = hosted && choices ? [{
-    id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
+    hosted: true, canAllow: !space?.options?.ask_changes, id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
     description: "Hosted Chat checks changes and commands. You can allow similar reads in this chat when offered.",
   }] : choices;
   return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",

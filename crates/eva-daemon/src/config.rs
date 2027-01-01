@@ -817,6 +817,9 @@ pub struct ServerConfig {
     /// Optional verified hub owner for Native Work, Usage and agent notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_access: Option<crate::work_access::Owner>,
+    /// Offer per-chat automatic approvals only with both verified desktop grants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hosted_chat_permissions: bool,
     /// Independent owner grant for reviewed Chat assistants, including mobile browsers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_access: Option<crate::work_access::Owner>,
@@ -2117,6 +2120,7 @@ impl Default for ServerConfig {
             bind: default_bind(),
             cf_access_allowed_emails: Vec::new(),
             work_access: None,
+            hosted_chat_permissions: false,
             chat_access: None,
             browser_access: None,
             new_app_full_access: false,

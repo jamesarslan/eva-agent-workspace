@@ -21,6 +21,8 @@
     if (/\/chat(\/routed)?\/stream$/.test(url.pathname)) sent.push(new Headers(opts.headers).get("X-Eva-Project-Access"));
     if (url.pathname === "/api/asking-off" && opts.method === "POST") asked.push(body);
     if (hosted && url.pathname === "/api/asking-off" && opts.method === "GET") {
+      if (hosted === "owner") return Response.json({ chat_mode_here:false, hosted_full:true, asking_off:false,
+        offered:true, confirmed:false, boxes:[], warning:"Review this chat", allowed:[], allowed_count:0 });
       return Response.json({ chat_mode_here:false, asking_off:true, offered:false, confirmed:true, allowed:[], allowed_count:0 });
     }
     if (url.pathname === "/api/chat-mode") {
@@ -111,11 +113,18 @@
     await shows("Extra checks");
     await boxKit.close(ID);
     await boxKit.open(ID);
-    check(boxKit.entries(ID).join() === "ask,turn-off", "hosted modes: " + boxKit.entries(ID));
+    check(boxKit.entries(ID).join() === "ask,work,turn-off", "hosted modes: " + boxKit.entries(ID));
     check(boxKit.row(ID, "ask")?.textContent.includes("similar reads"), "hosted checks and read choice");
     await boxKit.close(ID);
     await send("Read this page.");
     check(sent.at(-1) === "ask" && saved() === kept, "remote access replaced the selected local mode");
+    hosted = "owner";
+    await boxKit.open(ID);
+    await wait(() => boxKit.row(ID, "everything"), "signed owner choice");
+    await boxKit.pick(ID, "everything");
+    await wait(() => q("#allow-all-confirm"), "review before granting");
+    q("#allow-all-dialog").close();
+    check(asked.length === 1, "closing the warning granted access");
     return "ok";
   } finally {
     window.fetch = prior;

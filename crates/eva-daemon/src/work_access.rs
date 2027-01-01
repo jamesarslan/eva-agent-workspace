@@ -439,6 +439,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosted_full_chat_requires_both_grants_and_a_separate_chat_confirmation() {
+        use crate::asking_off::{api_start, Scope};
+        use axum::{extract::State, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, mut h) = browser();
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        eva_worklevel::set(dir.path(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+        let thread = st.db.create_thread("eva", "Research").unwrap();
+        let scope = Scope::chat("eva", &thread.id);
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.server.browser_access = Some(owner.clone());
+        cfg.server.chat_access = Some(owner.clone());
+        let start = |app, headers, understood:bool| api_start(State(app), peer.clone(), headers, Json(
+            serde_json::from_value(json!({"dot_id":"eva","thread_id":thread.id,"understood":understood,
+                "in_my_name":false,"deletes":false})).unwrap()));
+        assert_eq!(start(st.clone(), h.clone(), true).await.status(), 403);
+        Arc::make_mut(&mut st.cfg).server.work_access = Some(owner);
+        assert_eq!(start(st.clone(), h.clone(), true).await.status(), 403);
+        Arc::make_mut(&mut st.cfg).server.hosted_chat_permissions = true;
+        let mut mobile = h.clone();
+        mobile.insert("sec-ch-ua-mobile", "?1".parse().unwrap());
+        assert_eq!(start(st.clone(), mobile, true).await.status(), 403);
+        assert_eq!(start(st.clone(), h.clone(), false).await.status(), 400);
+        let mut db = st.db.clone();
+        db.hub_chat = true;
+        db.hosted_mode_owner = crate::asking_off::verified_mode_owner(&st,peer.clone(),&h,true).await;
+        st.db.stop_asking(&scope,"local-owner",Default::default()).unwrap();
+        assert!(db.chat_goes_on("eva",&thread.id).is_none());
+        assert_eq!(start(st.clone(), h.clone(), true).await.status(), 200);
+        assert!(db.chat_goes_on("eva",&thread.id).is_some());
+        assert!(db.chat_goes_on("eva","other").is_none());
+        assert!(!st.db.asking_is_off(&scope));
+        eva_worklevel::set(dir.path(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        assert!(db.chat_goes_on("eva",&thread.id).is_none());
+        assert!(st.db.ask_again(&scope));
+    }
+
+    #[tokio::test]
     async fn phone_assistant_access_needs_its_own_grant_and_never_grants_work() {
         let dir = tempfile::tempdir().unwrap();
         let mut st = crate::asking_off::tests::state(dir.path(), None);

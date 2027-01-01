@@ -1273,6 +1273,10 @@ async fn api_chat_dot_stream(
     db.hub_chat = !db.direct_chat && routed.is_some() && desktop.is_none() && query.is_none()
         && db.reviewed_agent_revision.is_some() && !body.thread_id.is_empty()
         && work_access::chat_owner(&st, peer.clone(), &headers, true).await;
+    if db.hub_chat && engine == config::ChatEngine::Harness && latest_message_id.is_some()
+        && chat_mode.as_deref() != Some("plan") {
+        db.hosted_mode_owner = asking_off::verified_mode_owner(&st, peer.clone(), &headers, true).await;
+    }
     db.hub_skills = db.hub_chat && db.files.is_empty();
     db.hub_dream = db.hub_skills
         && agent_spaces::load(&st.db, &dot_id).ok().flatten().is_some_and(|p| p.options.hosted_dream);

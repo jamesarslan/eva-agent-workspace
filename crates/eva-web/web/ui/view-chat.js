@@ -3927,6 +3927,14 @@ export function renderChat(
   const ownCommand = () => isDesktopCommand(input.value) || /^\/(team|remote)(?:\s|$)/i.test(workText());
   const plusEntries = () => [
     chooser && { id: "files", icon: "attach", text: "Files, pictures, video", note: matchMedia("(hover: hover)").matches ? "or drop them" : "", disabled: locked, pick: chooser.choose },
+    !locked && { id: "reference", icon: "chat", text: "Include another chat", note: "@",
+      line: "Quote a chat or Work session in this message.", pick: () => {
+        input.focus({ preventScroll: true });
+        const at = input.selectionEnd;
+        const text = at && !/\s/.test(input.value[at - 1]) ? " @" : "@";
+        input.setRangeText(text, at, at, "end");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      } },
     { id: "project", icon: "folder", text: "Folder", note: chosenProject?.name || "None", disabled: projectLocked, more: { title: "Folder", entries: projectEntries } },
     tools && { id: "apps", icon: "plugins", text: "Apps", note: tools.now()?.note || (tools.limited ? "Chosen for this chat" : ""),
       more: toolList("Apps", "No app is connected yet.", (found) => found.apps) },
@@ -3971,7 +3979,8 @@ export function renderChat(
   const modeSpec = (modes, policy, chosen) => modeButton({
     id: "chat-composer-mode", options: modes, value: !eva ? chatMode || "chat" : modes.length === 1 ? modes[0].id : policy, saved: eva && policy === "full", usual: eva && !chosen,
     watch: eva || asking?.isOff() ? asking : null, plan: planFirst, onPlan: () => onChangeChatMode("chat"),
-    onPick: (id) => (eva ? onChangeAccess(id) : onChangeChatMode(id)),
+    work: eva && modes[0]?.hosted ? () => plusEntries().find(row => row?.id === "work") : null,
+    onPick: (id) => modes[0]?.hosted ? asking?.end() : (eva ? onChangeAccess(id) : onChangeChatMode(id)),
     note: eva ? streaming ? "Counts from the next step" : chatProjectAccess && chosenProject && !fixedModes ? "File changes and commands stay in this chat." : "" : selectedAgent.label + "’s own permission settings decide what it may do",
     disabled: Boolean(creatingThread || (eva && !activeDot.capability)),
   });

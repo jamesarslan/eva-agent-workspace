@@ -24,7 +24,8 @@ export const boxesFor = (state) => Object.fromEntries((state?.boxes || []).map((
 export function followAskingOff(onChange, started = "Eva does not ask in this session.") {
   let target = null, key = "", seq = 0;
   const watch = { state: null, busy: false, error: "", loading: false };
-  const draft = (method, boxes) => method === "GET" ? watch.state || askingOffOffer()
+  const draft = (method, boxes) => method === "GET" ? watch.state || askingOffOffer().then(data =>
+      data.hosted_chat ? { ...data, ...data.hosted_chat, offered: true, reason: null } : data)
     : { ...watch.state, asking_off: method === "POST", confirmed: true, allowed: [], allowed_count: 0,
       boxes: watch.state.boxes.map((box) => ({ ...box, ticked: boxes?.[box.id] ?? box.ticked })) };
   const run = async (method, boxes, mode) => {

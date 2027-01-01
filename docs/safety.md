@@ -513,7 +513,7 @@ It ends:
 
 It does not count while the computer is at **Safe**.
 
-It belongs to that one chat or session. Other chats, routines, phones and messaging bots still ask. Work on another of your computers has [a choice of its own](#working-freely-on-another-computer). Only the owner can turn it on. Use the computer that runs Eva or, for Native Work, a [verified hub browser](hosting.md#owner-access-for-native-work). An agent cannot, and a terminal that Eva started does not get the offer.
+It belongs to that one chat or session. Other chats, routines, phones and messaging bots still ask. Work on another of your computers has [a choice of its own](#working-freely-on-another-computer). Only the owner can turn it on. Use the computer that runs Eva or, for Native Work and separately enabled Native Chat, a [verified hub browser](hosting.md#owner-access-for-native-work). An agent cannot, and a terminal that Eva started does not get the offer.
 
 Codex, Claude Code and FreeHand cannot ask Eva before a step in **Work**, so there is nothing to turn off there. Their mode decides what they may do. Eva never passes an option that skips a program’s own checks. The [eight other coding agents](more-coding-agents.md) ask Eva about the steps for which they ask at all, and there **Allow everything** counts.
 

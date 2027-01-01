@@ -1,6 +1,6 @@
 //! "Allow everything": Eva stops asking in one chat or one Work session until the person turns it
 //! off or the session ends. A restart of Eva keeps it. What it runs, asks and refuses is decided in
-//! `eva-approvals`. Only the local owner (or a verified hub owner in Native Work) may turn it on. A turn that person
+//! `eva-approvals`. Only the local owner (or a verified hub owner in enabled Native sessions) may turn it on. A turn that person
 //! started here follows it: a routine, a phone or a messaging channel still asks.
 //!
 //! Two more yeses let two computers of one owner work together without questions, see
@@ -149,6 +149,14 @@ impl EvaDb {
     /// them, from its next step on.
     fn permission(&self, scope: &Scope) -> Result<Option<Permission>, String> {
         let Some(mut saved) = self.saved_permission(scope)? else { return Ok(None) };
+        // An existing desktop grant must never confer remote access or vice versa.
+        if matches!(scope, Scope::Chat { .. }) {
+            match &self.hosted_mode_owner {
+                Some(owner) if saved.actor != *owner || self.level() != WorkLevel::Turbo => return Ok(None),
+                None if saved.actor.starts_with("hosted-chat:") => return Ok(None),
+                _ => {}
+            }
+        }
         if saved.actor == free::ANOTHER_EVA {
             let all = self.saved_permission(&Scope::OtherEvas)?.filter(|all| all.on);
             saved.on &= all.is_some();
@@ -181,9 +189,13 @@ impl EvaDb {
         self.everything(scope).is_some()
     }
 
-    /// The same for one step of a chat. Only a turn its owner started at this computer follows it.
+    /// Only interactive turns follow this grant. Hosted turns also require the
+    /// signed owner, a matching account, Turbo and an agent that allows edits.
     pub(crate) fn chat_goes_on(&self, dot: &str, thread: &str) -> Option<Boxes> {
-        self.everything(&Scope::chat(dot, thread)).filter(|_| self.direct_chat).map(|p| p.boxes)
+        let hosted = self.hosted_mode_owner.is_some() && self.hub_chat && !self.from_afar
+            && !self.agent.as_ref().is_some_and(|p| p.archived || p.options.ask_changes);
+        if !self.direct_chat && !hosted { return None; }
+        self.everything(&Scope::chat(dot, thread)).map(|p| p.boxes)
     }
 
     /// Stop asking in this chat or session, or change what it still asks about.
@@ -454,7 +466,9 @@ fn shown(st: &AppState, scope: &Scope, here: bool, chat_owner: bool) -> Response
     match st.db.asking_state(scope) {
         Ok(mut state) => {
             if matches!(scope, Scope::Chat { .. }) {
-                state["chat_mode_here"] = json!(here);
+                let hosted = st.db.hosted_mode_owner.is_some();
+                state["chat_mode_here"] = json!(here && !hosted);
+                if hosted { hosted_terms(&mut state); }
                 state["chat_schedule_here"] = json!(chat_owner);
             }
             state["offered"] = json!(reason.is_none());
@@ -474,7 +488,40 @@ fn shown(st: &AppState, scope: &Scope, here: bool, chat_owner: bool) -> Response
     }
 }
 
-// Never grant desktop, Chat or machine-management privileges to a tunnel.
+// Called only for a request that already passed chat_owner. A hosted
+// allowance stays separate from a desktop allowance for the same thread.
+pub(crate) async fn verified_mode_owner(st: &AppState, peer: Peer, headers: &HeaderMap, write: bool) -> Option<String> {
+    if !st.cfg.server.hosted_chat_permissions
+        || !crate::work_access::verified(&st.cfg, st.db.level(), peer, headers, write).await {
+        return None;
+    }
+    let email = &st.cfg.server.work_access.as_ref()?.email;
+    Some(format!("hosted-chat:{}", email.to_ascii_lowercase()))
+}
+
+fn hosted_terms(data: &mut Value) {
+    data["hosted_full"] = json!(true);
+    data["warning"] = json!(format!("On this hub, Eva Native can run commands and change files in this chat. Review any questions already waiting separately. {WARNING}"));
+    data["never"] = json!(format!("{NEVER} WhatsApp PDFs still need your approval."));
+    data["confirmed"] = json!(false);
+}
+
+async fn hosted_scope(st: &mut AppState, scope: &Scope, peer: Peer, headers: &HeaderMap, write: bool) -> bool {
+    let Scope::Chat {dot, thread} = scope else { return false };
+    if !st.cfg.server.hosted_chat_permissions || thread.is_empty()
+        || !crate::work_access::chat_owner(st, peer.clone(), headers, write).await {
+        return false;
+    }
+    let Some(owner) = verified_mode_owner(st, peer, headers, write).await else { return false };
+    if !st.db.get_thread(thread).ok().flatten().is_some_and(|t| t.dot_id == *dot && t.archived_at.is_none())
+        || !matches!(crate::agent_spaces::load(&st.db, dot), Ok(p) if !p.as_ref().is_some_and(|p|p.archived || p.options.ask_changes)) {
+        return false;
+    }
+    st.db.hosted_mode_owner = Some(owner);
+    true
+}
+
+// Never grant desktop or machine-management privileges to a tunnel.
 async fn hub_work(st: &AppState, scope: &Scope, peer: Peer, headers: &HeaderMap, write: bool) -> bool {
     let Scope::Work(id) = scope else { return false };
     headers.get("x-eva-agent").is_some_and(|v| v == "active")
@@ -488,6 +535,11 @@ pub(crate) async fn api_offer(State(st): State<AppState>, peer: Peer, headers: H
         Ok(actor) => {
             let mut data = offer(&st, peer.clone(), headers.clone(), &actor);
             data["chat_schedule_here"] = json!(crate::work_access::chat_owner(&st, peer.clone(), &headers, false).await);
+            if data["chat_schedule_here"] == true && verified_mode_owner(&st, peer.clone(), &headers, false).await.is_some() {
+                let mut chat = texts(WARNING, Boxes::default());
+                hosted_terms(&mut chat);
+                data["hosted_chat"] = chat;
+            }
             if headers.get("x-eva-agent").is_some_and(|v| v == "active")
                 && crate::work_access::verified(&st.cfg, st.db.level(), peer, &headers, false).await {
                 data["native_work"] = json!(true);
@@ -500,7 +552,7 @@ pub(crate) async fn api_offer(State(st): State<AppState>, peer: Peer, headers: H
 }
 
 /// `GET /api/asking-off?dot_id=…&thread_id=…`, `?session_id=…`, `?computer=…` or `?other_evas=true`
-pub(crate) async fn api_show(State(st): State<AppState>, peer: Peer, headers: HeaderMap, Query(target): Query<Target>) -> Response {
+pub(crate) async fn api_show(State(mut st): State<AppState>, peer: Peer, headers: HeaderMap, Query(target): Query<Target>) -> Response {
     let actor = match crate::check_cf_access(&st.cfg, &headers) {
         Ok(actor) => actor,
         Err(e) => return e.into_response(),
@@ -511,13 +563,14 @@ pub(crate) async fn api_show(State(st): State<AppState>, peer: Peer, headers: He
     };
     let chat_owner = matches!(&scope, Scope::Chat { .. })
         && crate::work_access::chat_owner(&st, peer.clone(), &headers, false).await;
-    let here = hub_work(&st, &scope, peer.clone(), &headers, false).await
+    let here = hosted_scope(&mut st, &scope, peer.clone(), &headers, false).await
+        || hub_work(&st, &scope, peer.clone(), &headers, false).await
         || scope.may_start(&st.cfg, peer, &looking(headers), &actor);
     shown(&st, &scope, here, chat_owner)
 }
 
 /// `POST /api/asking-off`: turn asking off, and answer what already waits.
-pub(crate) async fn api_start(State(st): State<AppState>, peer: Peer, headers: HeaderMap, Json(target): Json<Target>) -> Response {
+pub(crate) async fn api_start(State(mut st): State<AppState>, peer: Peer, headers: HeaderMap, Json(target): Json<Target>) -> Response {
     let actor = match crate::check_cf_access(&st.cfg, &headers) {
         Ok(actor) => actor,
         Err(e) => return e.into_response(),
@@ -526,7 +579,8 @@ pub(crate) async fn api_start(State(st): State<AppState>, peer: Peer, headers: H
         Ok(scope) => scope,
         Err(refused) => return refused,
     };
-    if !hub_work(&st, &scope, peer.clone(), &headers, true).await
+    let hosted = hosted_scope(&mut st, &scope, peer.clone(), &headers, true).await;
+    if !hosted && !hub_work(&st, &scope, peer.clone(), &headers, true).await
         && !scope.may_start(&st.cfg, peer, &headers, &actor) {
         st.db.append_audit(&actor, "asking_off_refused", &scope.in_log(&st.db));
         return refuse(StatusCode::FORBIDDEN, "not_the_owner_here", scope.not_here());
@@ -549,11 +603,13 @@ pub(crate) async fn api_start(State(st): State<AppState>, peer: Peer, headers: H
         };
     }
     let boxes = target.boxes();
-    if let Err(e) = st.db.stop_asking(&scope, &actor, boxes) {
+    let who = st.db.hosted_mode_owner.as_deref().unwrap_or(&actor);
+    if let Err(e) = st.db.stop_asking(&scope, who, boxes) {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e);
     }
     match (&scope, &st.work_sessions) {
         (Scope::Work(id), Some(work)) => work.answer_waiting(id).await,
+        (Scope::Chat { .. }, _) if hosted => return shown(&st, &scope, true, true),
         (Scope::Chat { .. }, _) => {
             let (db, waiting) = (st.db.clone(), scope.clone());
             let answer = move || crate::approvals_exec::answer_waiting(&db, &waiting, Mode::Everything(boxes));
@@ -567,7 +623,7 @@ pub(crate) async fn api_start(State(st): State<AppState>, peer: Peer, headers: H
 }
 
 /// `DELETE /api/asking-off?…`: ask again. Any signed-in window of the owner may do this.
-pub(crate) async fn api_end(State(st): State<AppState>, peer: Peer, headers: HeaderMap, Query(target): Query<Target>) -> Response {
+pub(crate) async fn api_end(State(mut st): State<AppState>, peer: Peer, headers: HeaderMap, Query(target): Query<Target>) -> Response {
     let actor = match crate::check_cf_access(&st.cfg, &headers) {
         Ok(actor) => actor,
         Err(e) => return e.into_response(),
@@ -591,8 +647,9 @@ pub(crate) async fn api_end(State(st): State<AppState>, peer: Peer, headers: Hea
     if let Scope::Computer { target, .. } = &scope {
         free::take_back(&st.db, target).await;
     }
-    let here = scope.may_start(&st.cfg, peer, &headers, &actor);
-    shown(&st, &scope, here, false)
+    let hosted = hosted_scope(&mut st, &scope, peer.clone(), &headers, true).await;
+    let here = hosted || scope.may_start(&st.cfg, peer, &headers, &actor);
+    shown(&st, &scope, here, hosted)
 }
 
 /// Every session that another Eva started here asks again from its next step on.

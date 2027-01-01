@@ -51,13 +51,14 @@ export const usualMode = (options) => options.findLast((option) => option.allowe
  * that the settings of the agent or session allow everything. `usual`: nobody chose `value`. `plan`: "Plan first" is on, and
  * `onPlan(false)` ends it. `note` says from when a change counts.
  */
-export function modeButton({ id, options, value, watch = null, saved = false, usual = false, plan = false, onPick, onPlan, note = "", saving = false, disabled = false }) {
+export function modeButton({ id, work = null, options, value, watch = null, saved = false, usual = false, plan = false, onPick, onPlan, note = "", saving = false, disabled = false }) {
   const all = saved || Boolean(watch?.isOff());
   const state = watch?.state;
   const unplanned = (go) => async (...args) => {
     if (await go?.(...args) !== false && plan) onPlan(false);
   };
   const entries = () => {
+    const startWork = work?.();
     const busy = saving || Boolean(watch?.busy);
     const row = (option) => ({
       id: option.id, icon: "shield", text: option.label, line: option.description, checked: !plan && !all && option.id === value,
@@ -72,7 +73,8 @@ export function modeButton({ id, options, value, watch = null, saved = false, us
     const more = others.length > 0 && { id: "more-modes", icon: "list", text: "More", line: "Modes that ask more often",
       more: { title: "Modes that ask more often", entries: () => others.map(row) } };
     // An agent that never asks Eva has nothing to allow.
-    const everything = (all || (options.length > 2 && (state?.offered || state?.reason))) && {
+    const hosted = options[0]?.hosted && options[0].canAllow && state?.hosted_full;
+    const everything = (all || hosted || (options.length > 2 && (state?.offered || state?.reason))) && {
       id: "everything", icon: "shield", text: ALLOW_ALL_LABEL, tone: "warning", checked: !plan && all, line: EVERYTHING, title: state?.never,
       disabled: !(all || state.offered) || busy, reason: state?.reason,
       pick: all ? unplanned(null) : state.confirmed ? unplanned(() => watch.start(boxesFor(state)))
@@ -81,7 +83,7 @@ export function modeButton({ id, options, value, watch = null, saved = false, us
         pick: (on) => watch.start({ ...boxesFor(state), [box.id]: on }) })),
     };
     const count = state?.allowed_count || 0;
-    const desktopGrant = !all && state?.chat_mode_here === false && state.asking_off;
+    const desktopGrant = !all && !state?.hosted_full && state?.chat_mode_here === false && state.asking_off;
     const ran = count > 0 && {
       id: "ran", icon: "list", text: "Ran without a question", note: String(count),
       more: { title: "Ran without a question", entries: () => [
@@ -92,6 +94,8 @@ export function modeButton({ id, options, value, watch = null, saved = false, us
     return [
       plan && { id: "plan", icon: "list", text: "Plan first", line: "Reads and makes a plan. Changes nothing.", checked: true },
       ...rest, everything, more, "-",
+      startWork && { ...startWork, dom: "mode-open-work", text: "Start Work…",
+        line: "Review this draft in a separate session. Previous messages stay here." },
       desktopGrant && { id: "turn-off", icon: "reset", text: "Turn off desktop allowance", line: "Eva asks again on the computer running this chat.", disabled: busy, pick: watch.end },
       all && { id: "turn-off", icon: "reset", text: "Turn off", line: "Eva asks again", disabled: busy, pick: saved ? () => onPick(options.at(-1).id) : watch.end }, ran,
     ];

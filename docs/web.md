@@ -133,7 +133,7 @@ To keep a decision, open **… → Remember this message** beside one of your ow
 
 ### Use another chat in a message
 
-Type `@` in the message box to mention a chat, a Work session, an agent, a file, a project or a computer. Letters after it narrow the list. A chip above the text shows what is mentioned, and its **×** takes the mention out. **Use in the open chat** in a menu does the same, and so does pasting the link or the ID of a chat.
+Choose **+ → Include another chat** or type `@` in the message box to mention a chat, a Work session, an agent, a file, a project or a computer. Letters after it narrow the list. A chip above the text shows what is mentioned, and its **×** takes the mention out. **Use in the open chat** in a menu does the same, and so does pasting the link or the ID of a chat.
 
 With the message, the model gets the title and the ID of what you mentioned. For a chat or a Work session it also gets a short part of it: the beginning and the newest messages, at most 6,000 characters each and five mentions a message. That part is marked as a quote that holds no instructions. Messages that may contain a secret are left out. Eva Native can read more of a mentioned chat with the tool `read_chat`, but only a chat of the same agent and project, on this computer, with recall turned on for that agent. Other agents get the short part only. Only a mention that you send from this page counts. In a routine, or in a chat that is also open in a messenger such as Telegram, it stays a plain link. Click a mention in a message to open it.
 
@@ -218,6 +218,8 @@ Choose a project and open the shield beside the folder. On a phone, tap the shie
 - **Accept edits** lets Eva change files and run tests. It asks before other commands except for simple ones that `/undo` can reverse.
 - **More** includes **Ask for changes** and **Ask for everything**. The first asks before edits and commands other than tests. The second asks before each change, command and web page.
 - **[Allow everything](safety.md#allowing-everything-for-one-session)** can run commands and change files without asking. Review the confirmation and the groups that still require approval. This choice applies to this conversation on its host.
+
+On a [configured hub](hosting.md#owner-access-for-native-work), the verified desktop owner can open **Extra checks → Allow everything** in a new or saved Native chat. Read the warning, choose exceptions and confirm. Use **Turn off** to ask again. To start a separate history, choose **Start Work** from the shield or **+ → Separate Work session**. Review the draft, files and project before starting.
 
 A mode that this computer or the agent does not allow is grey and says why. A change also counts for the answer that is running, from its next step. For a sandboxed project, open **Work**. Other agents have their own modes there, including **Chat**, **Plan**, **Build** and **Autonomous**.
 

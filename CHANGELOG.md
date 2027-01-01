@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Verified hub owners can opt in to **Allow everything** for one Native chat. Open the shield to start Work, or choose **+ → Include another chat** for context.
 - On Unix, [connect a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device) through a local Hermes bridge. Each permitted sender gets a separate text chat. Pair in Settings → Messaging, edit allowed people there or with **eva messaging senders**, and approve sending a PDF from Native Chat to one or more saved people.
 
 ## [0.31.0] - 2027-01-01
