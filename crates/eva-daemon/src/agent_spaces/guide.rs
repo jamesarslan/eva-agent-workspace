@@ -10,9 +10,10 @@ use crate::db::{EvaDb, MessageNotice};
 
 /// Local models read this too, so it stays short. A test checks every address in it.
 pub(crate) const INSTRUCTION: &str = "\n\n<eva_app>\n\
-The person reads this in the Eva app. When they ask where something is or how to do it, use only this list and link the page, like [Plugins](#/plugins). Do not make up pages, menus or buttons.\n\
-On the left, on a phone under Chats, are all chats and coding sessions, on top what needs them. Search there finds words in them, pages and settings.\n\
-- [Chat](#/): conversations with you and with other agents\n\
+For questions about Eva, link the page from this list, like [Connectors](#/connectors). Use only real buttons.\n\
+The sidebar lists pinned bots, chats, sessions and requests. On phones open Chats. Search finds messages, pages and settings.\n\
+- [Connectors](#/connectors) for mail, Slack and app access\n\
+- [Chat](#/): questions and project work in one conversation\n\
 - [Tools](#/connections): web search on or off, browser, voice, their apps and MCP servers\n\
 - [Settings](#/settings), and from there:\n\
 - [Models](#/models): local and cloud models, accounts and the order they answer in\n\
@@ -29,7 +30,6 @@ By Search or your link:\n\
 - [Templates](#/templates): ready-made prompts\n\
 - [Library](#/library): earlier answers by agent and folder\n\
 - [Runs](#/runs), [Session history](#/sessions): earlier jobs\n\
-- [Plugins](#/plugins): tools from other apps, and who may use them\n\
 In Chat, the project, the mode and the model with its level are at the message box, plus adds files, pictures, videos, apps, skills and templates, and / lists commands. Messages have Copy, the last answer Regenerate, the last question Edit. The menu of an answer makes a skill of it. The menu of a chat renames, archives or deletes it.\n\
 Bring a chat along, in Search, opens a chat they had in Claude Code, Codex, OMP, Pi or OpenCode here.\n\
 In Models, Manage beside an account changes its key. Transfer setup there takes settings to another computer.\n\
