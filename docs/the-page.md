@@ -28,7 +28,7 @@ That starts Eva when she does not run yet. The page shows the same Eva as the te
 
 **Open beside.** Right-click a chat. It opens next to the one you are in.
 
-**A long job.** Write it, then **+** and **Run as a Work session**, and start it there. It goes on when you close the page.
+**Working on files.** Choose **Folder** and keep talking in the same chat. For an independent terminal job or a sandbox, choose **+ → Separate Work session**.
 
 **Undo.** After a change a line with **See change** and **Undo** stands under the answer. **Undo** names what comes back before it does it.
 

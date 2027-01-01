@@ -105,6 +105,7 @@ function build(id) {
     return [
       el("header", {}, el("strong", { text: "Work in " + item.name }), chip("Not started yet")),
       line("Folder", el("strong", { text: item.folder }), sub(item.exists ? item.holds : "Eva will create it.")),
+      sub("Start opens a separate session. Its result comes back here."),
       line("Task", text, sub("Eva also gets what this chat already says" + along(item.files) + ".")),
       line("Model", modelButton()),
       line("Access", access()),

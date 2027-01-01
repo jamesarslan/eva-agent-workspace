@@ -831,6 +831,8 @@ struct ThreadQuery {
     thread_id: String,
     #[serde(default)]
     notices: Option<String>,
+    /// Fetch messages strictly older than this saved message.
+    before: Option<i64>,
 }
 
 fn is_separate_notices(value: Option<&str>) -> bool {
@@ -860,6 +862,8 @@ struct ThreadsQuery {
     /// List the chats that were put away instead of the current ones.
     #[serde(default)]
     archived: bool,
+    /// The open chat can be older than every entry in this page.
+    watch: Option<String>,
 }
 
 async fn api_list_threads(
@@ -901,7 +905,20 @@ async fn api_list_threads(
             item
         })
         .collect();
-    Json(json!({ "dot_id": dot_id, "threads": threads, "has_more": has_more })).into_response()
+    let mut result = json!({ "dot_id": dot_id, "threads": threads, "has_more": has_more });
+    if let Some(id) = q.watch {
+        let open = st.db.get_thread(&id).ok().flatten().filter(|t| t.dot_id == dot_id);
+        if id.is_empty() || open.is_some() {
+            if let Ok(last) = st.db.last_message(&dot_id, &id, false) {
+                result["watch"] = json!({
+                    "id": id, "last_message_id": last, "running": running.contains(&id),
+                    "updated_at": open.as_ref().map(|t| &t.updated_at),
+                    "project_id": open.and_then(|t| t.project_id),
+                });
+            }
+        }
+    }
+    Json(result).into_response()
 }
 
 async fn api_create_thread(
@@ -955,16 +972,22 @@ async fn api_list_messages(
         return e.into_response();
     }
     let separate = is_separate_notices(tq.notices.as_deref());
-    let mut messages = match st.db.list_messages_for_thread(&dot_id, &tq.thread_id, 60) {
+    const PAGE: usize = 60;
+    let before = tq.before.unwrap_or(i64::MAX);
+    let mut messages = match st.db.messages_before(&dot_id, &tq.thread_id, PAGE + 1, before, false) {
         Ok(rows) => rows,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Could not read the conversation." }))).into_response(),
     };
+    let has_more = messages.len() > PAGE;
+    if has_more {
+        messages.remove(0);
+    }
     st.db.drop_spent_undos(&mut messages);
     let msgs: Vec<db::ChatMessage> = messages
         .into_iter()
         .map(|m| m.for_notices_mode(separate))
         .collect();
-    Json(json!({ "dot_id": dot_id, "thread_id": tq.thread_id, "messages": msgs })).into_response()
+    Json(json!({ "dot_id": dot_id, "thread_id": tq.thread_id, "messages": msgs, "has_more": has_more })).into_response()
 }
 
 async fn api_chat_dot(
@@ -11370,6 +11393,38 @@ for raw in sys.stdin:
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_older_chat_can_be_watched_and_paged_without_crossing_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = offline_state(dir.path());
+        let thread = state.db.create_thread("eva", "Garden").unwrap().id;
+        let mut ids = Vec::new();
+        for _ in 0..61 {
+            ids.push(state.db.append_message_in_thread("eva", &thread, "user", "", "Garden plans").unwrap().id);
+        }
+        state.db.append_message("eva", "user", "", "Outside the project").unwrap();
+        state.db.create_thread("eva", "Other plans").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/dots/eva", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let get = |path: &str| authed_get(&format!("{base}/{path}")).call().unwrap().into_json::<Value>().unwrap();
+            let list = get(&format!("threads?limit=1&watch={thread}"));
+            assert_eq!(list["threads"].as_array().unwrap().len(), 1);
+            assert_eq!(list["watch"]["last_message_id"], ids[60]);
+            let path = format!("messages?thread_id={thread}&notices=separate");
+            let latest = get(&path);
+            assert_eq!(latest["has_more"], true);
+            assert_eq!(latest["messages"].as_array().unwrap().len(), 60);
+            assert_eq!(latest["messages"][0]["id"], ids[1]);
+            let earlier = get(&format!("{path}&before={}", ids[1]));
+            assert_eq!(earlier["has_more"], false);
+            assert_eq!(earlier["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(earlier["messages"][0]["id"], ids[0]);
+        }).await.unwrap();
+        server.abort();
     }
 
     /// v0.10 projects through the real router: the routes need the token, chat lists carry

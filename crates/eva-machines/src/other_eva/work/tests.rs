@@ -27,7 +27,7 @@ fn models_are_only_peer_row_keys_and_effort_never_settings_or_credentials() {
     assert!(menu.read(json!({"accounts":[], "current":{"key":ticket()}})).is_none());
 }
 
-fn requests() -> [Work; 16] {
+fn requests() -> [Work; 17] {
     [
         Work::WorkOptions { below: Some("Projects/demo".into()) },
         Work::SessionStart {
@@ -40,19 +40,20 @@ fn requests() -> [Work; 16] {
         Work::SessionAnswer { id: "ws_1".into(), request: "q-1".into(), answer: "The second one".into() },
         Work::SessionInterrupt { id: "ws_1".into() },
         Work::ChatsList { seen: Some("a1b2".into()), wait: MAX_WAIT },
-        Work::ChatRead { agent: "eva".into(), id: "chat-1".into(), after: 7, wait: 0, seen: Some("a1b2".into()), before: Some(9) },
+        Work::ChatRead { with_project: false, agent: "eva".into(), id: "chat-1".into(), after: 7, wait: 0, seen: Some("a1b2".into()), before: Some(9) },
         Work::ChatPlaces { agent: "eva".into(), model: None },
-        Work::ChatSay { model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "One\n\ttwo".into(), project: None },
+        Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "One\n\ttwo".into(), project: None },
         Work::ChatAnswer { agent: "eva".into(), id: "chat-1".into(), request: "q-1".into(), answer: "allow".into() },
         Work::ChatStop { agent: "eva".into(), id: "chat-1".into() },
         Work::RunAsk { command: "ls".into(), project: None },
         Work::Run { ticket: ticket(), command: "ls".into(), project: None, seconds: MAX_SECONDS, stamp: None, yes: false },
         Work::ModelMenu { agent: "eva".into(), id: None },
+        Work::ChatAttach { agent: "eva".into(), id: "chat-1".into(), project: "demo".into(), after: 12 },
     ]
 }
 
 /// The longest answer to each request, with four bytes for each character.
-fn longest() -> [Done; 16] {
+fn longest() -> [Done; 17] {
     let long = |n: usize| "\u{1f980}".repeat(n);
     let named = Named { id: "a".repeat(80), name: long(MAX_NAME + 1) };
     let event = Event { number: 7, kind: EventKind::Answer, text: long(MAX_EVENT + 1) };
@@ -66,7 +67,7 @@ fn longest() -> [Done; 16] {
         cut: false,
         options: vec![long(MAX_NAME); MAX_CHOICES + 1],
     };
-    let news = News { state: State::NeedsYou, events: vec![event; MAX_EVENTS + 1], waiting: vec![waiting; MAX_WAITING + 1], number: 900, more: false, now: String::new(), mark: String::new(), model: String::new(), earlier: false };
+    let news = News { state: State::NeedsYou, events: vec![event; MAX_EVENTS + 1], waiting: vec![waiting; MAX_WAITING + 1], number: 900, more: false, now: String::new(), mark: String::new(), model: String::new(), earlier: false, project: None, plan: false, changes: false };
     let row = Row {
         kind: RowKind::Session,
         agent: long(MAX_NAME + 1),
@@ -103,6 +104,7 @@ fn longest() -> [Done; 16] {
         Done::Ran(Ran::Asks { command: "ls".into(), reason: long(MAX_LINE + 1), stamp: "5a0c".into() }),
         Done::Ran(Ran::Ran { code: Some(0), output: long(MAX_OUTPUT + 1), cut: false }),
         Done::Models(models::Menu::default()),
+        Done::Ok(Empty {}),
     ]
 }
 
@@ -116,19 +118,61 @@ fn every_request_has_its_name_and_unknown_fields_are_refused() {
         let mut more = sent;
         more["more"] = json!(1);
         assert!(serde_json::from_value::<Work>(more).is_err(), "{name}");
-        let word = if name == "model_menu" { CAN_MODELS } else if name == "chat_places" { "chat_place" } else if name.starts_with("run") { "run" } else if name.starts_with("chat") { "chat" } else { "work" };
+        let word = match name {
+            "chat_attach" => CAN_CHAT_ATTACH,
+            "model_menu" => CAN_MODELS,
+            "chat_places" => CAN_CHAT_PLACE,
+            verb if verb.starts_with("run") => CAN_RUN,
+            verb if verb.starts_with("chat") => CAN_CHAT,
+            _ => CAN,
+        };
         assert_eq!(ask.word(), word, "{name}");
         assert_eq!(ask.is_chat(), name == "model_menu" || name.starts_with("chat"));
         assert_eq!(ask.changes(), !matches!(name, "model_menu" | "work_options" | "session_read" | "run_ask" | "chats_list" | "chat_read" | "chat_places"), "{name}");
     }
     // `ChatSay.project` is omitted when absent (compatible with 0.27.0) and requires `chat_place` when present.
-    let absent = Work::ChatSay { model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "Hi".into(), project: None };
+    let absent = Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "Hi".into(), project: None };
     assert!(json!(absent).get("project").is_none() && absent.word() == CAN_CHAT);
+    assert!(json!(absent).get("plan").is_none());
+    let mut planning = json!(absent);
+    planning["plan"] = json!(true);
+    let planning = serde_json::from_value::<Work>(planning).unwrap();
+    assert!(planning.ok() && planning.word() == CAN_CHAT_ATTACH);
     for project in ["", "p1"] {
-        let with_project = Work::ChatSay { model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "Hi".into(), project: Some(project.into()) };
+        let with_project = Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "Hi".into(), project: Some(project.into()) };
         assert_eq!(json!(with_project)["project"], project);
         assert!(with_project.ok() && with_project.word() == CAN_CHAT_PLACE);
         assert_eq!(serde_json::from_value::<Work>(json!(with_project)).unwrap(), with_project);
+    }
+}
+
+#[test]
+fn checking_an_existing_project_is_explicit_and_needs_a_capable_peer() {
+    let mut ask = json!({"do":"chat_read","agent":"eva","id":"c1","after":0,"wait":0});
+    let read = serde_json::from_value::<Work>(ask.clone()).unwrap();
+    assert_eq!(read.word(), CAN_CHAT);
+    assert!(json!(read).get("with_project").is_none());
+    ask["with_project"] = json!(true);
+    let informed = serde_json::from_value::<Work>(ask).unwrap();
+    assert_eq!(informed.word(), CAN_CHAT_ATTACH);
+    let mut answer = json!({"state":"idle","events":[],"waiting":[],"number":2,"more":false});
+    assert!(read.read(answer.clone()).is_some());
+    assert!(informed.read(answer.clone()).is_none());
+    for project in ["", "p1", "../folder"] {
+        answer["project"] = json!(project);
+        assert!(read.read(answer.clone()).is_none());
+        assert_eq!(informed.read(answer.clone()).is_some(), project != "../folder");
+        let say = Work::ChatSay {
+            agent: "eva".into(), ticket: ticket(), id: Some("c1".into()), text: "Hello".into(),
+            project: None, seen_project: Some(project.into()), plan: false, seen_after: Some(2), model: None,
+        };
+        assert_eq!(say.word(), CAN_CHAT_ATTACH);
+        assert_eq!(say.ok(), project != "../folder");
+        for field in ["seen_project", "seen_after"] {
+            let mut partial = json!(say);
+            partial.as_object_mut().unwrap().remove(field);
+            assert!(!serde_json::from_value::<Work>(partial).unwrap().ok());
+        }
     }
 }
 
@@ -154,14 +198,18 @@ fn a_request_has_a_size_a_ticket_and_no_way_out_of_the_home_folder() {
         // A yes always answers a question that was asked.
         run(1, None, true),
         Work::SessionRead { id: "ws_1".into(), after: 0, wait: MAX_WAIT + 1 },
-        Work::ChatRead { agent: "eva".into(), id: "chat-1".into(), after: 0, wait: MAX_WAIT + 1, seen: None, before: None },
-        Work::ChatRead { agent: "../eva".into(), id: "chat-1".into(), after: 0, wait: 0, seen: None, before: None },
+        Work::ChatAttach { agent: "eva".into(), id: "chat-1".into(), project: "".into(), after: 1 },
+        Work::ChatAttach { agent: "eva".into(), id: "chat-1".into(), project: "../folder".into(), after: 1 },
+        Work::ChatAttach { agent: "eva".into(), id: "chat-1".into(), project: "p1".into(), after: 0 },
+        Work::ChatAttach { agent: "eva".into(), id: "chat-1".into(), project: "p1".into(), after: u64::MAX },
+        Work::ChatRead { with_project: false, agent: "eva".into(), id: "chat-1".into(), after: 0, wait: MAX_WAIT + 1, seen: None, before: None },
+        Work::ChatRead { with_project: false, agent: "../eva".into(), id: "chat-1".into(), after: 0, wait: 0, seen: None, before: None },
         Work::ChatsList { seen: Some("a b".into()), wait: 0 },
         Work::ChatPlaces { agent: "../eva".into(), model: None },
-        Work::ChatSay { model: None, ticket: "short".into(), agent: "eva".into(), id: None, text: "Go".into(), project: None },
-        Work::ChatSay { model: None, ticket: ticket(), agent: "eva".into(), id: Some(String::new()), text: "Go".into(), project: None },
-        Work::ChatSay { model: None, ticket: ticket(), agent: "eva".into(), id: Some("chat-1".into()), text: "Go".into(), project: Some("p1".into()) },
-        Work::ChatSay { model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "Go".into(), project: Some("../etc".into()) },
+        Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: "short".into(), agent: "eva".into(), id: None, text: "Go".into(), project: None },
+        Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: ticket(), agent: "eva".into(), id: Some(String::new()), text: "Go".into(), project: None },
+        Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: ticket(), agent: "eva".into(), id: Some("chat-1".into()), text: "Go".into(), project: Some("p1".into()) },
+        Work::ChatSay { plan: false, seen_after: None, seen_project: None, model: None, ticket: ticket(), agent: "eva".into(), id: None, text: "Go".into(), project: Some("../etc".into()) },
         Work::SessionSay { ticket: "short".into(), id: "ws_1".into(), text: "Go".into() },
         Work::SessionSay { ticket: ticket().to_uppercase(), id: "ws_1".into(), text: "Go".into() },
     ];
@@ -199,7 +247,7 @@ fn the_longest_answer_fits_the_connection_and_a_longer_one_is_refused() {
 #[test]
 fn news_that_do_not_fit_come_with_the_next_question() {
     let events = |n: u64, length: usize| (1..=n).map(|number| Event { number, kind: EventKind::Step, text: "x".repeat(length) }).collect::<Vec<_>>();
-    let news = |events| Done::News(News { state: State::Running, events, waiting: vec![], number: 500, more: false, now: String::new(), mark: String::new(), model: String::new(), earlier: false });
+    let news = |events| Done::News(News { state: State::Running, events, waiting: vec![], number: 500, more: false, now: String::new(), mark: String::new(), model: String::new(), earlier: false, project: None, plan: false, changes: false });
     let read = |done: Done| match done.fit() {
         Done::News(news) => (news.events.len(), news.number, news.more),
         other => panic!("{other:?}"),
@@ -275,6 +323,6 @@ fn a_list_keeps_what_can_be_read_and_an_older_eva_never_sees_the_new_field() {
     let rows = vec![row("chat-1", "2026-01-02T03:04:05Z"), row("no such id", "2026-01-02T03:04:05Z"), row("chat-2", "yesterday")];
     let Done::Chats(list) = Done::Chats(Chats { mark: "a1".into(), rows, ..Default::default() }).fit() else { unreachable!() };
     assert_eq!(list.rows.iter().map(|r| (r.id.as_str(), r.title.as_str())).collect::<Vec<_>>(), [("chat-1", "Plans")]);
-    let news = News { state: State::Idle, events: vec![], waiting: vec![], number: 1, more: false, now: String::new(), mark: String::new(), model: String::new(), earlier: false };
+    let news = News { state: State::Idle, events: vec![], waiting: vec![], number: 1, more: false, now: String::new(), mark: String::new(), model: String::new(), earlier: false, project: None, plan: false, changes: false };
     assert!(json!(news).get("now").is_none());
 }

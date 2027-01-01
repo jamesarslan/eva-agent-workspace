@@ -9,7 +9,7 @@ import { assistantIntent, openSchedule, scheduleIntent } from "./chat-schedule.j
 import { reviewWorkPlan } from "./work-plan.js";
 import { remoteSessions } from "./remote-watch.js";
 import { askToOpen } from "./open-computer.js";
-import { arrive, elsewhere, theWay, visitCard, visiting } from "./visit.js";
+import { arrive, elsewhere, theWay, visitCard, visiting, shownComputer } from "./visit.js";
 import { chatChangePlace, clearLastChanges, isNativeChat, mountChatChange, refresh as refreshLastChange } from "./last-change.js";
 
 import {
@@ -186,7 +186,7 @@ import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps, selectedChatToo
 import { renderMachines } from "./view-machines.js";
 import { placeThere, waitsForResult } from "./other-session.js";
 import { waitingEverywhere } from "./hub.js";
-import { forgetMine, known as pairedComputers, mine, view } from "./other-evas.js";
+import { can as peerCan, forgetMine, known as pairedComputers, mine, thereHref, view } from "./other-evas.js";
 import { drawList, hrefOf, placeList, refreshMine, worksHere } from "./one-list.js";
 import { forgetFind, wireFind } from "./find.js";
 import { railDone, railSays, wireRail } from "./rail.js";
@@ -203,7 +203,7 @@ import { wireChatMenus } from "./chat-menus.js";
 import { namesComputers, withComputers } from "./computer-names.js";
 import { chatHref, draftMention, forgetMentions, onRefer, withLinks, withNames, withoutLinks } from "./chat-references.js";
 import { closeMenu, openMenuOf, wireMenus } from "./menu.js";
-import { flash } from "./studio.js";
+import { action as sheetAction, flash, note as sheetNote, sheet } from "./studio.js";
 import { announceFiles, copiesOf, goodFiles, keepOut, prepareFiles, sameFiles, sendFiles, takeOut } from "./chat-attachments.js";
 import { videoProblem } from "./video-watch.js";
 import { pageCommand } from "./chat-commands.js";
@@ -568,6 +568,7 @@ const state = {
   chatNewProjectId: "",
   projectFocusId: null,
   chatMessages: [],
+  chatHasEarlier: false,
   chatLoading: false,
   chatLoaded: false,
   chatReview: null,
@@ -1024,6 +1025,7 @@ function placeSideList() {
   // On the button that opens the list while it is away, and in the menu below it.
   const says = el("span", { hidden: true });
   $("one-list").append(view(says, () => {
+    showChatComputer();
     railSays({ waits: waitingEverywhere(), works: worksHere().length });
     syncNavigation();
   }));
@@ -2546,10 +2548,41 @@ const listHost = {
   archive: { open: () => chatHistory.archived().open, box: () => chatHistory.archiveBox(), mark: () => chatHistory.archived() },
 };
 
-/** A new chat from any page. */
+// New chat stays on the computer being read. Local project and agent actions
+// always name a local destination. Never fall back to another computer on error.
 function openNewChat(project, agent = "") {
+  const there = state.route.params?.there;
+  if (there && project === undefined && !agent) {
+    window.location.hash = thereHref(there);
+    return;
+  }
   startNewChat(project, agent);
   if (state.route.name !== "chat" || isThere()) window.location.hash = "#/";
+}
+
+function showChatComputer() {
+  const there = state.route.params?.there;
+  const peers = pairedComputers().filter(eva => peerCan(eva, "chat"));
+  const button = $("new-chat-computer");
+  button.hidden = !there && !peers.length;
+  const target = there ? peers.find(eva => eva.id === there)?.name || "paired computer" : "";
+  const label = target ? "New chat on " + target : "New chat";
+  if ($("nav-new").title !== label) {
+    $("nav-new").title = label;
+    $("nav-new").querySelector(".nav-label").textContent = label;
+  }
+}
+
+function chooseChatComputer() {
+  const ui = sheet("New chat on…", { center: true });
+  const choose = (name, id) => sheetAction(name, () => {
+    ui.close();
+    railDone();
+    if (id) window.location.hash = thereHref(id);
+    else openNewChat("", "eva");
+  }, "", "computer");
+  ui.body.append(sheetNote("The computer you choose keeps the conversation and runs its tools. For an existing chat, open its title in the sidebar."),
+    choose(shownComputer, ""), ...pairedComputers().filter(eva => peerCan(eva, "chat")).map(eva => choose(eva.name, eva.id)));
 }
 
 function wireModeSwitcherAndRail() {
@@ -2580,6 +2613,7 @@ function wireModeSwitcherAndRail() {
   }
 
   wireRail();
+  $("new-chat-computer").addEventListener("click", chooseChatComputer);
   $("nav-new").addEventListener("click", () => {
     railDone();
     openNewChat();
@@ -2588,6 +2622,7 @@ function wireModeSwitcherAndRail() {
 
 function renderCurrentRoute({ moveFocus = false } = {}) {
   if (state.needsSignIn) return;
+  showChatComputer();
   const host = $("main-content");
   const viewHost = $("view-host");
   const prevHostScroll = viewHost ? viewHost.scrollTop : 0;
@@ -2716,6 +2751,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       newDraft: state.chatNewDraft,
       creatingThread: state.chatCreatingThread,
       messages: state.chatMessages,
+      onEarlier: state.chatHasEarlier && !state.chatNewDraft && !state.chatLoading ? showEarlierMessages : null,
       approvals: state.approvals,
       activeTurnApprovalId: state.activeTurnApprovalId,
       runsData: state.runsData,
@@ -3010,6 +3046,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     updatePageChrome(params?.session ? "Session" : params?.project ? "Project" : "Work", "Work");
     renderWork(host, {
       workChat: openWorkChat,
+      conversations: openProjectConversations,
       quickAgent: healthHasFeature("chat_schedule") ? quickAgent : null,
       projectAgents: project => state.dots.filter(d => d.enabled && !state.agentSettings[d.id]?.archived
         && state.agentSettings[d.id]?.options?.project === project),
@@ -4637,6 +4674,7 @@ function switchComposer(dot, thread = "", isNew = false, project = "") {
   const previous = composerKey();
   const next = composerKey(dot, thread, isNew, project);
   if (previous === next) return;
+  state.chatHasEarlier = false;
   void refreshLastChange(null);
   voiceLeaves();
   writeSession(TAB_MODEL_KEY, "");
@@ -5256,7 +5294,7 @@ async function fetchChatData({ silent = false, refreshOverview = false, accounts
     mergeApprovals(aprRes && aprRes.approvals);
 
     if (seq !== chatLoadSeq) return;
-    let serverMsgs = [];
+    let serverMsgs = [], hasEarlier = false;
     if (!state.chatNewDraft) {
       let hasSelectedThread =
         // A live request from the daemon can be older than the first page of history.
@@ -5286,10 +5324,12 @@ async function fetchChatData({ silent = false, refreshOverview = false, accounts
 
       if (state.chatThreadId === DEFAULT_THREAD_ID) {
         serverMsgs = defaultMsgs;
+        hasEarlier = defaultMsgRes?.has_more;
       } else if (state.chatThreadId) {
         const msgRes = await fetchMessages(state.chatDotId, state.chatThreadId);
         if (seq !== chatLoadSeq) return;
         serverMsgs = Array.isArray(msgRes && msgRes.messages) ? msgRes.messages : [];
+        hasEarlier = msgRes?.has_more;
         if (linked && (!Array.isArray(msgRes?.messages) ||
             (msgRes.dot_id != null && msgRes.dot_id !== agent) || (msgRes.thread_id != null && msgRes.thread_id !== thread))) {
           throw new Error("Could not verify the conversation.");
@@ -5478,7 +5518,7 @@ async function fetchChatData({ silent = false, refreshOverview = false, accounts
     // The message being answered is already on screen; its row would replace what the reader updates.
     if (!answer || !state.chatMessages.includes(answer.question)) {
       if (answer && !savedQuestion(nextMessages, answer.question)) nextMessages.push(answer.question);
-      state.chatMessages = nextMessages;
+      showSavedPage({ messages: nextMessages, has_more: hasEarlier });
     }
     const open = nextMessages.findLast((m) => m.sender === "user");
     if (!answer && open?.turn_outcome === "running") void followAnswer(open);
@@ -5573,15 +5613,59 @@ async function loadChatAccounts() {
 
 // A dropped stream does not stop the daemon. Reconcile only the selected
 // conversation, and never replay a POST to discover whether it succeeded.
-async function savedChatMessages(dot, thread) {
-  const result = await fetchMessages(dot, thread);
+async function savedChatPage(dot, thread, before = null) {
+  const result = await fetchMessages(dot, thread, before);
   if (!Array.isArray(result?.messages) || (result.dot_id != null && result.dot_id !== dot) ||
       (result.thread_id != null && result.thread_id !== thread) ||
       result.messages.some(m => !m || (m.dot_id != null && m.dot_id !== dot) ||
         (m.thread_id != null && m.thread_id !== thread))) {
     throw new Error("Could not verify this conversation.");
   }
-  return result.messages;
+  return result;
+}
+
+async function savedChatMessages(dot, thread) {
+  return (await savedChatPage(dot, thread)).messages;
+}
+
+// Keep the part the reader unfolded. Only join pages at a shared saved ID:
+// an edit or a long absence can leave a gap between the two histories.
+function showSavedPage({ messages, has_more }) {
+  const overlap = has_more && messages.length ? state.chatMessages.findIndex(m => m.id === messages[0].id) : -1;
+  if (overlap > 0) {
+    state.chatMessages = [...state.chatMessages.slice(0, overlap), ...messages];
+  } else {
+    state.chatMessages = messages;
+    state.chatHasEarlier = Boolean(has_more);
+  }
+}
+
+async function showEarlierMessages(event) {
+  const button = event.currentTarget, key = composerKey(), seq = chatLoadSeq;
+  const before = state.chatMessages[0]?.id, revision = currentSessionRevision();
+  if (button.disabled || !Number.isSafeInteger(before)) return;
+  const here = () => seq === chatLoadSeq && key === composerKey() && revision === currentSessionRevision() &&
+    state.route.name === "chat" && !isThere() && !state.needsSignIn && state.chatMessages[0]?.id === before;
+  button.disabled = true;
+  button.textContent = "Loading earlier messages…";
+  try {
+    const page = await savedChatPage(state.chatDotId, activeApiThreadId(), before);
+    if (!here()) return;
+    if (page.messages.some(m => !Number.isSafeInteger(m.id) || m.id >= before)) throw new Error();
+    const anchor = () => document.querySelector(`.chat-thread [data-message-id="${before}"]`)?.getBoundingClientRect().top;
+    const top = anchor();
+    state.chatMessages = [...page.messages, ...state.chatMessages];
+    state.chatHasEarlier = Boolean(page.has_more && page.messages.length);
+    renderKeepingFocus();
+    const now = anchor();
+    if (top != null && now != null) $("view-host").scrollTop += now - top;
+    syncLatestReply();
+  } catch {
+    if (!here()) return;
+    button.disabled = false;
+    button.textContent = "Try loading earlier messages again";
+    announce("Could not load earlier messages.");
+  }
 }
 
 function savedQuestion(rows, source) {
@@ -5592,21 +5676,22 @@ function savedQuestion(rows, source) {
 let replyCheck = 0;
 let lookBack = 0;
 async function refreshChatReply(question, stopping = false) {
-  if (state.chatStreaming || state.needsSignIn || state.route.name !== "chat" ||
+  if (state.chatStreaming || state.needsSignIn || state.route.name !== "chat" || isThere() ||
       !state.chatMessages.includes(question)) return;
   const key = composerKey();
   const seq = ++replyCheck;
   const current = () => seq === replyCheck && key === composerKey() && !state.needsSignIn &&
-    !state.chatStreaming && state.route.name === "chat" && state.chatMessages.includes(question);
+    !state.chatStreaming && state.route.name === "chat" && !isThere() && state.chatMessages.includes(question);
   try {
     // Aborting the stream can beat the daemon's Stop handler. Check the
     // saved question again briefly before falling back to normal polling.
     // Only read history. Never repeat a Stop or send the question again.
-    let rows, found, newQuestions, appended;
+    let page, rows, found, newQuestions, appended;
     for (const delay of stopping ? [0, 120, 350, 800] : [0]) {
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
       if (!current()) return;
-      rows = await savedChatMessages(state.chatDotId, activeApiThreadId());
+      page = await savedChatPage(state.chatDotId, activeApiThreadId());
+      rows = page.messages;
       if (!current()) return;
       found = savedQuestion(rows, question);
       newQuestions = rows.filter(m => m.sender === "user" && m.id > question.after);
@@ -5620,7 +5705,7 @@ async function refreshChatReply(question, stopping = false) {
     if (!found && !appended) {
       question.turn_outcome = question.local && !newQuestions.length ? "unsaved" : "unverified";
     } else {
-      state.chatMessages = rows;
+      showSavedPage(page);
       state.chatError = "";
       // Eva still writes: show the answer as it grows. A reader that just ended waits for the next check.
       const open = rows.at(-1);
@@ -5676,38 +5761,74 @@ async function readRoutineAnswers() {
     if (!Object.values(setups()?.routines || {}).some(r => r.thread && r.thread === state.chatThreadId)) return;
   }
   const shown = state.chatMessages, key = composerKey();
-  const rows = await savedChatMessages(state.chatDotId, activeApiThreadId()).catch(() => []);
-  if (rows.every(row => shown.some(m => m.id === row.id)) || key !== composerKey() || state.chatMessages !== shown ||
-      state.route.name !== "chat" || state.chatStreaming || state.needsSignIn) return;
+  const page = await savedChatPage(state.chatDotId, activeApiThreadId()).catch(() => null);
+  if (!page || page.messages.every(row => shown.some(m => m.id === row.id)) || key !== composerKey() || state.chatMessages !== shown ||
+      state.route.name !== "chat" || isThere() || state.chatStreaming || state.needsSignIn) return;
   const atEnd = followingReply();
-  state.chatMessages = rows;
+  showSavedPage(page);
   renderKeepingFocus();
   if (atEnd) scrollViewToBottom();
   refreshChatChange();
 }
 
-// The open chat as this page last read it, by the time of its last change.
-let lookedAt = { id: "", at: "" };
+// Check the open conversation independently of the newest titles. A busy computer
+// can move it off the first page before the next check.
+let lookedAt = "", looking = null;
+function canReadElsewhere() {
+  return !document.hidden && state.route.name === "chat" && !isThere() && !state.needsSignIn &&
+    !state.chatLinkFailed && !state.chatStreaming && !state.chatLoading && !state.chatCreatingThread &&
+    !state.chatRetry && !state.chatEdit && !movingChat() && !chatReading;
+}
 
-// A chat can be open on two computers or in two windows. What somebody writes there comes in here, and
-// so does a chat that was started there. Three rows are enough: what just changed is the newest.
 async function readFromElsewhere() {
-  const dot = state.chatDotId, key = composerKey(), shown = state.chatMessages;
-  const { threads = [] } = await fetchThreads(dot, { limit: 3 }).catch(() => ({}));
-  const same = () => key === composerKey() && dot === state.chatDotId && state.route.name === "chat" && !state.chatStreaming && !state.chatLoading && !state.needsSignIn;
-  if (!same()) return;
-  const listed = t => state.chatThreads.find(old => old.id === t.id);
-  if (threads.some(t => !listed(t) || listed(t).updated_at !== t.updated_at || Boolean(listed(t).running) !== Boolean(t.running))) await refreshThreadList();
-  const open = !state.chatNewDraft && threads.find(t => t.id === state.chatThreadId);
-  if (!open || (lookedAt.id === open.id && lookedAt.at === open.updated_at)) return;
-  const rows = await savedChatMessages(dot, activeApiThreadId()).catch(() => null);
-  if (!rows || !same() || state.chatMessages !== shown) return;
-  lookedAt = { id: open.id, at: open.updated_at };
-  if (rows.length === shown.length && rows.every((row, i) => row.id === shown[i].id && row.turn_outcome === shown[i].turn_outcome)) return;
-  const atEnd = followingReply();
-  state.chatMessages = rows;
-  renderKeepingFocus();
-  if (atEnd) scrollViewToBottom();
+  if (!canReadElsewhere()) return;
+  const dot = state.chatDotId, key = composerKey(), shown = state.chatMessages, seq = chatLoadSeq;
+  const thread = !state.chatNewDraft && state.chatThreadId ? activeApiThreadId() : null;
+  const revision = currentSessionRevision(), version = historyVersion;
+  if (looking?.key === key && looking.seq === seq) return;
+  const request = looking = { key, seq };
+  const same = () => looking === request && canReadElsewhere() && key === composerKey() &&
+    seq === chatLoadSeq && revision === currentSessionRevision() && version === historyVersion && state.chatMessages === shown;
+  try {
+    const result = await fetchThreads(dot, { limit: 3, watch: thread }).catch(() => null);
+    if (!same() || !Array.isArray(result?.threads)) return;
+    const { threads, watch } = result;
+    const listed = t => state.chatThreads.find(old => old.id === t.id);
+    // Attaching a folder elsewhere changes neither the last message nor its
+    // timestamp. Refresh the open thread even when it is below the recent list.
+    const open = watch?.id === thread ? watch : threads.find(t => t.id === thread);
+    const saved = open && listed(open);
+    if (saved && Object.hasOwn(open, "project_id") && (saved.project_id || "") !== (open.project_id || "")) {
+      resetProjectPlugins(open.project_id);
+      state.projectFocusId = open.project_id || "";
+      saved.project_id = open.project_id;
+      state.chatSendIssue = "The folder changed on another device. Check the folder and access before sending.";
+      void askingOff.refresh();
+      renderKeepingFocus();
+    }
+    if (threads.some(t => !listed(t) || listed(t).updated_at !== t.updated_at ||
+        Boolean(listed(t).running) !== Boolean(t.running))) await refreshThreadList();
+    if (!same() || thread == null || shown.some(m => m.local && m.turn_outcome === "unsaved")) return;
+    // Older daemons only return the list. An absent row must not hide a new message.
+    const mark = open && JSON.stringify([revision, key, seq, open.updated_at, open.last_message_id, open.project_id, Boolean(open.running)]);
+    if (mark && mark === lookedAt) return;
+    const page = await savedChatPage(dot, thread).catch(() => null);
+    if (!page || !same()) return;
+    lookedAt = mark;
+    const tail = page.has_more ? shown.slice(-page.messages.length) : shown;
+    if (page.messages.length === tail.length && page.messages.every((row, i) =>
+        row.id === tail[i].id && row.turn_outcome === tail[i].turn_outcome && row.content === tail[i].content &&
+        row.route_plugins_reset === tail[i].route_plugins_reset && JSON.stringify(row.notices) === JSON.stringify(tail[i].notices))) return;
+    const atEnd = followingReply();
+    showSavedPage(page);
+    const last = page.messages.at(-1);
+    if (last?.sender === "user" && last.turn_outcome === "running") void followAnswer(last);
+    renderKeepingFocus();
+    if (atEnd) scrollViewToBottom();
+    refreshChatChange();
+  } finally {
+    if (looking === request) looking = null;
+  }
 }
 
 async function readLateNote() {
@@ -5844,8 +5965,9 @@ async function checkChatRetry(text) {
   retry.warning = "";
   renderKeepingFocus();
   try {
-    const [rows, activity] = await Promise.all([savedChatMessages(dot, thread), fetchActivity(dot, thread)]);
+    const [page, activity] = await Promise.all([savedChatPage(dot, thread), fetchActivity(dot, thread)]);
     if (!current()) return false;
+    const rows = page.messages;
     const original = savedQuestion(rows, retry.question);
     if (activity?.running !== false || (activity.dot_id != null && activity.dot_id !== dot) ||
         (activity.thread_id != null && activity.thread_id !== thread) || rows.some(m => m.turn_outcome === "running")) {
@@ -5856,7 +5978,7 @@ async function checkChatRetry(text) {
       !original && !rows.some(m => m.id > retry.question.after);
     if ((!unsaved && (!original || original.content !== retry.question.content || !questionOutcome(rows, original))) ||
         (typeof retry.lastId === "number" && rows.at(-1)?.id !== retry.lastId)) {
-      state.chatMessages = rows;
+      showSavedPage(page);
       retry.blocked = true;
       retry.warning = "The conversation changed. Cancel this retry and check the latest reply.";
       return false;
@@ -6115,6 +6237,33 @@ async function readsDone() {
   else if ((terms && terms !== agentTerms()) || (!incomplete && !sameChoice(before, chatDestination()))) sayUnsent(AGENT_MOVED);
   else return true;
   return false;
+}
+
+// Two discussions can use the same folder. Pick the actual thread, never
+// concatenate transcripts or reuse an approval from another conversation.
+async function openProjectConversations(project) {
+  const revision = currentSessionRevision();
+  const ui = sheet("Eva chats in " + project.name, { center: true });
+  const current = () => ui.dialog.open && !state.needsSignIn && revision === currentSessionRevision();
+  const open = id => {
+    if (!current()) return;
+    ui.close();
+    if (id) openChatThread("eva", id);
+    else openNewChat(project.id, "eva");
+  };
+  ui.foot.append(sheetAction("New chat", () => open(""), "primary", "plus"));
+  ui.body.append(sheetNote("Looking for chats…"));
+  try {
+    const { threads } = await fetchThreads("eva");
+    if (!current()) return;
+    const matches = threads.filter(t => t.project_id === project.id && !t.archived_at);
+    ui.body.replaceChildren(sheetNote(matches.length
+      ? "Pick up where you left off. Ask a question or make a change in the same chat."
+      : "Ask questions and work on files in one chat. Choose access beside the folder."),
+      ...matches.map(t => sheetAction(t.title || "Conversation", () => open(t.id), "", "chat")));
+  } catch {
+    if (current()) ui.body.replaceChildren(sheetNote("Couldn’t load your chats. Close this window and try again.", "error"));
+  }
 }
 
 // Only the unsent text crosses views. Keep a way back to the same Work session in this tab.
@@ -6547,8 +6696,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   const route = guarded ? {
     ...(destination.limitChange ? { plugins: destination.limitChange } : {}),
     ...(destination.projectTools ? { project_tools: true } : {}),
-    ...(destination.projectTools || (destination.plugins?.length && isVendorEngine(destination.agent)) || destination.limitChange?.native
-      ? { expected_project_id: destination.project } : {}),
+    expected_project_id: destination.project,
     agent: destination.agent, profile_id: destination.profile || "default", confirm_history: destination.review,
   } : null;
 
@@ -6717,7 +6865,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         thread_id: apiThreadId,
         files: files.map((f) => f.id),
         replace_from: replaced?.id ?? null,
-        latest_message_id: retry?.latestId ?? (guarded || replaced ? position : null),
+        latest_message_id: retry?.latestId ?? position,
         route,
         chat_mode: modeAtSend,
         chat_engine: activeEngine,
@@ -6770,9 +6918,9 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       let moved = false;
       if (conflict || replaced) {
         try {
-          const rows = await savedChatMessages(state.chatDotId, apiThreadId);
-          moved = (rows.at(-1)?.id ?? 0) !== lastSeen;
-          if (here() && !state.needsSignIn) state.chatMessages = rows;
+          const page = await savedChatPage(state.chatDotId, apiThreadId);
+          moved = (page.messages.at(-1)?.id ?? 0) !== lastSeen;
+          if (here() && !state.needsSignIn) showSavedPage(page);
         } catch { /* Keep the last reviewed messages until a refresh works. */ }
         // Another window can also have moved the chat to another folder or changed the agent.
         if (conflict) await Promise.all([refreshAgents(), refreshThreadList()]);
@@ -6807,9 +6955,9 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         retry.warning = "Another message arrived. Cancel this retry and review the chat.";
       }
       try {
-        const rows = await savedChatMessages(state.chatDotId, apiThreadId);
-        if (here() && !state.needsSignIn) state.chatMessages = rows;
-        if (await refreshAgents() && (rows.at(-1)?.id ?? 0) === lastSeen && terms !== agentTerms()) {
+        const page = await savedChatPage(state.chatDotId, apiThreadId);
+        if (here() && !state.needsSignIn) showSavedPage(page);
+        if (await refreshAgents() && (page.messages.at(-1)?.id ?? 0) === lastSeen && terms !== agentTerms()) {
           retry.blocked = false;
           retry.warning = AGENT_MOVED;
         }
@@ -12662,6 +12810,7 @@ function performSignOut({ expired = false } = {}) {
   state.factoryConfirmDeleteName = "";
   state.factoryDeletingName = "";
   state.chatMessages = [];
+  state.chatHasEarlier = false;
   state.chatThreads = [];
   state.projectsChecked = false;
   state.chatHasDefaultMessages = false;
@@ -12788,7 +12937,7 @@ function startPolling() {
     if (state.needsSignIn) return;
     if (state.route.name === "today") return; // Owns one cancellable refresh while visible.
     if (state.route.name === "work") refreshWorkActivity();
-    if (state.route.name === "chat" && !state.chatStreaming && !state.chatLoading && !state.chatRetry) {
+    if (canReadElsewhere()) {
       // Also after a lost connection: the saved chat says what became of the question once Eva answers again.
       const pending = state.chatMessages.find(m => ["running", "unverified"].includes(m.turn_outcome));
       if (pending) refreshChatReply(pending);
@@ -12822,9 +12971,8 @@ function startPolling() {
     refreshWorkNeedsYou();
   }, 10000);
   // Whoever comes back to this window may have written in another one.
-  window.addEventListener("focus", () => {
-    if (state.route.name === "chat" && !state.needsSignIn && !state.chatStreaming && !state.chatLoading && !state.chatRetry) readFromElsewhere();
-  });
+  window.addEventListener("focus", readFromElsewhere);
+  document.addEventListener("visibilitychange", readFromElsewhere);
 }
 
 async function boot() {

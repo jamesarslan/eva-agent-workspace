@@ -74,11 +74,15 @@ The two buttons above the conversation hide and show the list and the right pane
 
 ### The message box
 
-Use **Chat** and **Work session** above the editor to move an unsent message between views. From Chat, review the project, model and access before starting work. From an open Work session, choose Chat to edit the text in Eva Chat for that project. Switch back to return to the same session. Each view keeps its own history. Finish dictation before switching. Remove attachments in Work before moving text to Chat.
+For questions and file changes, stay in the same Eva Native conversation. Choose **Folder** even after the first message. For example, ask Eva to suggest a name, choose a project and say “Put that name in the first line of the README.” After reviewing the change, ask “What did we decide?” The title and history stay together. Changing the folder resets the previous tool approvals.
+
+To pick up the conversation on another device, open the same Eva server and select its title. On a paired desktop, open that title under the computer that runs Eva. The computer button next to **New chat** lets you choose where a new conversation will live. Inside a paired chat, **New chat** stays on that computer. For earlier messages, choose **Show earlier**.
+
+In **Work**, choose **Chats** beside a project to reopen an Eva chat or start one there. Use **Separate Work session** for a terminal agent, a sandbox or an independent job. That session keeps its own log. In an open session you can ask questions directly. **+ → Copy draft to new chat** copies unsent text only. **+ → Return draft to session** takes the text back.
 
 Below the text is one row, the same in Chat and in Work:
 
-- **+** opens a list: files, folder, apps, skills, templates, **Plan first**, **Use helpers** and **Run as a Work session**, which takes your draft along. Type to find an entry, and press Escape to go back. Attached files stand above the text until you send them.
+- **+** opens a list: files, folder, apps, skills, templates, **Plan first**, **Use helpers** and **Separate Work session**, which takes your draft to a review screen. Type to find an entry, and press Escape to go back. Attached files stand above the text until you send them.
 - **Folder** is where Eva Native works. In Work it opens the project.
 - **Mode** says what the agent does without asking. See [below](#eva-native-in-a-project).
 - **Model and level.** Press it for the level: move the slider, or use the arrow keys. The arrow goes back to the usual level, and the model's name opens the [menu of models](model-connections.md#choose-a-model), which also has the agents and accounts. A model without levels opens the menu at once. In a Work session of Eva Native the round button beside the slider is [**Persistent**](work.md#persistent).
@@ -192,7 +196,16 @@ Type `/` to see the commands. `/new` starts a chat, `/model` opens the model lis
 
 ### Eva Native in a project
 
-Choose a project, and the mode decides how Eva Native changes files there. **Ask for everything** asks before every change and command, **Ask for changes** before edits, **Accept edits** before commands other than tests and simple ones that `/undo` takes back, **Smart** works on its own and asks about the rest, and **Allow everything** does not ask (see [Safety](safety.md#allowing-everything-for-one-session)). A mode that this computer or the agent does not allow is grey and says why. A change also counts for the answer that is running, from its next step. **Plan first** reads and makes a plan, and changes nothing. For a sandboxed project, open **Work**. Other agents have their own modes there: **Chat**, **Plan**, **Build** and **Autonomous**.
+Choose a project and open the shield beside the folder. On a phone, tap the shield icon to see the mode name. Changing access keeps the conversation. To read files and make a plan without editing, use **+ → Plan first**.
+
+![Permission choices in a project chat on a phone](images/project-access-phone.png)
+
+- **Smart** handles routine work and asks about riskier steps.
+- **Accept edits** lets Eva change files and run tests. It asks before other commands except for simple ones that `/undo` can reverse.
+- **More** includes **Ask for changes** and **Ask for everything**. The first asks before edits and commands other than tests. The second asks before each change, command and web page.
+- **[Allow everything](safety.md#allowing-everything-for-one-session)** can run commands and change files without asking. Review the confirmation and the groups that still require approval. This choice applies to this conversation on its host.
+
+A mode that this computer or the agent does not allow is grey and says why. A change also counts for the answer that is running, from its next step. For a sandboxed project, open **Work**. Other agents have their own modes there, including **Chat**, **Plan**, **Build** and **Autonomous**.
 
 When a [Native preset](models-and-lanes.md#native-presets) is active for this conversation, Native Chat can ask read-only helpers to investigate separate questions. **Use helpers** adds `orchestrate` to the draft to ask for them explicitly. Helpers use the answering model unless the agent or preset assigns another. They can incur extra calls and may run one at a time. Eva collects their findings and requests approval for changes. You can also type `swarm`. Typing `ultrathink` asks for extra checks and the highest [level](models-and-lanes.md#effort-levels) Eva knows for the model, unless you chose one yourself.
 

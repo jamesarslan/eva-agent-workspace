@@ -27,17 +27,6 @@ export function boxRow({ plus, project, mode, words = [], model, voice = null, s
   return el("div", { class: "box-row", id }, plus, project, mode, el("span", { class: "box-gap" }), model, words, voice, send);
 }
 
-// Changing where a draft goes never submits it.
-export function conversationSwitch(id, work, change, hint) {
-  const option = (text, here) => el("button", {
-    class: "seg-btn", type: "button", text, title: here ? text : hint,
-    attrs: { "aria-pressed": String(here) },
-    on: { click: () => { if (!here) change(); } },
-  });
-  return el("div", { class: "segmented composer-switch", id, attrs: { role: "group", "aria-label": "Where to continue" } },
-    option("Chat", !work), option("Work session", work));
-}
-
 /**
  * The button at the end of the row: an arrow, a square for Stop, or a word where the message does
  * something else. `say({ word, sign, name, title, disabled })` changes it in place.

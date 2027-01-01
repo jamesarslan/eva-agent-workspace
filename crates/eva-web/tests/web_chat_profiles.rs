@@ -738,3 +738,8 @@ fn recurring_chat_request_reviews_agent_model_and_time_before_saving() {
 fn chat_notebook_keeps_a_recap_separate_until_the_owner_saves() {
     check_viewports(include_str!("fixtures/chat-notebook.js"), "Chat notebook");
 }
+
+#[test]
+fn a_conversation_keeps_its_history_when_work_starts_and_access_changes() {
+    check_viewports(include_str!("fixtures/project-conversation.js"), "same chat after opening a project");
+}

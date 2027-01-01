@@ -22,6 +22,8 @@ pub const CAN_CHAT: &str = "chat";
 /// The word of an Eva that lists where a new chat with an agent can work and takes the chosen
 /// project on `chat_say`. Also works on Windows.
 pub const CAN_CHAT_PLACE: &str = "chat_place";
+/// A chat without a project can gain one, and a reader can check its current project.
+pub const CAN_CHAT_ATTACH: &str = "chat_attach";
 /// A menu made by the answering computer and selections checked against it.
 pub const CAN_MODELS: &str = "model_choice";
 /// Longest message to an agent, in characters.
@@ -96,7 +98,12 @@ pub enum Work {
         /// Only the messages before this number, without waiting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<u64>,
+        /// Older readers reject new fields, so only include the project when requested.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_project: bool,
     },
+    /// Give an existing projectless chat its first project, if the last visible message still matches.
+    ChatAttach { agent: String, id: String, project: String, after: u64 },
     /// Where a new chat with this agent can work, and which project is its usual one.
     ChatPlaces {
         agent: String,
@@ -114,6 +121,15 @@ pub enum Work {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        /// On an existing chat this only checks what the writer saw. It cannot change the project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen_project: Option<String>,
+        /// The last visible message in that same view, including when keeping the current model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen_after: Option<u64>,
+        /// Restrict just this message to Eva Native's read-only planning mode.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        plan: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<models::Choice>,
     },
@@ -331,6 +347,15 @@ pub struct News {
     /// There are older messages than the first one here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier: bool,
+    /// Present on request. An empty id means this chat has no project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The current engine supports a read-only planning turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
+    /// The current agent and engine can request edits in this project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,7 +541,7 @@ fn text_ok(text: &str, most: usize) -> bool {
 }
 
 impl Work {
-    pub const VERBS: [&str; 16] = [
+    pub const VERBS: [&str; 17] = [
         "work_options",
         "session_start",
         "session_continue",
@@ -533,6 +558,7 @@ impl Work {
         "run_ask",
         "run",
         "model_menu",
+        "chat_attach",
     ];
 
     /// The word that the other Eva has to name in `Overview::can` before this is sent.
@@ -540,6 +566,8 @@ impl Work {
         match self {
             Self::ModelMenu { .. } => CAN_MODELS,
             Self::Run { .. } | Self::RunAsk { .. } => CAN_RUN,
+            Self::ChatAttach { .. } | Self::ChatRead { with_project: true, .. }
+            | Self::ChatSay { seen_project: Some(_), .. } | Self::ChatSay { plan: true, .. } => CAN_CHAT_ATTACH,
             Self::ChatPlaces { .. } | Self::ChatSay { project: Some(_), .. } => CAN_CHAT_PLACE,
             _ if self.is_chat() => CAN_CHAT,
             _ => CAN,
@@ -554,6 +582,7 @@ impl Work {
                 | Self::ModelMenu { .. }
                 | Self::ChatRead { .. }
                 | Self::ChatPlaces { .. }
+                | Self::ChatAttach { .. }
                 | Self::ChatSay { .. }
                 | Self::ChatAnswer { .. }
                 | Self::ChatStop { .. }
@@ -610,13 +639,20 @@ impl Work {
                 id_ok(agent) && id_ok(id) && *wait <= MAX_WAIT && seen.as_deref().is_none_or(id_ok)
             }
             Self::ChatPlaces { agent, model } => id_ok(agent) && model.as_deref().is_none_or(ticket_ok),
-            Self::ChatSay { ticket, agent, id, text, project, model } => {
+            Self::ChatAttach { agent, id, project, after } => {
+                id_ok(agent) && id_ok(id) && id_ok(project) && (1..=i64::MAX as u64).contains(after)
+            }
+            Self::ChatSay { ticket, agent, id, text, project, seen_project, seen_after, plan, model } => {
                 ticket_ok(ticket)
                     && model.as_ref().is_none_or(|m| m.ok(id.is_some()))
                     && id_ok(agent)
                     && id.as_deref().is_none_or(id_ok)
                     && text_ok(text, MAX_PROMPT)
                     && (id.is_none() || project.is_none())
+                    && (!plan || id.is_none() || seen_project.is_some())
+                    && seen_project.is_some() == seen_after.is_some()
+                    && seen_after.is_none_or(|n| n <= i64::MAX as u64)
+                    && seen_project.as_deref().is_none_or(|p| id.is_some() && (p.is_empty() || id_ok(p)))
                     && project.as_deref().is_none_or(|p| p.is_empty() || id_ok(p))
             }
             Self::ChatAnswer { agent, id, request, answer } => {
@@ -642,10 +678,17 @@ impl Work {
             Self::WorkOptions { .. } => Done::Options(serde_json::from_value(answer).ok()?),
             Self::SessionStart { .. } | Self::SessionContinue { .. } | Self::ChatSay { .. } => Done::Started(serde_json::from_value(answer).ok()?),
             Self::SessionSay { .. } => Done::Said(serde_json::from_value(answer).ok()?),
-            Self::SessionRead { .. } | Self::ChatRead { .. } => Done::News(serde_json::from_value(answer).ok()?),
+            Self::SessionRead { .. } | Self::ChatRead { .. } => {
+                let news: News = serde_json::from_value(answer).ok()?;
+                if news.project.is_some() != matches!(self, Self::ChatRead { with_project: true, .. }) {
+                    return None;
+                }
+                Done::News(news)
+            }
             Self::ChatsList { .. } => Done::Chats(serde_json::from_value(answer).ok()?),
             Self::ChatPlaces { .. } => Done::ChatPlaces(serde_json::from_value(answer).ok()?),
-            Self::SessionAnswer { .. } | Self::SessionInterrupt { .. } | Self::ChatAnswer { .. } | Self::ChatStop { .. } => Done::Ok(serde_json::from_value(answer).ok()?),
+            Self::SessionAnswer { .. } | Self::SessionInterrupt { .. } | Self::ChatAnswer { .. } | Self::ChatStop { .. }
+            | Self::ChatAttach { .. } => Done::Ok(serde_json::from_value(answer).ok()?),
             Self::Run { .. } => Done::Ran(serde_json::from_value(answer).ok().filter(|ran| !matches!(ran, Ran::Free {}))?),
             Self::RunAsk { .. } => Done::Ran(serde_json::from_value(answer).ok().filter(|ran| !matches!(ran, Ran::Ran { .. }))?),
         };
@@ -686,6 +729,9 @@ impl Done {
                     && news.events.iter().map(|e| e.text.chars().count()).sum::<usize>() <= MAX_NEWS
                     && block(&news.now, MAX_EVENT)
                     && (news.mark.is_empty() || id_ok(&news.mark))
+                    && news.project.as_deref().is_none_or(|p| p.is_empty() || id_ok(p))
+                    && (!news.plan || news.project.is_some())
+                    && (!news.changes || news.project.as_deref().is_some_and(id_ok))
                     && plain(&news.model, MAX_LINE)
                     && news.waiting.len() <= MAX_WAITING
                     && news.waiting.iter().all(Waiting::fits)

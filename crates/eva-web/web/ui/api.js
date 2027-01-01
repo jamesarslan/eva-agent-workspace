@@ -457,8 +457,9 @@ export function replyToRun(id, text, { execute = false, dotId = "eva", revision,
 // Chats asked for per agent; the list says when there are more.
 export const THREADS_LIMIT = 500;
 
-export function fetchThreads(dotId = "eva", { limit = 0, archived = false } = {}) {
-  const qs = archived ? "?archived=true" : limit ? "?limit=" + encodeURIComponent(String(limit)) : "";
+export function fetchThreads(dotId = "eva", { limit = 0, archived = false, watch } = {}) {
+  let qs = archived ? "?archived=true" : limit ? "?limit=" + encodeURIComponent(String(limit)) : "";
+  if (watch != null) qs += (qs ? "&" : "?") + "watch=" + encodeURIComponent(watch);
   return request("/api/dots/" + encodeURIComponent(dotId) + "/threads" + qs);
 }
 
@@ -604,10 +605,11 @@ export function fetchFolders(path = "", opts = {}) {
   return request("/api/local/folders" + (qs ? "?" + qs : ""));
 }
 
-export function fetchMessages(dotId = "eva", threadId = "") {
+export function fetchMessages(dotId = "eva", threadId = "", before = null) {
   // The page shows notices itself, so they must not be in the text as well.
   const params = new URLSearchParams({ notices: "separate" });
   if (threadId) params.set("thread_id", threadId);
+  if (before != null) params.set("before", String(before));
   return request("/api/dots/" + encodeURIComponent(dotId) + "/messages?" + params);
 }
 

@@ -12,7 +12,7 @@ import { voiceButton } from "./voice.js";
  * here, or why they are not: { pick, why }. `send(mode)` and `stop()` run what the buttons say.
  * `voice` is what the microphone needs to know of this session, see `voiceButton`.
  */
-export function workBox({ input, access, omp, files, send, stop, voice }) {
+export function workBox({ input, access, omp, files, send, stop, voice, copyDraft }) {
   let session = null, project = "", apps = null;
   const entries = () => {
     const { pick, why } = files();
@@ -21,6 +21,8 @@ export function workBox({ input, access, omp, files, send, stop, voice }) {
         reason: why, note: pick && matchMedia("(hover: hover)").matches ? "or drop them" : "" },
       apps && { id: "apps", icon: "plugins", text: "Apps", note: apps.note(), more: { title: "Apps", empty: "This agent only reads here.", load: apps.load, entries: apps.entries } },
       { id: "templates", icon: "templates", text: "Templates", more: templateList(input, "Work") },
+      copyDraft && { id: "copy", dom: "work-copy-draft", icon: "chat", text: "Copy draft to new chat",
+        line: "Only the unsent text goes to the new chat. This conversation stays here.", pick: copyDraft },
     ];
   };
   const plus = listButton({ id: "work-plus", kind: "is-plus", icon: "plus", text: "Add", name: "Add files, apps and more",

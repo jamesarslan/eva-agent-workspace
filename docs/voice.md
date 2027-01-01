@@ -2,7 +2,9 @@
 
 Press the microphone in the message box, say what you want, and press it again. Your words stand in the box as text. Read them, change them if you like, and send them.
 
-In **Start a Work session**, the microphone is beside **Add files**. Stop dictation and check the task before choosing **Start session**. Use **Chat** or **Work session** above the editor to continue with the same project and unsent text. Switching views starts no work. Each view keeps its own history and access settings.
+You can dictate a question, choose a project and dictate a file change in the same chat. On a paired computer, choose the chat under the computer that should do the work. The microphone uses the device in your hand. Review the text and destination before sending.
+
+For a separate terminal job, choose **+ → Separate Work session**. In the dialog the microphone is beside **Add files**. **Return draft to chat** brings the edited text back before you start the session. Finish dictation first.
 
 <p align="center">
   <picture>

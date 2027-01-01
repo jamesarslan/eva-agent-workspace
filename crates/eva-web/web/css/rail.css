@@ -38,7 +38,9 @@ body[data-rail="over"] #rail-divider { display:none; }
 .nav[aria-current="page"] .icon { color:var(--accent); }
 .nav-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .nav > .kbd { border:0; background:none; }
-.nav.chat-new-btn { justify-content:flex-start; color:var(--text); box-shadow:none; }
+.new-chat-actions { display:flex; flex:none; align-items:center; min-width:0; }
+#new-chat-computer { flex:none; width:40px; justify-content:center; }
+.nav.chat-new-btn { flex:1; min-width:0; justify-content:flex-start; color:var(--text); box-shadow:none; }
 #rail-nav { display:grid; flex:none; gap:1px; padding-top:6px; border-top:1px solid var(--border); }
 .rail-foot { flex:none; }
 .rail-foot:empty { display:none; }

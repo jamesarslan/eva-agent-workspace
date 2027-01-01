@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Keep questions, file changes and follow-ups in one Eva chat. Choose where to start a conversation, add a project to a paired chat and reopen it from another device. Separate terminal sessions are available under **+**.
+- Open earlier messages on the host and see updates from another device even when newer chats fill the sidebar. A stale send keeps its draft for review.
+
 ## [0.30.0] - 2026-12-31
 
 **Public beta** · [Install Eva](docs/getting-started.md) · [Create an assistant](docs/web.md#project-assistants-and-dream-mode) · [Connect an account](docs/plugins.md#add-mail-and-slack-accounts)

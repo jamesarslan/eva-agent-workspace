@@ -114,7 +114,7 @@ fn look(here: &Here, id: &str, after: u64) -> Result<News, No> {
     let waiting = here.sessions.get_live(id).filter(|_| status_is_live(&status)).map(|live| waiting(here, &live));
     // A number from after the end asks where the end is.
     let number = if page.read > after { page.number } else { after.min(super::sessions::last_number(here, id)?) };
-    Ok(News { state, events: page.events, waiting: waiting.unwrap_or_default(), number, more: page.full, now: String::new(), mark: String::new(), model: String::new(), earlier: false })
+    Ok(News { state, events: page.events, waiting: waiting.unwrap_or_default(), number, more: page.full, now: String::new(), mark: String::new(), model: String::new(), earlier: false, project: None, plan: false, changes: false })
 }
 
 /// Everything that waits for a person now, as somebody at another computer is shown it.

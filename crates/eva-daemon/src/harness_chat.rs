@@ -3702,7 +3702,7 @@ const AT_ONCE: &[&str] = &[
 /// The other tools of a chat, as a small window lists them.
 const WAITING: &[Waits] = &[
     (&["set_up", "show_setup", "setup_action"], "agents, routines, a daily or weekly brief, reminders, watching a page or folder"),
-    (&["open_folder"], "work in a folder that the person names, or make or change files for them"),
+    (&["open_folder"], "offer a separate job in another folder or create a new workspace"),
     (&["connect_app", "find_skill"], "an app, MCP server or skill that is missing"),
     (&["look_at_browser"], "what their browser shows, \"this page\", or to use a browser"),
     (&["send_file"], "give the person a file or picture"),
@@ -3789,7 +3789,7 @@ pub(crate) fn build_available_agents_prompt_block(cfg: &EvaConfig, bin_env: &Bin
     }
 
     format!(
-        "\n\n<available_agents>\nConnected agents on this server:\n{}\nWorkbench (wb) workflows for start_workbench_run: explain-loop (Plan & review first — recommended), sdlc (Full build & verify), direct (Fast direct run).\nWork in a folder of the person starts with open_folder when you have it, not with Workbench. Use start_workbench_run when the person asks for Workbench or for a separate planner, builder and checker.\n</available_agents>",
+        "\n\n<available_agents>\nConnected agents on this server:\n{}\nWorkbench (wb) workflows for start_workbench_run: explain-loop (Plan & review first — recommended), sdlc (Full build & verify), direct (Fast direct run).\nKeep ordinary questions and project tasks in the current conversation. Use start_workbench_run when the person asks for Workbench or for a separate planner, builder and checker.\n</available_agents>",
         lines.join("\n")
     )
 }
@@ -3798,7 +3798,7 @@ pub(crate) fn build_available_agents_prompt_block(cfg: &EvaConfig, bin_env: &Bin
 /// user-edited instructions stored in SQLite.
 pub(crate) fn specialist_prompt_block(dot_id: &str) -> &'static str {
     match dot_id.trim().to_ascii_lowercase().as_str() {
-        "eva" => "\n\n<specialist role=\"eva\">\nChief of Staff & Main Orchestrator: route work decisively across connected agents, plugins, and Workbench. Deliver rendered images or files inline via send_file, and start work in a folder with open_folder when you have it.\n</specialist>",
+        "eva" => "\n\n<specialist role=\"eva\">\nChief of Staff & Main Orchestrator: route work decisively across connected agents, plugins, and Workbench. Deliver rendered images or files inline via send_file. Use the current project tools for work here.\n</specialist>",
         "forge" => "\n\n<specialist role=\"forge\">\nSWE Factory Lead: prioritize engineering rigor, concrete implementation plans, and real verification (tests/builds/lints). Select the right Workbench workflow (`explain-loop` to plan & review first, `sdlc` for full build & verify, `direct` for fast single-pass runs) when launching runs, and finish with concise diff and verification summaries.\n</specialist>",
         "dispatch" => "\n\n<specialist role=\"dispatch\">\nMail & Slack Triage Specialist: group messages by priority and urgency, extract clear action items and owners, and always keep external outreach draft-first (queue drafts for explicit approval before sending any message to other people).\n</specialist>",
         "scout" => "\n\n<specialist role=\"scout\">\nResearch & Architecture Intelligence: lead with evidence, concrete file paths, and concise synthesis. When comparing architectural approaches or tradeoffs, present concrete options via ask_user (marking the recommended option) and back every claim with observed sources or paths.\n</specialist>",
@@ -4305,9 +4305,15 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         )?;
     }
     crate::local::menu::called::name_lanes(db, &mut lanes);
+    let active_mode = extras
+        .chat_mode
+        .as_deref()
+        .and_then(crate::config::normalize_chat_mode)
+        .unwrap_or("chat");
+    let planning = active_mode == "plan";
     // An explicit choice, editable turn or delegated task must never be
     // replayed via a CLI or a provider the user did not select.
-    let native_only = preset.is_some() || reference || extras.editing_project.is_some() || directives.workers
+    let native_only = planning || preset.is_some() || reference || extras.editing_project.is_some() || directives.workers
         || db.model_routes.is_some() || db.chat_bridge().is_some() || db.chat_sign_in().is_some()
         || absent.is_some() || named || has_own;
     let native_config = (native_only && cfg.chat.fallback_to_classic).then(|| {
@@ -4414,12 +4420,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     let work = db.work_level();
     let (mut role, mut approval_policy) = harness_policy_at_work_level(cap, work);
-    let eva_tool_policy = eva_tool_policy_at_work_level(cap, work);
-    let active_mode = extras
-        .chat_mode
-        .as_deref()
-        .and_then(crate::config::normalize_chat_mode)
-        .unwrap_or("chat");
+    // Plan first must also cover tools outside the file harness. A helper,
+    // a plugin or a fallback runner cannot turn a plan into an edit.
+    let tool_cap = if planning { CapabilityLevel::ReadOnly } else { cap };
+    let eva_tool_policy = eva_tool_policy_at_work_level(tool_cap, work);
     use crate::agent_spaces::access::{Access,Guard};
     let coordinator = dot_id=="eva" || db.agent.as_ref().is_some_and(|p|p.custom&&!p.archived);
     // A chat without project tools has a mode as well: its apps, pages and screen follow it.
@@ -4448,7 +4452,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     }
     if reference {
         role = ToolRole::Reference;
-    } else if active_mode == "plan" || desktop {
+    } else if planning || desktop {
         role = ToolRole::ReadOnly;
     }
 
@@ -4529,7 +4533,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     let notices_shared: Arc<Mutex<Vec<MessageNotice>>> = Arc::new(Mutex::new(as_written));
     let approval_timed_out = Arc::new(AtomicBool::new(false));
     let approval_state = Arc::new(Mutex::new(ApprovalTurnState::default()));
-    let lane_read_only = Arc::new(AtomicBool::new(false));
+    let lane_read_only = Arc::new(AtomicBool::new(planning));
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
     let delivered_artifacts: Arc<Mutex<Vec<crate::artifacts_api::DeliveredArtifact>>> =
         Arc::new(Mutex::new(Vec::new()));
@@ -4555,7 +4559,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         tg_override: None,
     };
     approval_ctx.prune_scoped_for_current_mode();
-    let policy = crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref(),&data_dir,Some(thread_id));
+    let policy = crate::agent_spaces::plugin_policy(cfg,dot_id,tool_cap,db.agent.as_ref(),&data_dir,Some(thread_id));
     let selection=crate::agent_spaces::effective_scope(db.agent.as_ref(),db.native_scope(),db.chat_plugins());
     let scope=selection.as_ref();
     let chrome_loader = plugin_loader.clone();
@@ -4620,7 +4624,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     let offer = agent_worker.is_some() && db.agent.as_ref().is_some_and(|p| p.options.offer_worker);
     let automatic = (preset.is_some() || offer) && (project.is_none() || role == ToolRole::FullAccess)
         && !lanes.iter().any(|lane| lane.enabled && lane.read_only);
-    let team_enabled = (automatic || directives.workers) && !desktop && !reference && outside.agents
+    let team_enabled = !planning && (automatic || directives.workers) && !desktop && !reference && outside.agents
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
         && matches!(cap, CapabilityLevel::Orchestrator | CapabilityLevel::WorktreeWrite);
     let agent_worker = agent_worker.or_else(|| {
@@ -4655,17 +4659,21 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         crate::agent_spaces::other_computers(db.agent.as_ref(), dot_id),
         active_mode != "plan" && eva_tool_policy.start_workbench_run,
     );
-    let can_set_up = !desktop && !reference && db.direct_chat
+    let can_set_up = !planning && !desktop && !reference && db.direct_chat
         && !project.as_ref().is_some_and(|p|p.sandbox_enabled) && crate::memory::memory_owner(cfg,actor);
     let mut db = db.clone();
     db.reaches = if can_set_up { other_computers } else { crate::agent_spaces::OtherComputers::Off };
     let db = &db;
+    // A project conversation already has its own execution and approval lane.
+    let offer_folder = extras.editing_project.is_none();
     if can_set_up {
         let (saved, read) = crate::agent_spaces::steps::prompt_block(db, dot_id, thread_id);
         words.about("set_up", crate::agent_spaces::setup::INSTRUCTION);
         words.say_or("", crate::agent_spaces::setup::SHORT);
-        words.about("open_folder", crate::open_folder::INSTRUCTION);
-        words.say_or("", crate::open_folder::SHORT);
+        if offer_folder {
+            words.about("open_folder", crate::open_folder::INSTRUCTION);
+            words.say_or("", crate::open_folder::SHORT);
+        }
         words.say(&crate::open_folder::standing(db, dot_id, thread_id));
         if db.agent.as_ref().is_some_and(|p| p.options.screen != crate::agent_spaces::Screen::Off
             && db.screens.for_thread(dot_id, thread_id, p.revision).is_none()) {
@@ -4712,15 +4720,20 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         words.say(next_steps::PROMPT);
     }
     if !desktop && !reference {
+        if extras.editing_project.is_some() {
+            words.say("\nAnswer questions and do requested work in this conversation. Use earlier turns and the selected project's file and command tools here, subject to approvals. Only start a separate job if asked. Report changes only after checking the result.");
+        }
         words.say(&directives.instruction(extras.editing_project.is_some(), team_enabled && directives.workers));
         if team_enabled && !directives.workers {
             words.say(eva_helpers::presets::WORKER_GUIDANCE);
         }
         if role == ToolRole::ReadOnly {
             words.say("\nYou cannot directly edit project files or run commands in this mode. Do not report changes. If edits are needed, explain the access requirement promptly.");
-            if cap == CapabilityLevel::Orchestrator && coordinator {
+            if planning {
+                words.say(" Ask the person to turn off Plan first when they want changes.");
+            } else if cap == CapabilityLevel::Orchestrator && coordinator {
                 if db.from_afar {
-                    words.say(" Tell the person to start a new chat there and choose a project.");
+                    words.say(" Ask the person to choose a project in this conversation to request edits with approval.");
                 } else {
                     words.say(" Choose a folder in the message box (and turn off Plan first if it is on) to request edits with approval.");
                 }
@@ -4845,7 +4858,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     }
     extra_tools.push(Box::new(UpdateTodoTool::new()));
     let suggested = crate::agent_spaces::suggestions::Pending::default();
-    let reviewable = db.direct_chat && !project.as_ref().is_some_and(|p| p.sandbox_enabled) && crate::memory::memory_owner(cfg, actor);
+    let reviewable = can_set_up;
     let note_guard = eva_actions::NoteGuard {
         drafts: reviewable.then(|| suggested.clone()),
         ..eva_actions::NoteGuard::for_agent(db)
@@ -4862,7 +4875,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         dot_id,
         thread_id,
         actor,
-        cap,
+        tool_cap,
         user_text,
         &core_memory_yaml,
         Arc::clone(&notices_shared),
@@ -4879,7 +4892,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     } else if let Some(turn) = extras.desktop {
         extra_tools = vec![turn.tool(db, user_text, cancel_arc.clone(), lane_read_only.clone())?];
     }else if db.direct_chat && !project.as_ref().is_some_and(|p|p.sandbox_enabled){
-        if crate::memory::memory_owner(cfg,actor){
+        if can_set_up {
             extra_tools.extend(suggested.tools(db, learning != Learning::Off, keeps_skills));
             extra_tools.extend(suggested.setup(cfg, db, dot_id, thread_id, setups_read));
             extra_tools.push(Box::new(setup_actions::SetupActionTool {
@@ -4902,15 +4915,17 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
             }));
             extra_tools.push(Box::new(crate::connect_card::ConnectApp::new(db, &notices_shared, said)
                 .with_apps(plugin_session.as_ref().map(|s| s.ready()).unwrap_or_default())));
-            let folder_ctx = approval_ctx.clone();
-            extra_tools.push(Box::new(crate::open_folder::OpenFolder {
-                db: db.clone(), cfg: cfg.clone(), dot: dot_id.to_owned(), thread: thread_id.to_owned(),
-                actor: actor.to_owned(), home: crate::projects::Home::current(), lane: Arc::clone(&answering),
-                notices: Arc::clone(&notices_shared), outside: Arc::clone(&outside_content),
-                chat_mode: Some(Arc::new(move || folder_ctx.folder_mode())),
-                work_sessions: extras.work_sessions.clone(),
-                runtime: tokio::runtime::Handle::try_current().ok(),
-            }));
+            if offer_folder {
+                let folder_ctx = approval_ctx.clone();
+                extra_tools.push(Box::new(crate::open_folder::OpenFolder {
+                    db: db.clone(), cfg: cfg.clone(), dot: dot_id.to_owned(), thread: thread_id.to_owned(),
+                    actor: actor.to_owned(), home: crate::projects::Home::current(), lane: Arc::clone(&answering),
+                    notices: Arc::clone(&notices_shared), outside: Arc::clone(&outside_content),
+                    chat_mode: Some(Arc::new(move || folder_ctx.folder_mode())),
+                    work_sessions: extras.work_sessions.clone(),
+                    runtime: tokio::runtime::Handle::try_current().ok(),
+                }));
+            }
             extra_tools.extend(crate::other_evas::tools::offer_in_chat(crate::other_evas::tools::Place {
                 db: db.clone(), actor: actor.to_owned(), access: other_computers,
                 origin: crate::other_evas::tools::Origin::Chat { agent: dot_id.to_owned(), thread: thread_id.to_owned() },
@@ -4963,7 +4978,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     }
     extra_tools.extend(model_tool);
     let mut extra_skills = crate::market::available_skills(
-        cfg, db, dot_id, cap, &ws_path, scope.map(|s| s.skills.as_slice()), db.agent.as_ref(),
+        cfg, db, dot_id, tool_cap, &ws_path, scope.map(|s| s.skills.as_slice()), db.agent.as_ref(),
         project.as_ref().map(|p| p.id.as_str()), false,
     );
     if reviewable {
@@ -5071,7 +5086,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                         *now = lane;
                     }
                     current_model = Some(model.clone());
-                    lane_ro_worker.store(*read_only, Ordering::Relaxed);
+                    lane_ro_worker.store(planning || *read_only, Ordering::Relaxed);
                     crate::second_look::answers(cfg, db, &format!("{dot_id}/{thread_id}"), lane_now.as_ref());
                     // In Smart, tell once when no judge that passed is looking.
                     if project_work && matches!(access, Access::Usual | Access::Smart) && !std::mem::replace(&mut told_mode, true) {
@@ -8540,6 +8555,7 @@ pub(crate) mod tests {
         assert_eq!(reqs.len(), 7, "{:?}", workers.borrow());
         assert_eq!(workers.into_inner(), ["Worker 1 started", "Worker 1 finished", "Worker 2 started", "Worker 2 finished"]);
         let tools = tool_names_in_request(&reqs[0]);
+        assert!(!tools.contains("open_folder"), "project tasks stay in the same conversation");
         for name in ["task", "read_file", "write_file"] {
             assert!(tools.contains(name), "{name}");
         }

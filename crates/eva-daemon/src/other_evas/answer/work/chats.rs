@@ -81,12 +81,15 @@ pub(super) async fn answer(here: &Here, actor: &str, ask: Work) -> Result<Done, 
             crate::local::menu::peer::menu(app(here)?, &agent, thread.as_ref())
         }).await.map(Done::Models),
         Work::ChatsList { seen, wait } => list(here, seen, wait).await.map(Done::Chats),
-        Work::ChatRead { agent, id, before: Some(before), .. } => {
-            aside(here, move |here| earlier(here, &agent, &id, before)).await.map(Done::News)
+        Work::ChatRead { agent, id, before: Some(before), with_project, .. } => {
+            aside(here, move |here| earlier(here, &agent, &id, before, with_project)).await.map(Done::News)
         }
-        Work::ChatRead { agent, id, after, wait, seen, .. } => read(here, agent, id, after, wait, seen).await.map(Done::News),
+        Work::ChatRead { agent, id, after, wait, seen, with_project, .. } => read(here, agent, id, after, wait, seen, with_project).await.map(Done::News),
         Work::ChatPlaces { agent, model } => aside(here, move |here| places(here, &agent, model.as_deref())).await.map(Done::ChatPlaces),
-        Work::ChatSay { ticket, agent, id, text, project, model } => say(here, actor, &ticket, agent, id, text, project, model).await.map(Done::Started),
+        Work::ChatAttach { agent, id, project, after } if actor == ACTOR => {
+            aside(here, move |here| attach(here, &agent, &id, &project, after)).await.map(|()| Done::Ok(Empty {}))
+        }
+        ask @ Work::ChatSay { .. } => say(here, actor, ask).await.map(Done::Started),
         Work::ChatAnswer { agent, id, request, answer } => reply(here, actor, agent, id, request, answer).await.map(|()| Done::Ok(Empty {})),
         Work::ChatStop { agent, id } => stop(here, agent, id).await.map(|()| Done::Ok(Empty {})),
         _ => Err(No::Failed),
@@ -286,10 +289,10 @@ fn chats(
     Ok(rows)
 }
 
-async fn read(here: &Here, agent: String, id: String, after: u64, wait: u32, seen: Option<String>) -> Result<News, No> {
+async fn read(here: &Here, agent: String, id: String, after: u64, wait: u32, seen: Option<String>, with_project: bool) -> Result<News, No> {
     let begun = Instant::now();
     let (dot, thread) = (agent.clone(), id.clone());
-    let first = aside(here, move |here| look(here, &dot, &thread, after)).await?;
+    let first = aside(here, move |here| look(here, &dot, &thread, after, with_project)).await?;
     let wait = if first.state == State::Idle { wait } else { wait.min(WORKING) };
     let until = begun + Duration::from_secs(wait.into());
     // What the reader was told last can be over since then.
@@ -306,7 +309,7 @@ async fn read(here: &Here, agent: String, id: String, after: u64, wait: u32, see
             continue;
         }
         let (dot, thread) = (agent.clone(), id.clone());
-        let found = aside(here, move |here| look(here, &dot, &thread, after)).await?;
+        let found = aside(here, move |here| look(here, &dot, &thread, after, with_project)).await?;
         if over || found != first {
             return Ok(found);
         }
@@ -325,9 +328,19 @@ fn chat(here: &Here, agent: &str, id: &str) -> Result<crate::db::ChatThread, No>
     Ok(chat)
 }
 
-fn look(here: &Here, agent: &str, id: &str, after: u64) -> Result<News, No> {
+fn look(here: &Here, agent: &str, id: &str, after: u64, with_project: bool) -> Result<News, No> {
     let st = app(here)?;
-    chat(here, agent, id)?;
+    let thread = chat(here, agent, id)?;
+    let plan = with_project && chat_route::previous_model(st, agent, Some(&thread))
+        .is_some_and(|(engine, _, _)| engine == "harness");
+    let project = with_project.then(|| thread.project_id.unwrap_or_default());
+    let changes = match project.as_deref() {
+        Some(key) if plan && !key.is_empty() => matches!(
+            chat_route::afar_edits(&here.db, crate::config::ChatEngine::Harness, agent, key).map_err(failed)?,
+            chat_route::AfarEdits::ProjectTools | chat_route::AfarEdits::WorktreeWrite
+        ),
+        _ => false,
+    };
     let clean = |text: &str| here.db.secrets_vault.scrub_output(text);
     // Before the messages: an answer that is saved in between comes with the next question.
     let running = activity::running_threads(agent).contains(id);
@@ -372,14 +385,27 @@ fn look(here: &Here, agent: &str, id: &str, after: u64) -> Result<News, No> {
     let start = now.char_indices().rev().nth(MAX_EVENT - 1).map_or(0, |(at, _)| at);
     let now = now[start..].to_string();
     let conn = here.db.open_conn().map_err(failed)?;
+    // Edit and regenerate replace a suffix with higher IDs. A client whose
+    // last message disappeared must reload instead of appending to that suffix.
+    if after > 0 && number > after {
+        let exists = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE dot_id=?1 AND thread_id=?2 AND id=?3 AND sender IN ('user','assistant'))",
+            rusqlite::params![agent, id, after as i64], |r| r.get::<_, bool>(0),
+        ).map_err(failed)?;
+        if !exists {
+            number = 0;
+            events.clear();
+            more = true;
+        }
+    }
     let model = "SELECT model_used FROM messages WHERE dot_id=?1 AND thread_id=?2 AND sender='assistant' ORDER BY id DESC LIMIT 1";
     let model: Option<String> = conn.query_row(model, [agent, id], |r| r.get(0)).optional().map_err(failed)?;
     // The name of an answer that no model gave.
     let model = model.filter(|name| name != "offline-router").unwrap_or_default();
     let earlier = after == 0 && all.first().is_some_and(|first| older(&conn, agent, id, first.id).unwrap_or(false));
     let mut hash = DefaultHasher::new();
-    (serde_json::to_string(&(state, &waiting)).map_err(failed)?, &now).hash(&mut hash);
-    Ok(News { state, events, waiting, number, more, now, mark: format!("{:016x}", hash.finish()), model, earlier })
+    (serde_json::to_string(&(state, &waiting)).map_err(failed)?, &now, &project, plan, changes).hash(&mut hash);
+    Ok(News { state, events, waiting, number, more, now, mark: format!("{:016x}", hash.finish()), model, earlier, project, plan, changes })
 }
 
 /// Whether the chat has a message before this one.
@@ -389,8 +415,9 @@ fn older(conn: &Connection, agent: &str, id: &str, before: i64) -> rusqlite::Res
 }
 
 /// The messages before this number, as many of the last ones as fit into one answer.
-fn earlier(here: &Here, agent: &str, id: &str, before: u64) -> Result<News, No> {
-    chat(here, agent, id)?;
+fn earlier(here: &Here, agent: &str, id: &str, before: u64, with_project: bool) -> Result<News, No> {
+    let thread = chat(here, agent, id)?;
+    let project = with_project.then(|| thread.project_id.unwrap_or_default());
     let clean = |text: &str| here.db.secrets_vault.scrub_output(text);
     let all = here.db.messages_before(agent, id, FIRST, before.min(i64::MAX as u64) as i64, true).map_err(failed)?;
     let (mut events, mut length, mut first) = (Vec::new(), 0, before as i64);
@@ -405,7 +432,10 @@ fn earlier(here: &Here, agent: &str, id: &str, before: u64) -> Result<News, No> 
     }
     let conn = here.db.open_conn().map_err(failed)?;
     let earlier = older(&conn, agent, id, first).map_err(failed)?;
-    Ok(News { state: State::Idle, events, waiting: Vec::new(), number: before, more: false, now: String::new(), mark: String::new(), model: String::new(), earlier })
+    Ok(News {
+        state: State::Idle, events, waiting: Vec::new(), number: before, more: false, now: String::new(),
+        mark: String::new(), model: String::new(), earlier, project, plan: false, changes: false,
+    })
 }
 
 /// Why a question has no answer.
@@ -557,17 +587,47 @@ fn places(here: &Here, agent: &str, model: Option<&str>) -> Result<ChatPlaces, N
     Ok(ChatPlaces { places, usual })
 }
 
+/// Only an idle, visible chat without a project can gain one from another computer.
+/// Check the visible message number and folder under the same lock as the move.
+fn attach(here: &Here, agent: &str, id: &str, project: &str, after: u64) -> Result<(), No> {
+    let st = app(here)?;
+    let mut db = here.db.open_conn().map_err(failed)?;
+    let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
+    let (attached, folder, last, running): (bool, String, i64, bool) = conn.query_row(
+        "SELECT t.project_id IS NOT NULL, p.folder,
+                (SELECT COALESCE(MAX(id), 0) FROM messages WHERE dot_id=t.dot_id AND thread_id=t.id AND sender IN ('user','assistant')),
+                EXISTS(SELECT 1 FROM messages WHERE dot_id=t.dot_id AND thread_id=t.id AND sender='user' AND turn_outcome='running')
+           FROM threads t JOIN dots d ON d.id=t.dot_id JOIN projects p ON p.id=?3
+           LEFT JOIN agent_settings a ON a.dot_id=t.dot_id
+          WHERE t.id=?2 AND t.dot_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL
+            AND d.enabled=1 AND COALESCE(a.archived, 0)=0 AND p.shown=1",
+        [agent, id, project],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional().map_err(failed)?.ok_or(No::Gone)?;
+    if attached || last <= 0 || last as u64 != after || running || activity::running_threads(agent).contains(id) {
+        return Err(No::Busy);
+    }
+    let (_, pending) = EvaDb::pending_approval_summary_in(&conn).map_err(failed)?;
+    if pending.iter().any(|t| t["dot_id"] == agent && t["thread_id"] == id)
+        || !st.questions.list_pending(Some(agent), Some(id)).is_empty()
+    {
+        return Err(No::Busy);
+    }
+    let path = Path::new(&folder);
+    if !path.is_dir() || !projects::is_canonical_folder(path) {
+        return Err(No::NoFolder);
+    }
+    projects::set_thread_project_in(&conn, id, Some(project)).map_err(failed)?;
+    // Drop the previous model session before a new turn can claim the new folder.
+    // The conversation itself stays in the database with the same id.
+    crate::chat_history::forget_sessions(&here.db.data_dir(), agent, id);
+    conn.commit().map_err(failed)
+}
+
 /// Write into a chat. Without an explicit selection it keeps its last route.
-async fn say(
-    here: &Here,
-    actor: &str,
-    ticket: &str,
-    agent: String,
-    id: Option<String>,
-    text: String,
-    project: Option<String>,
-    model: Option<eva_machines::other_eva::work::models::Choice>,
-) -> Result<Started, No> {
+async fn say(here: &Here, actor: &str, ask: Work) -> Result<Started, No> {
+    let Work::ChatSay { ticket, agent, id, text, project, seen_project, seen_after, plan, model } = ask else { return Err(No::Failed) };
+    let ticket = ticket.as_str();
     let st = app(here)?;
     tickets::once(here, ticket, actor, false, async {
         let (dot, is_new, by) = (agent.clone(), id.is_none(), actor.to_owned());
@@ -578,10 +638,13 @@ async fn say(
                 Some(id) => chat(here, &dot, &id)?,
                 None => new(here, &dot, project.as_deref())?,
             };
+            if seen_project.as_deref().is_some_and(|seen| seen != chat.project_id.as_deref().unwrap_or_default()) {
+                return Err(No::Busy);
+            }
             let last = here.db.last_message(&dot, &chat.id, false).map_err(failed)?;
-            if let Some(after) = reviewed {
+            if let Some(after) = seen_after.or(reviewed) {
                 let visible = here.db.last_message(&dot, &chat.id, true).map_err(failed)?;
-                if after != visible as u64 || visible > last {
+                if after != visible as u64 || visible > last || reviewed.is_some_and(|n| n != after) {
                     return Err(No::Busy);
                 }
             }
@@ -597,6 +660,7 @@ async fn say(
                 chat_route::NotAgain::Apps => No::Review,
                 chat_route::NotAgain::Cannot => No::NoAnswerer,
             })?;
+            let chosen = if plan { chosen.planning().ok_or(No::NoModel)? } else { chosen };
             let sent = crate::SentHere { dot: agent.clone(), thread: chat.id.clone(), actor: actor.into(), text, last, chosen };
             crate::take_message(st, db, sent).await.map_err(|why| match why.as_str() {
                 CHAT_BUSY | CHAT_CHANGED => No::Busy,

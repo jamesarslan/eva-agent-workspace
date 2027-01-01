@@ -52,6 +52,37 @@ fn host(confirm_history: bool) -> Route {
 }
 
 #[test]
+fn plan_is_only_for_native_and_preserves_the_folder_without_edit_access() {
+    let turn = |engine| {
+        let mut route = host(false);
+        route.expected_project_id = Some("demo".into());
+        route.project_tools = true;
+        Again { explicit: false, route, engine, mode: "build", model: None }
+    };
+    assert!(turn(ChatEngine::Codex).planning().is_none());
+    let read = turn(ChatEngine::Harness).planning().unwrap();
+    assert_eq!(read.mode, "plan");
+    assert_eq!(read.route.folder(), Some("demo"));
+    assert_eq!(read.route.editing_project(), None);
+}
+
+#[test]
+fn a_turn_without_plugins_cannot_enter_a_project_attached_after_review() {
+    let f = Fixture::new();
+    let dir = f.root.join("workspace");
+    std::fs::create_dir_all(&dir).unwrap();
+    let crate::projects::AddOutcome::Added(p) = crate::projects::add_project(&f.db, &dir, Some("Demo")).unwrap()
+        else { panic!("no project") };
+    let thread = f.db.create_thread_in_project("eva", "Project task", None).unwrap();
+    let mut route = host(false);
+    route.expected_project_id = Some(String::new());
+    crate::projects::set_thread_project(&f.db, &thread.id, Some(&p.id)).unwrap();
+    let claim = f.db.claim_turn("eva", &thread.id, "t", "Build", Some(0), ChatEngine::Harness, Some(&route));
+    assert_eq!(claim.err().as_deref(), Some(CHAT_CHANGED));
+    assert!(f.db.list_messages_for_thread("eva", &thread.id, 10).unwrap().is_empty());
+}
+
+#[test]
 fn editable_project_turn_is_pinned_before_saving_and_locks_moves_until_finished() {
     let f = Fixture::new();
     let dir = f.root.join("workspace");

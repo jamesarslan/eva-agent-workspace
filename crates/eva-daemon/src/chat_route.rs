@@ -246,6 +246,18 @@ pub(crate) struct Again {
     pub(crate) model: Option<String>,
 }
 
+impl Again {
+    /// Restrict this reply without changing the saved route or granting project edits.
+    pub(crate) fn planning(mut self) -> Option<Self> {
+        if self.engine != ChatEngine::Harness {
+            return None;
+        }
+        self.route.project_tools = false;
+        self.mode = "plan";
+        Some(self)
+    }
+}
+
 /// As its last question: the same program, account, model and limit of the apps. A new chat takes
 /// what its agent has.
 pub(crate) async fn again(
@@ -635,6 +647,20 @@ pub(crate) fn history(
         {
             return Err(CHAT_CHANGED.into());
         }
+    } else if let Some(expected) = route.and_then(Route::folder) {
+        // A project may have been attached since a writer saw this chat, even
+        // when there were no plugins to review and no new messages yet.
+        let matches = if thread.is_empty() {
+            expected.is_empty()
+        } else {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?2 AND dot_id=?1 AND COALESCE(project_id,'')=?3)",
+                params![dot, thread, expected], |r| r.get::<_, bool>(0),
+            ).map_err(|e| e.to_string())?
+        };
+        if !matches {
+            return Err(CHAT_CHANGED.into());
+        }
     }
     let key = params![dot, thread];
     let last: Option<(Option<String>, Option<String>, Option<String>)> = c
@@ -667,21 +693,10 @@ pub(crate) fn history(
     let mut native = None;
     let plugins = match route.and_then(|r| r.plugins.as_ref()) {
         Some(ChatPlugins::Accounts(ids) | ChatPlugins::Native(NativeScope { accounts: ids, .. })) => {
-            // Moving a chat does not change its latest message ID. Check the
-            // reviewed folder under the same lock as the claim and any move.
-            let expected = route.and_then(|r| r.expected_project_id.as_deref());
-            if expected.is_some() || (!ids.is_empty() && matches!(engine, ChatEngine::Codex | ChatEngine::Claude)) {
-                let matches = if thread.is_empty() {
-                    expected.unwrap_or_default().is_empty()
-                } else {
-                    c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?2 AND dot_id=?1 AND COALESCE(project_id,'')=?3)",
-                        params![dot, thread, expected], |r| r.get::<_, bool>(0),
-                    ).map_err(|e| e.to_string())?
-                };
-                if !matches {
-                    return Err(CHAT_CHANGED.into());
-                }
+            if !ids.is_empty() && matches!(engine, ChatEngine::Codex | ChatEngine::Claude)
+                && !thread.is_empty() && route.and_then(Route::folder).is_none()
+            {
+                return Err(CHAT_CHANGED.into());
             }
             let mut ids = ids.clone();
             ids.sort();

@@ -53,6 +53,10 @@
     if (body.do === "work_options") return Response.json({ projects: [{ id: "p1", name: "demo-repo", folder: "~/demo-repo", sandbox: false }, { id: "p2", name: "demo-repo", folder: "~/old/demo-repo", sandbox: true }],
       folders: ["demo-repo", "notes"], programs: [{ id: "eva", name: "Eva Native" }, { id: "claude", name: "Claude Code" }], presets: [{ program: "eva", name: "Local model" }], no_sandbox: noSandbox });
     if (body.do === "chat_places") return Response.json(placesFor[body.agent] || { places: [], usual: "" });
+    if (body.do === "chat_attach") {
+      push({ project: body.project });
+      return Response.json({});
+    }
     if (body.do === "session_history") return Response.json(body.before
       ? { turns: [{ number: 0, who: "user", text: "The very first words", at: null }], more: false }
       : { turns: [{ number: 1, who: "user", text: "Plan the trip", at: null }, { number: 2, who: "tool", text: "Read notes.md", at: null }, { number: 3, who: "assistant", text: "By **train**.", at: null }], more: true });
@@ -66,7 +70,8 @@
       // An in-flight read must also fail while the computer is away.
       if (body.do === "chat_read" && eva.problem?.code === "not_reachable") return unreachable();
       told = there;
-      return Response.json({ state: there.state, events: there.events.filter((e) => e.number > body.after), waiting: there.waiting, now: there.now, number: last(), more: false });
+      return Response.json({ state: there.state, events: there.events.filter((e) => e.number > body.after), waiting: there.waiting, now: there.now, number: last(), more: false,
+        ...(body.with_project ? { project: there.project || "", plan: true, changes: Boolean(there.project) } : {}) });
     }
     if (body.do === "session_stop") push({ state: "ended" });
     return Response.json(body.do.endsWith("_say") ? { number: last() } : {});
@@ -229,8 +234,13 @@
   check(sent("session_history")[1].before === 1 && !button("Show earlier"), "from the right place");
 
   // A new chat on 0.27.0 (no chat_place): says the other Eva chooses, sends no chat_places and no project field.
-  location.hash = "#/there/demo%40192.0.2.10";
-  if (!await until(() => $(".there-kinds", pane()), "the form")) return problems;
+  if (innerWidth <= 860 && document.body.dataset.rail !== "over") $("#chat-threads-btn").click();
+  check($("#new-chat-computer")?.checkVisibility() && $("#nav-new").title === "New chat on gpu-box", "the sidebar names the paired computer");
+  $("#nav-new").click();
+  if (!await until(() => $(".there-session-option", pane()), "the form")) return problems;
+  check(location.hash === "#/there/demo%40192.0.2.10", "new chat stays on the paired computer");
+  check(!$(".there-kinds", pane()) && !sent("chat_read").some(req => "with_project" in req) && !sent("chat_say").some(req => "seen_project" in req || "seen_after" in req),
+    "no mode switch and no project fields on older peers");
   check($(".chat-empty-title", pane()).textContent === "What should happen on gpu-box?", "it names the computer");
   check(pane().textContent.includes("The Eva on gpu-box chooses the folder itself. Update it to choose here."), "0.27.0 notice");
   check(sent("chat_places").length === 0, "no chat_places sent to 0.27.0");
@@ -257,38 +267,100 @@
   if (!await until(() => $('select[aria-label="Project"]', pane()), "places loaded")) return problems;
   const projSelect = () => $('select[aria-label="Project"]', pane());
   check(projSelect().value === "p1" && projSelect().selectedOptions[0].textContent === "demo-repo (~/demo-repo)", "usual project preselected with folder");
-  check(pane().textContent.includes("It can change files there after your yes.") && !go().disabled, "editable status and Send ready");
+  check($(".there-access", pane())?.textContent.trim() === "Ask before edits" && !$("#there-access") && !go().disabled, "editable status without unsupported options and Send ready");
   pick("Project", "");
-  check(pane().textContent.includes("Without a project it can read and answer, but change no files."), "no project status");
+  check($(".there-access", pane())?.textContent.trim() === "Read-only", "no project status");
   pick("Project", "p2");
-  check(pane().textContent.includes("works only in the sandbox"), "sandbox status");
+  check($(".there-access", pane())?.textContent.trim() === "Read-only outside the sandbox", "sandbox status");
   // Leave and come back with p2 gone: falls back visibly to usual p1.
   placesFor.eva = { places: [{ id: "p1", name: "demo-repo", folder: "~/demo-repo", changes: true }], usual: "p1" };
   location.hash = "#/";
   await until(() => !pane(), "left new chat");
-  location.hash = "#/there/demo%40192.0.2.10";
+  if (innerWidth <= 860 && document.body.dataset.rail !== "over") $("#chat-threads-btn").click();
+  if (!await until(() => $("#new-chat-computer")?.checkVisibility(), "computer selector from local chat")) return problems;
+  $("#new-chat-computer").click();
+  const chooser = $('dialog[aria-label="New chat on…"]');
+  if (!await until(() => button("gpu-box", chooser)?.checkVisibility(), "paired computer in new chat selector")) return problems;
+  button("gpu-box", chooser).click();
   if (!await until(() => projSelect()?.value === "p1" && pane().textContent.includes("no longer on gpu-box"), "missing draft project falls back visibly")) return problems;
   // Agent that only looks from another computer says so.
   pick("Agent", "scout");
-  if (!await until(() => pane().textContent.includes("only looks when written to from another computer"), "only_looks status")) return problems;
+  if (!await until(() => pane().textContent.includes("Read-only from another computer"), "only_looks status")) return problems;
   pick("Agent", "eva");
   if (!await until(() => projSelect()?.value === "p1", "back to eva")) return problems;
   write("Start with project");
   go().click();
   await until(() => location.hash === "#/there/demo%40192.0.2.10/chat/c9/eva" && $(".there-log", pane()), "chat started with project");
-  check(sent("chat_say").at(-1).project === "p1", "chosen project sent: " + JSON.stringify(sent("chat_say").at(-1)));
+  check(sent("chat_say").at(-1).project === "p1" && !("plan" in sent("chat_say").at(-1)), "chosen project sent: " + JSON.stringify(sent("chat_say").at(-1)));
+
+  // Give an existing conversation a project on the other computer. A change from another
+  // device closes the pending selection. A draft belongs to this chat all the way through.
+  card({ overview: { ...overview, can: ["look", "work", "chat", "chat_place", "chat_attach"] } });
+  there = { state: "idle", project: "", events: [event(1, "person", "Plan a change."), event(2, "answer", "Let's start with notes.")], waiting: [], now: "" };
+  const sameChat = "#/there/demo%40192.0.2.10/chat/c10/eva";
+  location.hash = sameChat;
+  if (!await until(() => shown("Choose project"), "add a project to this chat")) return problems;
+  write("Update the notes.");
+  button("Choose project").click();
+  if (!await until(() => shown("Use project"), "pick a project")) return problems;
+  check(go().disabled && button("Use project").disabled && projSelect().value === "", "no implicit folder or send during selection");
+  pick("Project", "p1");
+  check(!button("Use project").disabled && !sent("chat_attach").length, "picking alone changes nothing");
+  button("Cancel").click();
+  check(shown("Choose project") && !go().disabled && !sent("chat_attach").length, "cancel preserves the draft");
+  button("Choose project").click();
+  if (!await until(() => shown("Use project"), "review the choice again")) return problems;
+  pick("Project", "p1");
+  push({ events: [event(3, "person", "Keep the title.")] });
+  if (!await until(() => shown("Choose project") && log().textContent.includes("Keep the title."), "review again when the conversation changes")) return problems;
+  button("Choose project").click();
+  if (!await until(() => shown("Use project"), "choose after new messages")) return problems;
+  pick("Project", "p1");
+  button("Use project").click();
+  if (!await until(() => $(".there-project", pane())?.textContent === "demo-repo" && !go().disabled, "the project is attached")) return problems;
+  const attach = sent("chat_attach").at(-1);
+  check(sent("chat_attach").length === 1 && attach.agent === "eva" && attach.id === "c10" && attach.after === 3 && attach.project === "p1", "attach to this chat at the reviewed turn");
+  check(!shown("Choose project") && box().value === "Update the notes." && log().children.length === 3 && log().textContent.includes("Let's start with notes."),
+    "the draft and history remain in this conversation");
+  check(document.documentElement.scrollWidth <= innerWidth + 1, "the chat with a project fits");
+  const mode = id => {
+    $("#there-access").click();
+    check($$("#there-access-card [data-entry]").map(node => node.dataset.entry).join() === "usual,plan", "only approved edits and a read-only plan");
+    $('#there-access-card [data-entry="' + id + '"]').click();
+  };
+  check(words($("#there-access")) === "Ask before edits", "project changes require approval by default");
+  mode("plan");
+  check(words($("#there-access")) === "Plan first", "plan in the same composer");
+  go().click();
+  await until(() => box().value === "", "send to the same conversation");
+  const continued = sent("chat_say").at(-1);
+  check(continued.id === "c10" && continued.plan === true && continued.seen_project === "p1" && continued.seen_after === 3 && !("project" in continued) && location.hash === sameChat && !sent("session_start").length,
+    "same chat after choosing a project, without a second session");
+  check(words($("#there-access")) === "Ask before edits", "a plan is for one message");
+  push({ events: [event(4, "person", continued.text), event(5, "answer", "First review notes.")] });
+  if (!await until(() => log().textContent.includes("First review notes."), "plan reply")) return problems;
+  mode("plan");
+  mode("usual");
+  write("Now do it.");
+  go().click();
+  await until(() => box().value === "", "ask for changes in the same chat");
+  const edit = sent("chat_say").at(-1);
+  check(edit.id === "c10" && edit.seen_after === 5 && !("plan" in edit) && edit.text === "Now do it.", "default after turning Plan first off");
 
   // A new Work session in a project.
-  location.hash = "#/there/demo%40192.0.2.10";
-  if (!await until(() => $(".there-kinds", pane()), "the form again")) return problems;
-  button("Work session").click();
+  if (innerWidth <= 860 && document.body.dataset.rail !== "over") $("#chat-threads-btn").click();
+  $("#nav-new").click();
+  if (!await until(() => $(".there-session-option", pane()), "the form again")) return problems;
+  check(location.hash === "#/there/demo%40192.0.2.10" && $(".there-title", pane()).textContent === "New chat", "a fresh chat stays on the project computer");
+  button("Separate Work session").click();
   if (!await until(() => $('select[aria-label="Project"]', pane()), "the projects there")) return problems;
   check($$('select[aria-label="Project"] option', pane()).map((one) => one.textContent).join() === "demo-repo (~/demo-repo),demo-repo (~/old/demo-repo),Another folder", "equal names have their folders");
   write("Repair <b>the</b> check");
   pick("Project", "p2");
   check(go().disabled && pane().textContent.includes("No agent can work in this project"), "why nobody can work there is said before the start");
   pick("Project", "p1");
-  check(!pane().textContent.includes("sandbox") && box().value === "Repair <b>the</b> check", "and not about another project");
+  check(!$(".there-choices .studio-note", pane()) && box().value === "Repair <b>the</b> check" && shown("Back to chat")
+    && pane().textContent.includes("Starts a separate history for a terminal agent or sandbox."), "another project has no warning and explains its separate session");
   fail = "session_start";
   go().click();
   await until(() => pane().textContent.includes("It may have been done all the same."), "a broken connection is told");
@@ -301,7 +373,7 @@
   // An older Eva has sessions and no chats. A still older one can do nothing here.
   card({ overview: { ...overview, can: ["look", "work"] }, chats: null });
   location.hash = "#/there/demo%40192.0.2.10";
-  await until(() => $('select[aria-label="Project"]', pane()) && !$(".there-kinds", pane()), "only a project");
+  await until(() => $('select[aria-label="Project"]', pane()) && !$(".there-session-option", pane()), "only a project");
   there = { state: "needs_you", events: [event(1, "person", "Run the check")], waiting: [], now: "" };
   if (!await open("#/there/demo%40192.0.2.10/session/ws_3", "a session of an older Eva")) return problems;
   const looked = sent("refresh").length;

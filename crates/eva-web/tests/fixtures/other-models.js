@@ -76,7 +76,7 @@
     location.hash = desk;
     await wait(picker, "Chat without Work has models");
     release();
-    check(!$(".there-kinds"), "no Work on a Chat-only peer");
+    check(!$(".there-session-option"), "no Work on a Chat-only peer");
     const before = local.length;
     write("Hello.");
     const deskGroups = ["desk", "Account on desk"];
@@ -96,9 +96,9 @@
     const later = sent[1].body;
     check(later.id === "c1" && later.model.reviewed === 7 && later.model.key === second, "existing chat and reviewed history");
     location.hash = studio;
-    await wait(() => $(".there-kinds"), "both choices");
+    await wait(() => $(".there-session-option"), "both choices");
     old = true;
-    $(".there-kinds button:last-child").click();
+    $(".there-session-option").click();
     await wait(() => picker() && $('select[aria-label="Project"]'), "Work model list");
     menu();
     check($("#there-model-menu").textContent.includes("No models are available on studio."), "empty list names the peer");
@@ -124,8 +124,8 @@
     check(!sent[2].desk && started.do === "session_start" && started.preset === null && started.model.effort === "high" && started.model.key === key, "Work uses its own list");
     await wait(() => location.hash.endsWith("/session/ws_1") && $(".there-log"), "the launched session opens");
     location.hash = studio;
-    await wait(() => $(".there-kinds"), "another task");
-    $(".there-kinds button:last-child").click();
+    await wait(() => $(".there-session-option"), "another task");
+    $(".there-session-option").click();
     const agent = '.there-choices select[aria-label="Agent"]';
     await wait(() => $(agent), "programs for the remote project");
     check($(agent).closest("label")?.innerText.includes("Agent"), "unlabelled agent selector");

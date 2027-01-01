@@ -541,15 +541,21 @@ pub fn set_thread_project(db: &EvaDb, thread_id: &str, project_id: Option<&str>)
     let mut db_conn = db.open_conn()?;
     let conn = db_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    set_thread_project_in(&conn, thread_id, project_id)?;
+    conn.commit().map_err(|e| e.to_string())
+}
+
+/// Keep checks on the caller's view of the chat and the move under the same write lock.
+pub(crate) fn set_thread_project_in(conn: &rusqlite::Transaction<'_>, thread_id: &str, project_id: Option<&str>) -> Result<(), String> {
     let moved = conn.execute("UPDATE threads SET project_id = ?1, plugin_reset_through = (SELECT MAX(id) FROM messages)
                   WHERE id = ?2 AND project_id IS NOT ?1", params![project_id, thread_id])
         .map_err(|e| e.to_string())?;
     if moved > 0 {
         // A conflict rolls back the move as well. Saving the same folder keeps its approvals.
-        reset_chat_access(&conn, Some(thread_id), None)?;
-        crate::asking_off::ask_again_in_thread(&conn, thread_id)?;
+        reset_chat_access(conn, Some(thread_id), None)?;
+        crate::asking_off::ask_again_in_thread(conn, thread_id)?;
     }
-    conn.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Clean a chat title: trimmed, one line, at most 80 characters. `None` when nothing is left.

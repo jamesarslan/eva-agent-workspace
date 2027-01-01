@@ -19,9 +19,9 @@ pub(in crate::other_evas) use tickets::{init_schema, Turns};
 /// What of [`Work`] this Eva does. Sessions and commands need the socket of this computer, which
 /// Windows does not have.
 pub(in crate::other_evas) const CAN: &[&str] = if cfg!(unix) {
-    &[work::CAN, work::CAN_RUN, work::CAN_WHOLE, work::CAN_CHAT, work::CAN_CHAT_PLACE, work::CAN_MODELS]
+    &[work::CAN, work::CAN_RUN, work::CAN_WHOLE, work::CAN_CHAT, work::CAN_CHAT_PLACE, work::CAN_MODELS, work::CAN_CHAT_ATTACH]
 } else {
-    &[work::CAN_CHAT, work::CAN_CHAT_PLACE, work::CAN_MODELS]
+    &[work::CAN_CHAT, work::CAN_CHAT_PLACE, work::CAN_MODELS, work::CAN_CHAT_ATTACH]
 };
 
 /// `actor` is [`ACTOR`](super::ACTOR) for another Eva. Only then does it count what the owner allowed
