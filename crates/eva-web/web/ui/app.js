@@ -2528,7 +2528,24 @@ function openRow(row, messageId) {
 // What the list in the side bar can do on this page.
 const listHost = {
   agent: (id) => state.dots.find((d) => d.id === id),
-  dots: () => state.dots.map((d) => d.id + " " + d.name),
+  dots: () => state.dots.map(d => {
+    const prefs = state.agentSettings[d.id];
+    return [d.id, d.name, d.enabled, prefs?.revision, prefs?.archived, prefs?.options?.pinned];
+  }),
+  bots: () => state.dots.filter(d => d.enabled && !state.agentSettings[d.id]?.archived)
+    .map(dot => ({ dot, prefs: state.agentSettings[dot.id],
+      active: state.route.name === "chat" && !isThere() && !state.chatLinkFailed && state.chatDotId === dot.id })),
+  openBot: (id, { last, draft, fresh = false }) => {
+    const bot = listHost.bots().find(b => b.dot.id === id);
+    if (!bot || state.needsSignIn) return;
+    if (state.chatCreatingThread || movingChat()) return flash("Wait for the chat to finish opening or moving.");
+    railDone();
+    if (!fresh && bot.active) return $("chat-input")?.focus();
+    state.firstStepsChecked = true;
+    if (!fresh && draft) return openNewChat(draft.project, id);
+    if (!fresh && last) return openFoundChat(last);
+    openNewChat(bot.prefs?.options?.project || "", id);
+  },
   projects: () => state.projects || [],
   drafts: allDrafts,
   isOpen: ({ kind, agent, id }) => {
@@ -2537,7 +2554,7 @@ const listHost = {
     return kind === "session" ? name === "work" && params.session === id : kind === "run" && name === "run-detail" && params.id === id;
   },
   // The address changes a moment before the page that it names.
-  shown: () => [window.location.hash, state.route.name, state.route.params, state.chatDotId, state.chatThreadId, state.chatNewDraft],
+  shown: () => [window.location.hash, state.route.name, state.route.params, state.chatDotId, state.chatThreadId, state.chatNewDraft, state.chatLinkFailed],
   open: openRow,
   newChat: (agent, project) => {
     railDone();
@@ -3621,7 +3638,10 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       quickAgent: healthHasFeature("chat_schedule") ? quickAgent : null,
       desktop: desktopChatHere(),
       params: state.route.params,
-      updated: ({dots,agent_settings}) => keepAgents(askAgents(), agent_settings, dots),
+      updated: ({dots,agent_settings}) => {
+        keepAgents(askAgents(), agent_settings, dots);
+        drawList();
+      },
       onChat: startAgentChat,
     });
   } else if (name === "library") {
