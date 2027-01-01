@@ -90,8 +90,8 @@ export function wireChatMenus(host) {
     const ref = { kind: "chat", agent, id, title }, pinned = host.pinned(id), busy = host.busy();
     return { name: "Options for " + title, detail: "Session ID " + id, items: [
       !here && { label: "Open", mark: "forward", run: () => host.open(agent, id) },
-      notebook && { label: "Bot memory…", mark: "edit", run: notebook },
       inChat && { label: "Open beside", mark: "inspect", run: () => host.beside({ agent, id, title }) },
+      notebook && { label: "Bot memory…", mark: "edit", run: notebook },
       "-",
       ...referItems(ref, !same),
       inChat && host.localTask && { label: "New local agent…", mark: "agents", disabled: busy, run: () => host.localTask(ref) },
