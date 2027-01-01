@@ -192,6 +192,7 @@ summary {
   gap: var(--space-4);
 }
 
+.back-link + .back-link { margin-inline-start: var(--space-5); }
 .back-link {
   margin: 0 0 var(--space-5);
 }

@@ -1537,6 +1537,7 @@ pub struct RunChanges {
     /// The agent profile id, when the person changed it.
     pub profile: Option<String>,
     pub create_folder: bool,
+    pub scratch: bool,
     checked: (),
 }
 
@@ -1631,8 +1632,15 @@ pub fn check_run_changes(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, overr
     }
     let shown = |k: &str| run[k].as_str().unwrap_or("").to_string();
     let mut create_folder = false;
+    let scratch = repo.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(crate::run_folders::SCRATCH_WORD));
     let repo = match repo {
         None => None,
+        Some(_) if scratch => {
+            let wb = crate::route::effective_workbench(cfg, db);
+            let path = crate::run_folders::scratch_destination(&wb)
+                .map_err(|why| ChangeRefused::new(StatusCode::UNPROCESSABLE_ENTITY, "scratch_unavailable", why))?;
+            Some(path.display().to_string()).filter(|r| *r != shown("repo"))
+        }
         Some(asked) if asked.starts_with(crate::run_folders::NEW_PREFIX) => {
             let wb = crate::route::effective_workbench(cfg, db);
             let name = &asked[crate::run_folders::NEW_PREFIX.len()..];
@@ -1687,7 +1695,7 @@ pub fn check_run_changes(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, overr
     if repo.is_none() && profile.is_none() {
         return Ok(None);
     }
-    Ok(Some(RunChanges { repo, profile, create_folder, checked: () }))
+    Ok(Some(RunChanges { repo, profile, create_folder, scratch, checked: () }))
 }
 
 // ------------------------------------------------------------------------------------------------

@@ -748,3 +748,8 @@ fn a_conversation_keeps_its_history_when_work_starts_and_access_changes() {
 fn workbench_links_follow_the_launched_run_during_and_after_chat() {
     check_viewports(include_str!("fixtures/chat-runs.js"), "Workbench links and progress in Chat");
 }
+
+#[test]
+fn a_blocked_read_offers_the_draft_pickers_without_resending() {
+    check_viewports(include_str!("fixtures/chat-file-recovery.js"), "Chat file recovery");
+}

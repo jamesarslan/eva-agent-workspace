@@ -169,6 +169,10 @@ The new agent starts read-only with one model and no backup. Eva checks the serv
 
 Drag files from another window onto the page, paste them, or choose **Files** behind **+**. While you drag, the page says **Drop to add it to your message**. Press Escape to stop. On a phone, **Files** opens the phone's own picker for photos, camera and files. A pasted screenshot becomes a picture. Text copied from a table stays text.
 
+If Eva Native cannot read a file outside the chat’s folder, look below the latest answer. **Attach files** adds a copy to your draft. **Choose folder** opens the same project list as **Folder** when the chat lets you change projects. Neither action resends your message. Check the draft and send it when you’re ready.
+
+![File choices below an answer on a phone](images/chat-file-recovery.png)
+
 Each file waits above your text with its size, and a cross takes it out again, also while it is being sent. The files stay with the draft while you look at other pages, until you reload Eva or close it. A file that cannot go along says why at its own place, and your message goes with the others.
 
 A message can carry eight files of 500 MB together:
@@ -212,6 +216,8 @@ A mode that this computer or the agent does not allow is grey and says why. A ch
 When a [Native preset](models-and-lanes.md#native-presets) is active for this conversation, Native Chat can ask read-only helpers to investigate separate questions. **Use helpers** adds `orchestrate` to the draft to ask for them explicitly. Helpers use the answering model unless the agent or preset assigns another. They can incur extra calls and may run one at a time. Eva collects their findings and requests approval for changes. You can also type `swarm`. Typing `ultrathink` asks for extra checks and the highest [level](models-and-lanes.md#effort-levels) Eva knows for the model, unless you chose one yourself.
 
 A retry notice explains whether the connection failed, the service is busy or the model reached its response limit. Use **Stop** to interrupt the turn.
+
+A job with **No project** uses a dedicated scratch folder. **Create folder…** lets you name a new folder inside it. Reviewing or declining the request creates nothing. If the folder or agent changes before launch, Eva stops so you can review the new choice.
 
 Pending run approvals appear inline at the top with a summary and **Approve** / **Deny** buttons. When a harness chat turn asks to run a command or use a tool of an app that is on **Ask**, an inline approval card appears inside the chat (see [Safety](safety.md)). When you see **Allow this kind for the session**, check the action named beside it. For example, you can allow ordinary file changes in the folder shown or let Eva open one named app in this chat. Sending a file still needs a separate decision. **Allow everything for this session** stops the questions of this chat after a second yes. The mode then says **Allow everything**, and its list has **Turn off** and the steps that ran without a question. The card of a connected app names the app, what will happen and the values that matter, with its own [answers](plugins.md#the-question-in-a-chat). For eligible files outside your project, **Allow this kind for the session** shows the directory and file operation it covers. Other directories and sensitive files can still require review. Use the permission chip to review and reset grants. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before you allow it, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
 
@@ -320,6 +326,8 @@ Terminal output may contain private information. Eva reads it only when you sele
 ## Runs
 
 The Runs view lists background Workbench runs grouped by All, Active, Needs attention, and Finished. When remote computers are paired over SSH, a **machine switcher** lets you view runs on this computer, a specific paired machine, or all machines together, with a machine badge on remote runs. Selecting a run shows its stage timeline, live progress steps, and why a run is waiting for approval or held back.
+
+Open a job from its link in Chat. **Progress unknown** means the worker hasn’t reported a usable percentage. **Reconnecting…** means Eva is trying to read the status again. On the run page, **Back to chat** appears when Eva has saved an exact match to one available conversation. Older notices without a job ID open the Runs list.
 
 **Cost and tokens** in a run's Details can be estimates. If a worker omits a price or a token count, Workbench can save zero. Eva shows **Unavailable** for those values and keeps any known input or output count visible. A run estimate already includes the priced steps. Avoid adding stage amounts again. A zero in the raw log can mean a missing price. Check your provider for actual charges and what your subscription covers. Factory limits set timeouts and restrict run counts. They do not cap spending.
 

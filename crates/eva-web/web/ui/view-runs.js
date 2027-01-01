@@ -1,5 +1,7 @@
 // Runs list view and Run detail view (timeline, live steps, result, and checks).
 
+import { chatHref } from "./chat-references.js";
+import { DEFAULT_THREAD_ID } from "./chat-pins.js";
 import { handleTemplateCommand, withTemplates } from "./template-picker.js";
 import {
   clear,
@@ -1274,6 +1276,10 @@ export function renderRunDetail(
     return;
   }
 
+  if (run.chat?.dot_id && typeof run.chat.thread_id === "string") {
+    page.append(el("a", { class: "link back-link", id: "run-chat",
+      href: chatHref(run.chat.dot_id, run.chat.thread_id || DEFAULT_THREAD_ID), text: "Back to chat" }));
+  }
   const held = isHeldBack(run);
   const stateLabel = runStateLabel(run);
   const stoppedProgress = runPaused(run) || runQueued(run);

@@ -2338,6 +2338,31 @@ fn find_instance(cfg: &EvaConfig, id: &str) -> Result<Value, (StatusCode, &'stat
     }
 }
 
+// A title, task length or folder may match several jobs. Only use a saved
+// run id and a single, still available conversation for a return link.
+fn originating_chat(db: &EvaDb, id: &str) -> Option<Value> {
+    let conn = db.open_conn().ok()?;
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT dot_id, thread_id FROM run_launches
+         WHERE run_id = ?1 AND dot_id IS NOT NULL AND thread_id IS NOT NULL LIMIT 2"
+    ).ok()?;
+    let mut rows = statement.query([id]).ok()?;
+    let row = rows.next().ok()??;
+    let dot: String = row.get(0).ok()?;
+    let thread: String = row.get(1).ok()?;
+    if dot.is_empty() || rows.next().ok()?.is_some() {
+        return None;
+    }
+    if thread.is_empty() {
+        if db.last_message(&dot, "", true).ok()? == 0 {
+            return None;
+        }
+    } else if db.get_thread(&thread).ok()??.dot_id != dot {
+        return None;
+    }
+    Some(json!({"dot_id": dot, "thread_id": thread}))
+}
+
 /// `GET /api/runs/{id}` body (`{"run": ...}`).
 pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (StatusCode, &'static str, String)> {
     let inst0 = find_instance(cfg, id)?;
@@ -2356,6 +2381,9 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     let evs = events_from(status["events"].as_array().map(Vec::as_slice).unwrap_or(&[]), &envelopes);
     let distil_text = evs.iter().filter(|e| e.base() == "DISTIL").last().map(|e| e.rest.clone());
     let mut run = summary_json(&inst, &cp, &d, distil_text.as_deref(), &ctx);
+    if let Some(chat) = originating_chat(db, id) {
+        run["chat"] = chat;
+    }
     let block_note = block_note_from_events(&evs, st(&inst["bubble"]));
     let status_str = st(&inst["status"]);
     if status_str == "blocked" || (state == "failed" && has_specific_guard_reason(&block_note)) {
@@ -3783,6 +3811,29 @@ pub(crate) mod tests {
         assert!(html.contains("<b>Workbench runs</b>"), "{html}");
         assert!(telegram_runs_text(&json!({"available": false, "error": "Workbench (wb) did not answer in time."})).ends_with("did not answer in time."));
         assert!(telegram_runs_text(&json!({"available": true, "runs": []})).contains("Nothing is running right now."));
+    }
+
+    #[test]
+    fn run_links_only_return_to_one_exact_saved_chat() {
+        let db = temp_db();
+        let conn = db.open_conn().unwrap();
+        crate::route::init_schema(&conn).unwrap();
+        let record = |id: &str| {
+            crate::route::record_launch(&db, "chat", "owner", "demo-repo", "demo", "sdlc", "default", "A task", "pid=42", Some(("eva", id)));
+        };
+        let thread = db.create_thread("eva", "First").unwrap();
+        record(&thread.id);
+        assert!(originating_chat(&db, FACTORY_ID).is_none());
+        conn.execute("UPDATE run_launches SET run_id = ?1", [FACTORY_ID]).unwrap();
+        assert_eq!(originating_chat(&db, FACTORY_ID).unwrap()["thread_id"], thread.id);
+        assert!(originating_chat(&db, FAILED_ID).is_none());
+        let other = db.create_thread("eva", "Second").unwrap();
+        record(&other.id);
+        conn.execute("UPDATE run_launches SET run_id = ?1", [FACTORY_ID]).unwrap();
+        assert!(originating_chat(&db, FACTORY_ID).is_none());
+        conn.execute("UPDATE run_launches SET run_id = ?1 WHERE thread_id = ?2", [FAILED_ID, &other.id]).unwrap();
+        assert!(db.delete_thread("eva", &thread.id).unwrap());
+        assert!(originating_chat(&db, FACTORY_ID).is_none());
     }
 
     pub fn temp_db() -> EvaDb {

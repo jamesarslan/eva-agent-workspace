@@ -2622,9 +2622,10 @@ impl Tool for StartWorkbenchRunTool {
             profile,
             workflow,
             policy,
+            reviewed: None,
         };
 
-        let preview = eva_actions::preview_delegation(
+        let mut preview = eva_actions::preview_delegation(
             &self.cfg,
             &self.db,
             &params,
@@ -2632,23 +2633,10 @@ impl Tool for StartWorkbenchRunTool {
             &self.bin_env,
             Some((&self.dot_id, &self.thread_id)),
         );
-        if preview.refused.is_some() {
-            let out = eva_actions::delegate_forge(
-                &self.cfg,
-                &self.db,
-                &self.actor,
-                self.cap,
-                false,
-                &params,
-                &self.user_text,
-                &self.bin_env,
-                Some((&self.dot_id, &self.thread_id)),
-                || {},
-            );
-            if let Some(notice) = out.notice {
-                push_notice(&self.notices, notice);
-            }
-            return ToolOutput::err(out.message);
+        if let Some(why) = preview.refused {
+            self.db.append_audit(&self.actor, "eva_delegate_forge_refused", &why);
+            push_notice(&self.notices, MessageNotice::new("task_not_started", why.clone()));
+            return ToolOutput::err(why);
         }
 
         let mut repo_label = route::repo_name(&preview.repo);
@@ -2683,14 +2671,18 @@ impl Tool for StartWorkbenchRunTool {
             }
             PluginApprovalMode::Interactive(approval_ctx) => {
                 if self.needs_approval {
-                    let (title, body) = route::run_card_text(&preview.repo, &preview.profile, &preview.workflow, &task);
                     // The exact values the card shows, so a client can offer to change the folder
                     // and the agent. The folder is the real path the folder limit checked.
-                    let shown_repo = crate::run_folders::check(&route::effective_workbench(&self.cfg, &self.db), &preview.repo)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| preview.repo.clone());
+                    if !preview.scratch {
+                        let wb = route::effective_workbench(&self.cfg, &self.db);
+                        match crate::run_folders::check(&wb, &preview.repo) {
+                            Ok(path) => preview.repo = path.display().to_string(),
+                            Err(why) => return ToolOutput::err(why.sentence()),
+                        }
+                    }
+                    let (title, body) = route::run_card_text(&preview.repo, &preview.profile, &preview.workflow, &task);
                     let run = json!({
-                        "repo": shown_repo,
+                        "repo": preview.repo,
                         "profile": preview.profile,
                         "workflow": preview.workflow,
                         "policy": preview.policy,
@@ -2716,7 +2708,15 @@ impl Tool for StartWorkbenchRunTool {
                             // stay what the card showed. The launch checks the folder again.
                             let mut what = Vec::new();
                             if let Some(repo) = changes.repo {
-                                if changes.create_folder {
+                                if changes.scratch {
+                                    let wb = route::effective_workbench(&self.cfg, &self.db);
+                                    if crate::run_folders::scratch_destination(&wb).as_deref() != Ok(Path::new(&repo)) {
+                                        return ToolOutput::err("The scratch folder changed. Review the run again.");
+                                    }
+                                    if let Err(why) = crate::run_folders::check(&wb, crate::run_folders::SCRATCH_WORD) {
+                                        return ToolOutput::err(why.sentence());
+                                    }
+                                } else if changes.create_folder {
                                     let wb = route::effective_workbench(&self.cfg, &self.db);
                                     if let Err(why) = crate::run_folders::create_destination(&wb, Path::new(&repo)) {
                                         return ToolOutput::err(format!("The run did not start. {why}"));
@@ -2724,10 +2724,12 @@ impl Tool for StartWorkbenchRunTool {
                                 }
                                 repo_label = route::repo_name(&repo);
                                 what.push(format!("the folder to {repo_label}"));
+                                preview.repo = repo.clone();
                                 params.repo = Some(repo);
                             }
                             if let Some(profile) = changes.profile {
                                 what.push(format!("the agent to {}", route::profile_label(&profile).unwrap_or_else(|| profile.clone())));
+                                preview.profile = profile.clone();
                                 params.profile = Some(profile);
                             }
                             changed_note = format!(" The owner changed {} before approving.", what.join(" and "));
@@ -2743,6 +2745,7 @@ impl Tool for StartWorkbenchRunTool {
                             };
                         }
                     }
+                    params.reviewed = Some(preview);
                 }
             }
         }
@@ -5243,6 +5246,14 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 }) => {
                     clock_worker.go_on();
                     in_thinking = false;
+                    if in_chat && !*ok && name == "read_file" && summary == eva_harness::phrases::OUTSIDE_WORKSPACE {
+                        if let Ok(mut notices) = run_notices.lock() {
+                            if !notices.iter().any(|n| n.kind == "file_outside_workspace") {
+                                notices.push(MessageNotice::new("file_outside_workspace",
+                                    "This chat couldn’t read files outside its folder. Attach the files or choose the folder that contains them."));
+                            }
+                        }
+                    }
                     if *ok && name == "start_workbench_run" {
                         // Reconnecting clients replay the latest event of each kind. Include all
                         // this turn's launches, with only the structured link data from the tool.
@@ -6784,23 +6795,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn sse_tool_call(call_id: &str, name: &str, args_json: &str) -> String {
+        sse_tool_batch(&[(call_id, name, args_json)])
+    }
+
+    fn sse_tool_batch(calls: &[(&str, &str, &str)]) -> String {
+        let call_id = calls[0].0;
+        let tools: Vec<_> = calls.iter().enumerate().map(|(index, (id, name, args))| json!({
+            "index": index, "id": id, "type": "function",
+            "function": { "name": name, "arguments": args }
+        })).collect();
         let chunk1 = json!({
             "id": format!("chatcmpl-{call_id}"),
             "object": "chat.completion.chunk",
             "choices": [{
                 "index": 0,
-                "delta": {
-                    "role": "assistant",
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": args_json
-                        }
-                    }]
-                },
+                "delta": { "role": "assistant", "tool_calls": tools },
                 "finish_reason": Value::Null
             }]
         });
@@ -7219,7 +7228,8 @@ pub(crate) mod tests {
             &dir,
             "wb",
             &format!(
-                "if [ \"$1\" = \"status\" ]; then echo '{{\"instances\":[]}}'; exit 0; fi\necho \"$@\" >> \"{}\"\necho \"Detached background factory spawned (pid=777) run-20261206-101500-abcd\"",
+                "if [ \"$1\" = \"status\" ]; then echo '{{\"instances\":[{{\"pid\":777,\"started_at\":{},\"instance_id\":\"run-20261206-101500-abcd\"}}]}}'; exit 0; fi\necho \"$@\" >> \"{}\"\necho \"Detached background factory spawned (pid=777)\"",
+                crate::runs::now_epoch(),
                 wb_log.display()
             ),
         );
@@ -7295,6 +7305,9 @@ pub(crate) mod tests {
             "expected task_started notice: {:?}",
             saved.notices
         );
+
+        let saved_id: String = db.open_conn().unwrap().query_row("SELECT run_id FROM run_launches WHERE pid = 777", [], |r| r.get(0)).unwrap();
+        assert_eq!(saved_id, "run-20261206-101500-abcd");
 
         // 2) Interactive Orchestrator — Declined
         let _ = std::fs::remove_file(&wb_log);
@@ -8820,6 +8833,41 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
+    #[test]
+    fn a_general_chat_keeps_attached_documents_and_offers_one_way_back_from_blocked_reads() {
+        let mut f = project_fixture("chat-documents");
+        crate::approvals_exec::init_schema(&f.db).unwrap();
+        f.db.direct_chat = true;
+        f.db.reviewed_agent_revision = Some(0);
+        for (name, bytes) in [("items.md", "blue widget"), ("counts.txt", "three units")] {
+            let file = f.db.save_chat_file("eva", "", name, bytes.as_bytes()).unwrap();
+            f.db.files.push(file.id);
+        }
+        let prompt = "Make an inventory from the attachments and take a screenshot of the test page. Repo link for reference only: https://example.com/demo-repo";
+        let turn = f.db.for_turn("eva", "", "t-docs", prompt, None).unwrap();
+        let outside = |id, name: &str| sse_tool_call(id, "read_file", &json!({"path": f.project.join(name)}).to_string());
+        let (url, requests) = spawn_scripted_openai(vec![
+            outside("a", "README.md"),
+            outside("b", "other.md"),
+            sse_text("I could only use the two attachments."),
+        ]);
+        let mut cfg = make_test_cfg(&url, &f.ws, &f.dir.join("no-workbench"), &f.repo);
+        cfg.chat.approval_wait_secs = 1;
+        let (reply, _) = run_harness_turn_with_env(
+            &cfg, &turn, &dot_with_cap("eva", "orchestrator"), "eva", "", "t-docs", "local-owner", prompt,
+            &crate::router::no_progress, &no_delta, &AtomicBool::new(false), None, &BinEnv::default(),
+        ).unwrap();
+        turn.finish_question("done").unwrap();
+        let requests = requests.lock().unwrap();
+        let input = requests[0]["messages"].to_string();
+        assert!(input.contains("blue widget") && input.contains("three units"));
+        assert!(!requests.iter().any(|r| r["messages"].to_string().contains("project readme text")));
+        assert!(last_tool_result_in_request(&requests[1]).contains("attach"), "{:?}", reply.tools_used);
+        assert_eq!(reply.notices.iter().filter(|n| n.kind == "file_outside_workspace").count(), 1, "{:?}", reply.tools_used);
+        assert!(f.db.list_approvals(10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn chat_in_a_project_runs_file_tools_in_the_project_folder() {
@@ -9212,6 +9260,48 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn previewing_a_document_job_leaves_scratch_untouched_until_approval() {
+        let f = project_fixture("preview-docs");
+        let log = f.dir.join("runs.log");
+        let fake_wb = wb_that_logs_runs(&f.dir, &log);
+        let scratch = f.dir.join("one-off");
+        at_balanced(&f.db);
+        crate::approvals_exec::recover(&f.db).unwrap();
+        let mut cfg = make_test_cfg("", &f.ws, &fake_wb, &f.repo);
+        cfg.workbench.scratch_repo = scratch.display().to_string();
+        let (_rt, base) = serve_approval_routes(&cfg, &f.db, None);
+        for decision in ["decline", "approve"] {
+            let (url, _) = spawn_scripted_openai(vec![
+                sse_tool_call("job", "start_workbench_run", r#"{"task":"Make an inventory from the documents"}"#),
+                sse_text("I checked the request."),
+            ]);
+            cfg.lanes[0].base_url = url;
+            let (cfg, db) = (cfg.clone(), f.db.clone());
+            let turn = std::thread::spawn(move || {
+                run_harness_turn_with_env(
+                    &cfg, &db, &dot_with_cap("eva", "orchestrator"), "eva", "", decision, "owner",
+                    "Make an inventory. Reference repo: https://example.com/demo-repo",
+                    &crate::router::no_progress, &no_delta, &AtomicBool::new(false), None, &BinEnv::default(),
+                )
+            });
+            let card = pending_harness_card(&f.db);
+            let payload: Value = serde_json::from_str(&card.action_payload_json).unwrap();
+            assert_eq!(payload["run"]["repo"], scratch.to_str().unwrap());
+            assert!(!scratch.exists() && runs_in(&log).is_empty());
+            let (code, body) = post_decide(&base, &card.id, json!({ "decision": decision }));
+            assert_eq!(code, 200, "{body}");
+            turn.join().unwrap().unwrap();
+            if decision == "decline" {
+                assert!(!scratch.exists() && runs_in(&log).is_empty());
+            }
+        }
+        assert!(scratch.join(".git").is_dir());
+        assert_eq!(runs_once(&log, 1), [(scratch.display().to_string(), "omp-gemini".into())]);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_named_workspace_is_created_once_and_the_next_handoff_is_suppressed() {
         let f = project_fixture("approve-named");
         let log = f.dir.join("runs.log");
@@ -9220,7 +9310,10 @@ pub(crate) mod tests {
         at_balanced(&f.db);
         crate::approvals_exec::recover(&f.db).unwrap();
         let (mock_url, recorded) = spawn_scripted_openai(vec![
-            sse_tool_call("c-run", "start_workbench_run", r#"{"task":"Make a small terminal game"}"#),
+            sse_tool_batch(&[
+                ("c-run", "start_workbench_run", r#"{"task":"Make a small terminal game"}"#),
+                ("c-batch", "start_workbench_run", r#"{"task":"Make another game"}"#),
+            ]),
             sse_tool_call("c-second", "start_workbench_run", r#"{"task":"Locate the screenshot"}"#),
             sse_text("Started."),
         ]);
@@ -9237,6 +9330,9 @@ pub(crate) mod tests {
         });
         let card = pending_harness_card(&f.db);
         assert!(!scratch.exists(), "the scratch folder is not made before it is chosen");
+        let (code, _) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": "scratch", "profile": "missing" } }));
+        assert_eq!(code, 422);
+        assert!(!scratch.exists(), "an invalid worker must not initialise scratch");
         let (code, _) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": "new:../escape" } }));
         assert_eq!(code, 422);
         assert!(!scratch.exists());
@@ -9375,6 +9471,14 @@ pub(crate) mod tests {
         turn.join().unwrap().unwrap();
         assert_eq!(runs_in(&log).len(), 3, "nothing started");
         crate::route::set_policy(&f.db, crate::route::POLICY_DEFAULT, "owner").unwrap();
+
+        // A stale approval cannot silently switch to a new default worker.
+        let (turn, recorded, card) = start("t-changed");
+        crate::route::set_first_pick(&f.db, Some("claude-cli"), "owner").unwrap();
+        assert_eq!(post_decide(&base, &card.id, json!({ "decision": "approve" })).0, 200);
+        turn.join().unwrap().unwrap();
+        assert!(answered(&recorded).contains("changed while you were deciding"));
+        assert_eq!(runs_in(&log).len(), 3);
 
         // 4) Any other kind of approval takes no overrides.
         let other_payload = json!({ "tool": "run_command", "summary": "Run a command", "detail": "ls", "workspace": here(&f.ws), "dot_id": "eva", "thread_id": "", "turn_id": "t-x" });
@@ -9772,6 +9876,9 @@ pub(crate) mod tests {
                 "default", LAMP_TASK, &format!("pid={pid}"), Some((dot, thread)));
             jobs.push(wb_instance(&format!("run-{pid}"), pid, now, now + 30.0, "completed", "VERIFIED"));
         }
+        let mut verified = jobs[0].clone();
+        verified["status"] = json!("completed");
+        verified["bubble"] = json!("Finished. [check=pass, state=completed, commit=]");
         f.set_instances(jobs);
         let tree = f.repo.join(".workbench-cli/worktrees").join(id);
         put(&f.repo.join("parent.md"), b"parent", now);
@@ -9783,10 +9890,11 @@ pub(crate) mod tests {
         put(&tree.join("private/hidden.md"), b"hidden", now);
         put(&tree.join(".git/config"), b"hidden", now);
         std::os::unix::fs::symlink(tree.join("out/report.md"), tree.join("link.md")).unwrap();
+        std::fs::hard_link(f.repo.join("parent.md"), tree.join("hard-link.md")).unwrap();
         let chat = crate::job_files::ChatJobs::new("eva", "");
         let report = crate::job_files::check_runs_text(&f.cfg, &f.db, &chat, None);
         assert!(report.contains("unverified") && report.contains("out/report.md") && report.contains("out/render.png"), "{report}");
-        for denied in ["run-4243", "run-4244", "parent.md", "auth.json", "hidden.md", "link.md", ".workbench-cli"] {
+        for denied in ["run-4243", "run-4244", "parent.md", "auth.json", "hidden.md", "link.md", "hard-link.md", ".workbench-cli"] {
             assert!(!report.contains(denied), "{report}");
         }
         let path = "out/report.md";
@@ -9798,7 +9906,7 @@ pub(crate) mod tests {
             assert!(crate::job_files::run_folder(&f.cfg, &f.db, &chat, denied).is_err());
             assert!(!crate::job_files::check_runs_text(&f.cfg, &f.db, &chat, Some(denied)).contains("Task:"));
         }
-        for path in ["parent.md", "../parent.md", "private/hidden.md", "out/auth.json", ".git/config", "link.md"] {
+        for path in ["parent.md", "../parent.md", "private/hidden.md", "out/auth.json", ".git/config", "link.md", "hard-link.md"] {
             assert!(f.send(json!({"run_id":id, "path":path}), None, false).0.is_error, "{path}");
         }
         for name in ["render.png", "data.json", "report.md"] {
@@ -9813,6 +9921,9 @@ pub(crate) mod tests {
             assert!(valid.canonical_path.starts_with(f.db.data_dir().join("artifacts").canonicalize().unwrap()));
             assert_eq!(std::fs::read(valid.canonical_path).unwrap(), std::fs::read(source).unwrap());
         }
+        f.set_instances(vec![verified]);
+        let (out, _, _) = f.send(json!({"run_id":id, "path":path}), None, false);
+        assert!(!out.is_error && !out.content.contains("Unverified") && out.content.contains("/api/files/artifact?"), "{out:?}");
         std::fs::remove_dir_all(&tree).unwrap();
         assert!(f.send(json!({"run_id":id, "path":path}), None, false).0.is_error);
         std::os::unix::fs::symlink(&f.repo, &tree).unwrap();

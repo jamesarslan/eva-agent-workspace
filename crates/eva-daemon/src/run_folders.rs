@@ -33,6 +33,16 @@ pub const SCRATCH_WORD: &str = "scratch";
 /// model-provided repo always goes through the existing-folder check.
 pub const NEW_PREFIX: &str = "new:";
 
+/// A pending decision must never create a folder or initialise a repository.
+pub fn scratch_destination(wb: &WorkbenchPluginConfig) -> Result<PathBuf, String> {
+    let path = absolute(&wb.effective_scratch_repo().to_string_lossy(), &working_dir());
+    let path = planned_folder(&path).map_err(|why| Refusal::Scratch(path.display().to_string(), why).sentence())?;
+    if too_wide(&path, &home_dir()) {
+        return Err("Choose a dedicated scratch folder before creating a workspace.".into());
+    }
+    Ok(path)
+}
+
 pub fn new_destination(wb: &WorkbenchPluginConfig, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();
     let upper = name.to_ascii_uppercase();
@@ -44,12 +54,7 @@ pub fn new_destination(wb: &WorkbenchPluginConfig, name: &str) -> Result<PathBuf
     {
         return Err("Choose a short folder name using letters, numbers, spaces, dashes or underscores.".into());
     }
-    let root = absolute(&wb.effective_scratch_repo().to_string_lossy(), &working_dir());
-    let root = real_folder(&root).unwrap_or(root);
-    if too_wide(&root, &home_dir()) {
-        return Err("Choose a dedicated scratch folder before creating a workspace.".into());
-    }
-    let path = root.join(name);
+    let path = scratch_destination(wb)?.join(name);
     if path.symlink_metadata().is_ok() {
         return Err("That folder name is taken. Choose a new name.".into());
     }
@@ -180,6 +185,26 @@ fn real_folder(p: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(p).ok().filter(|c| c.is_dir()).map(plain_path)
 }
 
+/// Resolve an existing parent even when scratch has never been used. A
+/// dangling link or a missing component followed by ".." is not a plan.
+fn planned_folder(path: &Path) -> Result<PathBuf, String> {
+    let mut parent = path;
+    while let Err(e) = parent.symlink_metadata() {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.to_string());
+        }
+        parent = parent.parent().ok_or("Missing scratch folder.")?;
+    }
+    let mut real = real_folder(parent).ok_or("Choose a scratch folder that Eva can open.")?;
+    for part in path.strip_prefix(parent).map_err(|e| e.to_string())?.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err("Choose a direct path to the scratch folder.".into());
+        };
+        real.push(name);
+    }
+    Ok(real)
+}
+
 /// The folders a run may start in: the default folder, the scratch folder, each `run_folders`
 /// entry (an absolute or `~/` path; anything else is left out), then each project folder in
 /// `wb.project_folders`. A folder named twice is listed once. Relative paths are taken from `base`.
@@ -205,7 +230,8 @@ fn allowed_in(wb: &WorkbenchPluginConfig, base: &Path, home: &Path) -> Vec<Folde
     if !default_repo.is_empty() {
         push("default", absolute(default_repo, base));
     }
-    push("scratch", absolute(&wb.effective_scratch_repo().to_string_lossy(), base));
+    let scratch = absolute(&wb.effective_scratch_repo().to_string_lossy(), base);
+    push("scratch", planned_folder(&scratch).unwrap_or(scratch));
     for entry in &wb.run_folders {
         let entry = entry.trim();
         let path = expand_tilde(entry);
@@ -236,8 +262,11 @@ pub fn ignored_entries(wb: &WorkbenchPluginConfig) -> Vec<String> {
 /// commit (using repo-local `user.name`/`user.email` so global git config is never modified).
 /// This guarantees `wb run` can always create a worktree in the scratch folder without failing.
 pub fn ensure_git_scratch_dir(dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let real = real_folder(dir).unwrap_or_else(|| dir.to_path_buf());
+    let real = planned_folder(dir)?;
+    std::fs::create_dir_all(&real).map_err(|e| e.to_string())?;
+    if real_folder(&real).as_ref() != Some(&real) || too_wide(&real, &home_dir()) {
+        return Err("Choose a dedicated scratch folder and try again.".into());
+    }
 
     let run_git = |args: &[&str]| -> Result<(), String> {
         let mut cmd = std::process::Command::new("git");
@@ -301,9 +330,11 @@ fn check_in(wb: &WorkbenchPluginConfig, repo: &str, base: &Path, home: &Path) ->
     }
     let target = if asked.eq_ignore_ascii_case(SCRATCH_WORD) {
         let dir = absolute(&wb.effective_scratch_repo().to_string_lossy(), base);
-        std::fs::create_dir_all(&dir).map_err(|e| Refusal::Scratch(dir.display().to_string(), e.to_string()))?;
-        let _ = ensure_git_scratch_dir(&dir);
-        dir
+        let target = planned_folder(&dir).map_err(|e| Refusal::Scratch(dir.display().to_string(), e))?;
+        if too_wide(&target, home) {
+            return Err(Refusal::Scratch(target.display().to_string(), "Choose a dedicated scratch folder.".into()));
+        }
+        ensure_git_scratch_dir(&target).map_err(|e| Refusal::Scratch(target.display().to_string(), e))?
     } else {
         absolute(asked, base)
     };
@@ -521,6 +552,23 @@ mod tests {
             assert!(!dir.join(".git").exists());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_preview_resolves_the_parent_before_creating_anything() {
+        let dir = temp_dir("scratch-parent");
+        let parent = dir.join("parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink(&parent, &link).unwrap();
+        let wb = cfg(&dir, &link.join("missing/scratch"), &[]);
+        let expected = parent.join("missing/scratch");
+        assert_eq!(scratch_destination(&wb).unwrap(), expected);
+        assert!(!parent.join("missing").exists());
+        assert_eq!(check(&wb, "scratch").unwrap(), expected);
+        assert!(expected.join(".git").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

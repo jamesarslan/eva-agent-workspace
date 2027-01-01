@@ -30,13 +30,15 @@ pub(crate) fn out_of_reach(workspace: &Workspace, tool: &str, args: &Value) -> O
     Some(missing_path_error(workspace, raw_path, &reason.to_string()))
 }
 
+pub(super) const OUTSIDE_GUIDANCE: &str = "This file is outside the open workspace. Ask the owner once to attach it or choose its folder. Do not retry via a command or another agent. Continue with the available attachments.";
+
 /// Why `raw_path` cannot be used and which path to use instead. `reason` is what the workspace
 /// said about it.
 pub(super) fn missing_path_error(workspace: &Workspace, raw_path: &str, reason: &str) -> String {
     let raw_path = &*workspace.inside(raw_path);
     if Path::new(raw_path.trim()).is_absolute() {
         if reason.contains("absolute path") || reason.contains("leaves the workspace") {
-            return format!("{reason}. This file is outside the open workspace. Ask the owner to attach it or open its folder. Do not retry via a command or another agent.");
+            return format!("{reason}. {OUTSIDE_GUIDANCE}");
         }
         return reason.to_string();
     }

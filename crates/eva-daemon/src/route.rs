@@ -580,6 +580,7 @@ pub fn overview_route(cfg: &EvaConfig, db: &EvaDb) -> Value {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delegation {
     pub repo: String,
+    pub scratch: bool,
     pub profile: String,
     pub workflow: String,
     pub policy: &'static str,
@@ -616,6 +617,31 @@ pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, acti
 ///   chose the project). A folder the model names, the scratch folder by name, and the owner's own
 ///   "in the scratch folder" still win. A switched-off project's folder is refused, saying so.
 pub fn resolve_delegation_in(
+    wb: &WorkbenchPluginConfig,
+    stored: Option<&str>,
+    action: &Value,
+    user_text: &str,
+    installed: &Installed,
+    project: Option<&crate::projects::RunProject>,
+) -> Delegation {
+    let mut plan = preview_delegation_in(wb, stored, action, user_text, installed, project);
+    plan.prepare(wb);
+    plan
+}
+
+impl Delegation {
+    fn prepare(&mut self, wb: &WorkbenchPluginConfig) {
+        if self.refused.is_none() && self.scratch {
+            match crate::run_folders::check(wb, SCRATCH_REPO_WORD) {
+                Ok(path) => self.repo = path.display().to_string(),
+                Err(reason) => self.refused = Some(reason.sentence()),
+            }
+        }
+    }
+}
+
+/// Resolve the choices on a pending card without touching the destination.
+pub fn preview_delegation_in(
     wb: &WorkbenchPluginConfig,
     stored: Option<&str>,
     action: &Value,
@@ -698,13 +724,12 @@ pub fn resolve_delegation_in(
             || message_asks_scratch(user_text)
             || (!project_work && (model_says_scratch || one_off)));
     let repo = if wants_scratch {
-        let dir = wb.effective_scratch_repo();
+        let dir = crate::run_folders::scratch_destination(wb).unwrap_or_else(|why| {
+            refused = Some(why);
+            wb.effective_scratch_repo()
+        });
         let shown = dir.display().to_string();
-        if let Err(e) = crate::run_folders::ensure_git_scratch_dir(&dir) {
-            refused = Some(format!("Eva could not create the scratch folder {}, so she did not start the run: {e}.", clip(&shown, 80)));
-        } else {
-            notes.push(format!("This job belongs to no project, so it runs in the scratch folder {}.", repo_name(&shown)));
-        }
+        notes.push(format!("This job belongs to no project, so it runs in the scratch folder {}.", repo_name(&shown)));
         shown
     } else if model_says_scratch {
         notes.push(format!("This reads like work on your project, so Eva used {} and not the scratch folder. Say \"in the scratch folder\" to run it there.", repo_name(&default_repo)));
@@ -719,12 +744,12 @@ pub fn resolve_delegation_in(
             None => expand_tilde(&default_repo).display().to_string(),
         }
     };
-    if refused.is_none() && !Path::new(&repo).is_dir() {
+    if refused.is_none() && !wants_scratch && !Path::new(&repo).is_dir() {
         refused = Some(format!("The repository folder {} does not exist on the server, so Eva did not start the run.", clip(&repo, 80)));
     }
     // The folder limit. The launch enforces it too; saying so here lets the refusal be audited
     // with the rest of the decision.
-    if refused.is_none() {
+    if refused.is_none() && !wants_scratch {
         if let Err(r) = crate::run_folders::check(wb, &repo) {
             refused = Some(match project {
                 // The chat's own project, switched off: say that, not "add it to eva.toml".
@@ -735,7 +760,7 @@ pub fn resolve_delegation_in(
             });
         }
     }
-    Delegation { repo, profile, workflow, policy, policy_from, notes, refused }
+    Delegation { repo, scratch: wants_scratch, profile, workflow, policy, policy_from, notes, refused }
 }
 
 /// Why a run asked for in a chat of a switched-off project did not start in its folder.
@@ -834,13 +859,14 @@ pub fn record_launch(
     task: &str,
     output: &str,
     chat: Option<(&str, &str)>,
-) {
-    let Ok(conn) = db.open_conn() else { return };
-    let _ = conn.execute(
+) -> Option<String> {
+    let conn = db.open_conn().ok()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
         "INSERT INTO run_launches (id, created_at, source, actor, repo, profile, workflow, policy, pid, task_chars, output, dot_id, thread_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         rusqlite::params![
-            uuid::Uuid::new_v4().to_string(),
+            id,
             crate::db::now_iso(),
             source,
             actor,
@@ -854,7 +880,8 @@ pub fn record_launch(
             chat.map(|(d, _)| d),
             chat.map(|(_, t)| t)
         ],
-    );
+    ).ok()?;
+    Some(id)
 }
 
 /// Records the new process `wb resume` started for run `run_id` (from the "Check again and
@@ -920,6 +947,7 @@ pub fn launches(db: &EvaDb) -> Vec<crate::runs::Launch> {
 /// Handles one `delegate_forge` action of an orchestrator turn: decide, launch (or refuse), record,
 /// audit. Returns a structured notice (`task_started` or `task_not_started`), or `None` for an action
 /// without a task. `chat` is `(dot_id, thread_id)` of the chat the action came from.
+#[allow(clippy::too_many_arguments)]
 pub fn delegate_from_chat_notice(
     cfg: &EvaConfig,
     db: &EvaDb,
@@ -928,6 +956,7 @@ pub fn delegate_from_chat_notice(
     user_text: &str,
     env: &BinEnv,
     chat: Option<(&str, &str)>,
+    reviewed: Option<&Delegation>,
 ) -> Option<crate::db::MessageNotice> {
     let task = action["task"].as_str().unwrap_or("");
     if task.trim().is_empty() {
@@ -937,7 +966,24 @@ pub fn delegate_from_chat_notice(
     let stored = stored_policy(db).map(|(p, _)| p);
     let wb = effective_workbench(cfg, db);
     let project = chat.and_then(|(_, thread)| crate::projects::project_for_runs(db, thread));
-    let d = resolve_delegation_in(&wb, stored, action, user_text, &installed, project.as_ref());
+    let mut d = preview_delegation_in(&wb, stored, action, user_text, &installed, project.as_ref());
+    if let Some(card) = reviewed {
+        // A missing folder, a new default or an unavailable worker must not
+        // silently hand an approved task to a different project or agent.
+        let destination = if d.scratch {
+            Some(PathBuf::from(&d.repo))
+        } else {
+            crate::run_folders::check(&wb, &d.repo).ok()
+        };
+        if destination.as_deref() != Some(Path::new(&card.repo)) || d.profile != card.profile
+            || d.workflow != card.workflow || d.policy != card.policy
+        {
+            d.refused = Some("The folder, worker or run settings changed while you were deciding. Review the run again.".into());
+        } else {
+            d.repo = card.repo.clone();
+        }
+    }
+    d.prepare(&wb);
     if let Some(why) = &d.refused {
         db.append_audit(
             actor,
@@ -948,7 +994,7 @@ pub fn delegate_from_chat_notice(
     }
     match crate::wb_plugin::launch_wb_task_with(&wb, &d.repo, &d.profile, &d.workflow, task, d.policy, env, eva_worklevel::current_level(&db.data_dir())) {
         Ok(out) => {
-            record_launch(db, "chat", actor, &d.repo, &d.profile, &d.workflow, d.policy, task, &out, chat);
+            let launch = record_launch(db, "chat", actor, &d.repo, &d.profile, &d.workflow, d.policy, task, &out, chat);
             db.append_audit(
                 actor,
                 "eva_delegate_forge",
@@ -962,6 +1008,11 @@ pub fn delegate_from_chat_notice(
             let mut notice = crate::db::MessageNotice::new("task_started", note);
             if chat.is_some() {
                 if let Some(id) = crate::wb_plugin::id_of_started(&wb.wb_bin, &out).filter(|id| crate::runs::valid_run_id(id)) {
+                    // Save the PID/time match before the owner can follow the link.
+                    // An id parsed from free text alone never grants file access.
+                    if let Some(key) = launch.filter(|_| crate::wb_plugin::extract_run_id(&out).is_none()) {
+                        crate::wb_plugin::remember_run_id(db, &key, &id);
+                    }
                     notice.data = Some(serde_json::json!({"run_id": id, "repo": db.secrets_vault.scrub_output(&repo_name(&d.repo))}));
                 }
             }
@@ -978,7 +1029,7 @@ pub fn delegate_from_chat_notice(
 /// audit. Returns the chat note, `None` for an action without a task.
 #[allow(dead_code)]
 pub fn delegate_from_chat(cfg: &EvaConfig, db: &EvaDb, actor: &str, action: &Value, user_text: &str, env: &BinEnv) -> Option<String> {
-    delegate_from_chat_notice(cfg, db, actor, action, user_text, env, None).map(|n| n.text)
+    delegate_from_chat_notice(cfg, db, actor, action, user_text, env, None, None).map(|n| n.text)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1234,7 +1285,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolver_validates_and_forces() {
-        let dir = temp_dir();
+        let dir = crate::projects::canonicalize_clean(temp_dir()).unwrap();
         let repo = dir.join("demo-repo");
         std::fs::create_dir_all(&repo).unwrap();
         let cfg = wb_cfg(&repo);
@@ -1666,7 +1717,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_chat_project_takes_the_place_of_the_default_folder() {
-        let dir = std::fs::canonicalize(temp_dir()).unwrap();
+        let dir = crate::projects::canonicalize_clean(temp_dir()).unwrap();
         let (repo, project, scratch, other) = (dir.join("demo-repo"), dir.join("web-app"), dir.join("one-off"), dir.join("other"));
         for d in [&repo, &project, &other] {
             std::fs::create_dir_all(d).unwrap();
