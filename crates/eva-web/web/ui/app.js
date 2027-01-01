@@ -2814,8 +2814,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       // Said before it happens, also when nobody has to be asked.
       switchNote: (destination.outsideWorker || destination.standIn) && !destination.issue
         ? [workerNotice(destination), destination.standIn && "If this model does not answer, " + destination.standIn.name + " reads this chat and answers."].filter(Boolean).join(" ")
-        : destination.review && !destination.ask && !destination.local && !destination.sameModel
-        ? "Your next message and this chat’s history go to " + (modelName(destination.target) || destination.label) + "." : "",
+        : destination.review && !destination.issue && !destination.ask && !destination.local && !destination.sameModel
+        ? "Your next message and this chat’s history go to " + chatRecipient(destination) + "." : "",
       chatQueue: state.chatQueue,
       onSteerQueue: steerChat,
       onSendHeldQueue: (item) => {
@@ -4536,9 +4536,7 @@ function mountChatWorkspace(viewHost, destination) {
   else if (destination.project && (!project || project.sandbox_enabled)) reason = "Choose a local project outside a sandbox.";
   else if (state.chatStreaming) reason = "Wait for the current turn to finish.";
   else if (state.chatLoading || !state.chatLoaded) reason = "Loading this conversation…";
-  const selector = destination.agent === "omp" ? state.chatOmpModel :
-    destination.agent === "harness" ? state.chatNativeModel : state.chatCliModels[destination.agent] || "";
-  const modelName = chatModelName(state.chatAccounts, { agent: destination.agent, profile: destination.profile, selector }) ||
+  const modelName = chatModelName(state.chatAccounts, destination) ||
     (destination.checking ? "Checking model…" : destination.profile ? destination.label : "");
   const approval = readOnly ? "Read only" : destination.agent !== "harness" ? "Agent permissions" :
     full ? ALLOW_ALL_LABEL : project && !destination.projectTools ? "Read-only project" :
@@ -4665,9 +4663,16 @@ function pickedInChat(reply) {
   return kind.slice("chat_model:".length);
 }
 
-function modelName(target) {
-  return catalogChoices(state.chatAccounts).find((c) => c.model.engine === "harness" && c.model.model === target)?.label ||
-    "Eva’s default model";
+// Saved models under one API sign-in have separate profile IDs but the same empty
+// target. Use the profile the request will send, including for effort-only choices.
+function chatRecipient({ agent, profile, target, label, profileModel }) {
+  const engine = chatEngineLabel(agent);
+  const account = profile && directChatAccounts(state.chatAccounts, agent).find(row => row.id === profile);
+  const choice = !profile && target && catalogChoices(state.chatAccounts).find(c =>
+    matchesModel(c.model, { engine: agent, profile, model: target }));
+  const parts = account ? [engine, account.account_label || account.label, account.provider, profileModel]
+    : choice ? [choice.label] : [engine, target || label];
+  return [...new Set(parts.filter(Boolean).flatMap(part => part.split(" · ")))].join(" · ");
 }
 
 // Eva answers a message without a model, such as one from Telegram, with the model of its agent.
@@ -5003,7 +5008,7 @@ function answerWithDefault({ engine, profile }, question = null) {
   const again = question ? { text: question.content, question } : state.chatSendIssue && state.unsentMessage?.again;
   applyChatRoute(engine, profile, "");
   // The button named the model, so nothing asks again before this chat goes there.
-  state.chatSwitchAgreed = [composerKey(), engine, profile, modelTarget(engine, "")].join("\n");
+  state.chatSwitchAgreed = chatDestination().switchKey;
   renderKeepingFocus();
   if (again) sendChatMessage(again.text, undefined, true, again.question);
   else sendChatMessage(state.chatDraft);
@@ -6229,7 +6234,7 @@ function agentTerms() {
 
 const agentRevisionNow = () => state.agentSettings[state.chatDotId]?.revision || 0;
 
-const REVIEWED = ["agent", "profile", "selector", "project", "mode", "projectTools", "projectPolicy", "agentRouting", "nativeReview"];
+const REVIEWED = ["agent", "profile", "profileModel", "selector", "project", "mode", "projectTools", "projectPolicy", "agentRouting", "nativeReview"];
 const sameChoice = (a, b) => REVIEWED.every((name) => a[name] === b[name]);
 
 const unread = () => !state.chatLoaded && !state.chatNewDraft;
@@ -9777,6 +9782,10 @@ function chatDestination() {
   const row = profile && (lent || (api
     ? directChatAccounts(state.chatAccounts, agent).find((item) => item.id === profile)
     : signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile)));
+  // Changing an account's main model can keep its profile ID. A review of the
+  // old destination does not cover that change.
+  const profileModel = api && row?.model || "";
+  const switchKey = JSON.stringify([composerKey(), agent, profile, target, profileModel]);
   // No review when nothing leaves this computer or when the same model answers again.
   const localPin = space?.options?.local_model_only &&
     matchesModel(space.options.model, {engine:agent,profile,model:target});
@@ -9809,7 +9818,7 @@ function chatDestination() {
   // Eva's own models are all set up by this person, so a switch between them needs no question.
   const evaModel = m => !m || (m.route_engine === "harness" && !m.route_profile);
   const ask = review && !local && !sameModel && !(agent === "harness" && !profile && evaModel(prev) && evaModel(retry)) &&
-    !state.chatSwitchesAccepted.has(composerKey()) && state.chatSwitchAgreed !== [composerKey(), agent, profile, target].join("\n");
+    !state.chatSwitchesAccepted.has(composerKey()) && state.chatSwitchAgreed !== switchKey;
   // Other models answer when this account cannot.
   const covered = agent === "harness" && profile && !space?.options.model.engine && othersAnswer(profile, selector);
   const waitingForOmp = agent === "omp" && state.chatAccountsRequest?.ompOnly;
@@ -9910,7 +9919,7 @@ function chatDestination() {
     description: "Hosted Chat checks changes and commands. You can allow similar reads in this chat when offered.",
   }] : choices;
   return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
-    sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview };
+    sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview, profileModel, switchKey };
 }
 
 // Keep each agent's last choice in this conversation, including an explicit
@@ -9947,8 +9956,8 @@ async function reviewChatSwitch() {
   if (!(await confirmChatHandoff(destination, { send: false }))) return;
   if (state.needsSignIn || state.route.name !== "chat" || key !== composerKey() || revision !== currentSessionRevision()) return;
   const after = chatDestination();
-  if (after.agent !== destination.agent || after.profile !== destination.profile || after.target !== destination.target) return;
-  state.chatSwitchAgreed = [key, destination.agent, destination.profile, destination.target || ""].join("\n");
+  if (after.switchKey !== destination.switchKey) return;
+  state.chatSwitchAgreed = destination.switchKey;
   renderKeepingFocus();
   $("chat-input")?.focus();
 }
@@ -9960,9 +9969,7 @@ function confirmChatHandoff(destination, { send: sendsNow = true } = {}) {
   before?.remove();
   return new Promise(resolve => {
     const name = chatEngineLabel(destination.agent);
-    const chosen = destination.target && catalogChoices(state.chatAccounts).find(c =>
-      c.model.engine === destination.agent && c.model.model === destination.target);
-    const label = chosen?.label || name + " · " + (destination.target || destination.label);
+    const label = chatRecipient(destination);
     const cancel = el("button", { class: "btn", type: "button", text: "Cancel",
       on: { click: () => dialog.close("cancel") } });
     const always = el("input", { type: "checkbox", id: "chat-handoff-always" });
