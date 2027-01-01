@@ -2833,22 +2833,22 @@ async function runWalkthrough() {
     await sleep(50);
     auditView("machines");
 
-    // 6. Plugins + open a plugin row
-    window.location.hash = "#/plugins";
+    // 6. Connectors + open a plugin row
+    window.location.hash = "#/connectors";
     await waitFor(
       () => {
         const h1 = document.querySelector("#main-content h1");
-        return h1 && h1.textContent.trim() === "Plugins" && document.querySelector("details.disclosure-row");
+        return h1 && h1.textContent.trim() === "Connectors" && document.querySelector("#plugin-catalog details.disclosure-row");
       },
-      "Plugins heading and rows",
+      "Connectors heading and rows",
     );
     await sleep(50);
     auditView("plugins");
 
-    const pluginSummary = document.querySelector("details.disclosure-row > summary");
+    const pluginSummary = document.querySelector("#plugin-catalog details.disclosure-row > summary");
     if (pluginSummary) {
       pluginSummary.click();
-      await waitFor(() => document.querySelector("details.disclosure-row[open]"), "opened plugin row");
+      await waitFor(() => document.querySelector("#plugin-catalog details.disclosure-row[open]"), "opened plugin row");
       await sleep(50);
       auditView("plugins-row-open");
     }
@@ -3000,6 +3000,7 @@ fn per_view_loading_cost_audit_in_headless_browser() {
     let proxy = RecordingProxy::start(handle.addr(), None, None);
     let mut session = launch_cdp_session(browser_bin);
 
+    let catalog_ready = r##"document.querySelector("#main-content h1")?.textContent.trim() === "Connectors" && Boolean(document.querySelector("#plugin-catalog details.disclosure-row"))"##;
     let views = [
         // The side bar asks for other computers once it stands. That request belongs to this page.
         (
@@ -3032,11 +3033,8 @@ fn per_view_loading_cost_audit_in_headless_browser() {
             "Computers",
             r##"document.querySelector("#main-content h1")?.textContent.trim() === "Computers" && Boolean(document.querySelector(".machine-card"))"##,
         ),
-        (
-            "#/plugins",
-            "Plugins",
-            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Plugins" && Boolean(document.querySelector("details.disclosure-row"))"##,
-        ),
+        ("#/connectors", "Connectors", catalog_ready),
+        ("#/plugins", "Connectors (legacy link)", catalog_ready),
         (
             "#/settings",
             "Settings",
@@ -3121,10 +3119,11 @@ fn per_view_loading_cost_audit_in_headless_browser() {
                 assert!(!has("/api/approvals"), "Machines should not fetch approvals: {api_reqs:?}");
                 assert!(!has("/api/runs"), "Machines should not fetch runs: {api_reqs:?}");
             }
-            "#/plugins" => {
-                assert!(!has("/api/approvals"), "Plugins should not fetch approvals: {api_reqs:?}");
-                assert!(!has("/api/runs"), "Plugins should not fetch runs: {api_reqs:?}");
-                assert!(!has("/api/local/kits"), "Plugins tab should not eagerly fetch kits: {api_reqs:?}");
+            "#/connectors" | "#/plugins" => {
+                assert!(has("/api/local/plugins"), "Connectors should fetch the catalog: {api_reqs:?}");
+                assert!(!has("/api/approvals"), "Connectors should not fetch approvals: {api_reqs:?}");
+                assert!(!has("/api/runs"), "Connectors should not fetch runs: {api_reqs:?}");
+                assert!(!has("/api/local/kits"), "Connectors should not eagerly fetch kits: {api_reqs:?}");
             }
             "#/settings" => {
                 assert!(!has("/api/approvals"), "Settings should not fetch approvals: {api_reqs:?}");
@@ -8115,7 +8114,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,agents,usage,connectors,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates") {
+    if (chatItems !== "general,agents,usage,connectors,apps,models,chat-defaults,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8186,7 +8185,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,agents,usage,connectors,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,agents,usage,connectors,apps,models,chat-defaults,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8234,7 +8233,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,agents,usage,connectors,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route"
+      "general,agents,usage,connectors,apps,models,chat-defaults,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }

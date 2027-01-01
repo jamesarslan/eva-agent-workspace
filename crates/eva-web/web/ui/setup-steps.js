@@ -129,7 +129,7 @@ function signInButtons(view, agent, steps, kind = "primary") {
 }
 
 const lookAgain = view => view.button("Check again", () => send("/api/agents/setup",{ op:"check" }), "quiet");
-const connectButtons = view => screensHere ? [link("Open Connections","#/connections"), lookAgain(view)] : [elsewhere()];
+const connectButtons = view => screensHere ? [link("Open Connectors","#/connectors"), lookAgain(view)] : [elsewhere()];
 
 // Nothing can be signed in or run for a routine whose agent is archived.
 const archived = routine => {

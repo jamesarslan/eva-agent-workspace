@@ -1759,6 +1759,7 @@ const SETTINGS_SERVER_KEYS: &[&str] = &[
     "work_access",
     "chat_access",
     "browser_access",
+    "new_app_full_access",
     "fast_single_source",
     "local_socket",
     "public_url",

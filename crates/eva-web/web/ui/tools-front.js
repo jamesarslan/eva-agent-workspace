@@ -135,7 +135,7 @@ function voice() {
   return line("mic", "Voice", says, end);
 }
 
-export function toolsFront(apps) {
+export function toolsFront() {
   return stack(
     head("Included. Just ask in a chat."),
     el("ul", { class: "tool-list" },
@@ -145,7 +145,7 @@ export function toolsFront(apps) {
     head("Need one more step"),
     el("ul", { class: "tool-list" },
       voice(),
-      line("plugins", "Your apps", sub("Mail, calendar, code and more. They are listed below."), action("Choose", apps)),
+      line("plugins", "Your apps", sub("Mail, calendars, code and other services."), link("Browse apps", "#/connectors")),
       line("library", "Skills", sub("Ways of working that Eva reads when a job needs them."), link("Open skills", "#/market")),
       line("packs", "Packs", sub("Larger extras for this computer."), link("Open packs", "#/packs")),
       line("list", "Suggestions", sub("What Eva would like to remember or turn into a skill."),

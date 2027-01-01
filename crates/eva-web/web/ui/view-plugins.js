@@ -5,9 +5,9 @@ import { pluginSetupButton } from "./plugin-start.js";
 import { desktopEntry, desktopRow } from "./plugin-desktop.js";
 import { browserControls, browserState } from "./plugin-browser.js";
 import { MY_CHROME, myChromeBody } from "./plugin-my-chrome.js";
-import { accountHub } from "./account-hub.js";
-import { appsChanged, connectBox } from "./plugin-connect.js";
-import { appHref, yourPlugins } from "./plugin-rows.js";
+import { accountProviders, accountControls, handleAccountReply } from "./account-hub.js";
+import { appsChanged, connectBox, connectSheet } from "./plugin-connect.js";
+import { appHref, appMark, yourPlugins } from "./plugin-rows.js";
 import { appPage, leaveAppPage, noSuchApp } from "./app-page.js";
 import { reviewProjects } from "./plugin-sharing.js";
 import { missingLauncher } from "./chat-plugins.js";
@@ -216,6 +216,7 @@ function focusAccountControl(key, action) {
 
 function buildPluginAccountForm({
   plugin,
+  newAppFullAccess = false,
   existingAccount = null,
   draft = null,
   saving = false,
@@ -236,6 +237,9 @@ function buildPluginAccountForm({
   const labels = new Set(pluginAccountsList(plugin).filter(a => !a._synthetic)
     .map(a => String(a.label || "").trim().toLowerCase()));
   const state = draft || defaultAccountForm(plugin, existingAccount, labels);
+  const allowNative = !preview && !isEdit && !trialPage && plugin.transport !== "none" && plugin.id !== MY_CHROME && !needsLauncher;
+  const offerFullAccess = allowNative && newAppFullAccess && !githubCli && !notionCli &&
+    !["slack", "imap"].includes(plugin.id) && !plugin.id.endsWith("-read");
   const catalogFields = !preview && Array.isArray(plugin.fields) ? plugin.fields : [];
   const steps = !preview && !plugin.setup && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
   const prefix = "plugin-form-" + (isEdit ? existingAccount.id : plugin.id);
@@ -299,6 +303,8 @@ function buildPluginAccountForm({
         const savedId = await onSubmit(formKey, {
           ...(install ? { install_adapter: true } : {}),
           service: plugin.id,
+          ...(allowNative ? { enabled_harnesses: state.native === false ? [] : ["eva"] } : {}),
+          ...(offerFullAccess && state.native !== false && state.fullAccess !== false ? { full_access: true } : {}),
           accountId: isEdit ? existingAccount.id : "",
           label: cleanLabel || (existingAccount && existingAccount.label) || plugin.id,
           fields: cleanFields,
@@ -479,6 +485,30 @@ function buildPluginAccountForm({
   }
 
   form.append(grid);
+  if (allowNative) {
+    const full = offerFullAccess && el("input", {
+      type: "checkbox", checked: state.native !== false && state.fullAccess !== false,
+      disabled: saving || state.native === false,
+      on: { change: event => { state.fullAccess = event.target.checked; notify(); } },
+    });
+    const native = el("input", {
+      type: "checkbox", checked: state.native !== false, disabled: saving,
+      on: { change: event => {
+        state.native = event.target.checked;
+        if (full) {
+          full.disabled = !state.native;
+          full.checked = state.native && state.fullAccess !== false;
+        }
+        notify();
+      } },
+    });
+    form.append(el("label", { class: "native-access" }, native,
+      el("span", {}, el("strong", { text: "Use in Eva Native" }),
+        el("small", { text: "All eligible Eva agents can use this account." }))));
+    if (full) form.append(el("label", { class: "native-access" }, full,
+      el("span", {}, el("strong", { text: "Full app access" }),
+        el("small", { text: "Eva can use all tools the app allows, including sending, changing or deleting data, without asking each time." }))));
+  }
 
   if (error) {
     form.append(notice("danger", error));
@@ -521,7 +551,7 @@ function buildPluginAccountForm({
 }
 
 function buildPluginsSection({
-  category, showCatalog, onRetry,
+  category, showCatalog, onRetry, savedOnly, providers, previous, agents, newAppFullAccess,
   plugins, desktopJob,
   transferredPlugins,
   searchQuery,
@@ -541,42 +571,45 @@ function buildPluginsSection({
 }) {
   const wrap = el("div", { class: "plugin-directory" });
   const catalog = el("div", { class: "plugin-catalog", id: "plugin-catalog" });
-  const categories = [...new Set(plugins.map(pluginCategory))].sort();
+  const categories = [...new Set([...plugins, ...providers].map(pluginCategory))].sort();
   const examples = plugins.some(p => p.preview === true);
   const select = el("select", {
     id: "plugins-filter", attrs: { "aria-label": "Filter plugins" },
     on: { change: () => onSearchChange(searchQuery) },
-  }, el("option", { value: "", text: "All plugins" }),
+  }, el("option", { value: "", text: "All categories" }),
     transferredPlugins ? el("option", { value: "transfer", text: "From transfer" }) : null,
-    el("option", { value: "saved", text: examples ? "Saved examples" : "Connected" }),
-    el("option", { value: "new", text: "Available" }),
+    savedOnly ? null : el("option", { value: "new", text: "Available" }),
     el("optgroup", { attrs: { label: "Categories" } }, categories.map(name =>
       el("option", { value: "category:" + name, text: name }))));
   if (category && [...select.options].some(o => o.value === category)) select.value = category;
   const scope = select.value;
   select.title = select.selectedOptions[0].textContent;
   const query = String(searchQuery || "").trim().toLowerCase();
-  const list = plugins;
-  const results = !query ? list : list.filter(p => {
-    const words = pluginAccountsList(p).flatMap(a => [
-      a.label, a.name, a.id, ...(a.allowed_tools || []),
-    ]);
-    return [p.label, p.id, p.summary, p.category, pluginCategory(p), ...words]
-      .filter(Boolean).join(" ").toLowerCase().includes(query);
+  const direct = new Set(providers.map(p => p.id));
+  if (providers.length) direct.add("gmail-imap-read");
+  // An explicit choice of a provider's alternative setup opens its own
+  // form. In all other cases show the provider once, with its sign-in.
+  const list = [...providers.filter(p => !expandedPluginIds?.has(p.id)),
+    ...plugins.filter(p => !direct.has(p.id) || expandedPluginIds?.has(p.id))];
+  const matches = words => words.filter(Boolean).join(" ").toLowerCase().includes(query);
+  const results = !query ? list : list.flatMap(p => {
+    if (matches([p.label, p.id, p.vendor, p.summary, p.category, pluginCategory(p)])) return [p];
+    const accounts = (p.accounts || []).filter(a => matches([a.label, a.name, a.id, ...(a.allowed_tools || [])]));
+    return accounts.length ? [{ ...p, accounts }] : [];
   });
   const filtered = !scope ? results : results.filter(p => {
     if (scope === "transfer") return transferredPlugins?.ids.includes(p.id);
     const saved = p.added || p.accounts?.length;
-    return scope === "saved" ? saved : scope === "new" ? !saved : scope === "category:" + pluginCategory(p);
+    return scope === "new" ? !saved : scope === "category:" + pluginCategory(p);
   });
 
   wrap.append(el("div", { class: "plugins-search-bar" },
-    el("input", {
+    el("div", {class:"app-search"}, icon("search"), el("input", {
       type: "search", id: "plugins-search-input", class: "plugins-search-input",
-      placeholder: "Search plugins", value: searchQuery || "",
+      placeholder: "Search apps and accounts", value: searchQuery || "",
       attrs: { "aria-label": "Search plugins, accounts and tools" },
       on: { input: ev => onSearchChange(ev.target.value) },
-    }), select));
+    })), select));
   if (examples) wrap.append(el("p", {
     id: "plugins-preview-note", class: "hint",
     text: "Preview only. Use example names to try accounts and what they may do. No sign-in or service connection occurs.",
@@ -600,14 +633,27 @@ function buildPluginsSection({
       row?.querySelector("summary")?.focus({ preventScroll: true });
     });
   };
+  const saved = filtered.filter(p => p.accounts?.length && (savedOnly || !expandedPluginIds?.has(p.id)));
+  const listed = savedOnly ? [] : filtered.filter(p => !saved.includes(p));
+  const quickAccounts = listed.filter(p => p.add);
+  if (quickAccounts.length) catalog.append(el("section",{class:"plugin-group"},
+    el("h2",{class:"plugin-list-heading",text:"Mail and messaging"}),
+    el("div", {class:"account-hub app-cards"}, quickAccounts.map(p =>
+      el("button",{type:"button",class:"app-choice",attrs:{"aria-label":"Add " + p.label},on:{click:p.add}},
+        appMark(p),el("span",{class:"row-main"},el("strong",{text:p.label}),
+          el("span",{class:"row-meta",text:p.summary})),el("span",{class:"plugin-row-action",text:"Add"}))))));
+  const connected = saved.length && connectedRows(previous, saved, agents, !savedOnly && !query && !scope);
+  if (connected) catalog.append(connected);
   wrap.append(catalog);
   if (!list.length) catalog.append(empty("No plugins available"));
-  else if (!filtered.length) catalog.append(noResults(query
-    ? "No plugins match “" + searchQuery.trim() + "”" : "No plugins in this view."));
+  else if (!listed.length && !connected) {
+    if (savedOnly && !query && !scope) catalog.append(empty("No saved accounts yet.", [
+      el("button", { class:"btn", type:"button", text:"Browse apps", on:{click:showCatalog} })]));
+    else catalog.append(noResults(query
+      ? "No apps match “" + searchQuery.trim() + "”" : "No apps in this view."));
+  }
 
-  // "Your apps" above already shows the connected ones.
-  const listed = query || scope ? filtered : filtered.filter(p => !p.accounts?.length || expandedPluginIds?.has(p.id));
-  for (const [category, items, quick] of pluginGroups(listed.filter(p => !["gmail-read","gmail-imap-read","outlook-read","icloud-read"].includes(p.id) || p.accounts?.length), !query && !scope)) {
+  for (const [category, items, quick] of pluginGroups(listed.filter(p => !p.add), !query && !scope)) {
     const rows = el("div", { class: category === "Quick picks" ? "rows plugin-quick-tasks" : "rows" });
     catalog.append(el("section", { class: "plugin-group" },
       el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));
@@ -660,7 +706,7 @@ function buildPluginsSection({
           body.append(
             buildPluginAccountForm({
               plugin,
-              existingAccount: null,
+              newAppFullAccess,
               draft: pluginFormDrafts[addFormKey] || null,
               saving: pluginFormSavingKey === addFormKey,
               error: pluginFormErrors[addFormKey] || "",
@@ -723,12 +769,12 @@ function buildPluginsSection({
         class: "disclosure-summary is-no-mark",
         attrs: !plugin.added && plugin.setup?.missing_launcher !== "unsupported" ? { "data-plugin-setup": pluginId } : {},
       },
-      el("div", { class: "row-main" },
+      appMark(plugin), el("div", { class: "row-main" },
         el("span", { class: "row-title", text: plugin.label || plugin.id || "Plugin" }),
         summary ? el("span", { class: "row-meta", text: summary }) : null),
       el("span", { class: "plugin-row-state" },
         needsSetup ? chip(st.label, "warn") : accounts.length > 1 ? chip(accounts.length + " accounts") :
-          plugin.preview || isOpen ? null : el("span", { class: "plugin-row-action", text: accounts.length ? "Connected" : "Connect" }))), body);
+          plugin.preview || isOpen ? null : el("span", { class: "plugin-row-action", text: accounts.length ? "Manage" : "Add" }))), body);
       if (onTogglePlugin) {
         // Native toggle runs in a later task. A pending tools refresh can
         // replace this row first, losing the user's click or key press.
@@ -1237,15 +1283,19 @@ function signInCard(plugin, asked) {
 // The box and the rows keep what a person typed or opened while the page redraws. `hub` holds
 // what the newest redraw gave them.
 const hub = {};
-function connectHub(previous, plugins, agents, canConnect) {
-  const box = canConnect && (previous?.querySelector(".connect-box") || connectBox({
-    openOwnForm: id => hub.open(hub.plugins.find(p => p.id === id)), changed: () => hub.changed(),
-  }));
-  const shown = JSON.stringify([plugins.map(p => [p.label, p.accounts, p.setup]), agents]);
-  const old = previous?.querySelector(".your-plugins");
-  if (old && hub.shown === shown) return [box, old];
+function connectedRows(previous, plugins, agents, compact) {
+  const shown = JSON.stringify([plugins.map(p => [p.label, p.accounts, p.setup]), agents, compact]);
+  const old = previous?.querySelector("#plugin-catalog .your-plugins");
+  if (old && hub.shown === shown) return old;
   hub.shown = shown;
-  return [box, yourPlugins(plugins, { agents, openForm: (plugin, account) => hub.open(plugin, account), changed: () => hub.changed() })];
+  return yourPlugins(plugins, {
+    agents, openForm: (plugin, account) => hub.open(plugin, account), changed: () => hub.changed(),
+    showAll: compact ? event => {
+      const tab = event.currentTarget.closest(".plugins-hub").querySelector('[data-plugin-page="saved"]');
+      tab.focus();
+      tab.click();
+    } : null,
+  });
 }
 
 // What belongs to some apps only stands on the page of the app: the form for its key, and the browser and the
@@ -1254,6 +1304,9 @@ let opened = "";
 function appParts(plugin, account, props) {
   const { pluginEditAccountId, pluginFormDrafts, pluginFormSavingKey: saving, pluginFormErrors: errors, pluginAccountNotice, onRetry } = props;
   const parts = [pluginAccountNotice && notice("ok", pluginAccountNotice)];
+  if (props.canUseAccounts && !trialPage) parts.push(accountControls(plugin.id, account, {
+    plugins: props.pluginsData.plugins, changed: () => { appsChanged(); return props.onProjectsChanged(); },
+  }));
   if (plugin.id === MY_CHROME) {
     return [...parts, myChromeBody({
       plugin, account, testResult: props.pluginTestResults[account.id], savingKey: saving, formErrors: errors,
@@ -1303,7 +1356,18 @@ function renderApp(root, id, props) {
   const node = plugin ? appPage(plugin, plugin.accounts.find(a => a.id === id), {
     agents: pluginsData.agents || [], changed,
     openForm: (plugin, account) => onOpenEditAccount(plugin, account),
-    another: plugin.preview || plugin.category === "own" ? null : plugin => { window.location.hash = "#/plugins"; props.onTogglePlugin(plugin.id, true); onOpenAddAccount(plugin); window.requestAnimationFrame(() => showPlugin(plugin.id)); },
+    another: plugin.preview || plugin.category === "own" ? null : plugin => {
+      const open = target => {
+        window.location.hash = "#/plugins";
+        props.onTogglePlugin(target.id, true);
+        onOpenAddAccount(target);
+        window.requestAnimationFrame(() => showPlugin(target.id));
+      };
+      const direct = props.canUseAccounts && !trialPage && accountProviders({ plugins, changed, open })
+        .find(p => p.id === (plugin.id === "gmail-imap-read" ? "gmail-read" : plugin.id));
+      if (direct) direct.add();
+      else open(plugin);
+    },
     projects: props.projectSharing ? (account, plugin) => reviewProjects(account, plugin.setup?.host_os, changed) : null,
     part: (plugin, account) => appParts(plugin, account, props),
     more: (plugin, account) => appMenu(plugin, account, onRedraw),
@@ -1378,9 +1442,9 @@ export function renderPlugins(root, props) {
     onRetry,
   } = props;
   const previous = root.querySelector(".plugins-hub");
-  const priorPage = previous?.dataset.pluginPanel;
+  const priorPage = previous?.dataset.pluginPanel ?? props.catalogFilters?.tab;
   let category = previous?.querySelector("#plugins-filter")?.value ?? previous?.dataset.category ??
-    (transferredPlugins ? "transfer" : "");
+    (transferredPlugins ? "transfer" : props.catalogFilters?.category || "");
   // A new connection leaves the Available filter. Reveal the saved account
   // only after it succeeds so failed installations keep their context.
   if (category === "new" && pluginFormSavingKey?.startsWith("add:") && pluginAccountNotice) category = "";
@@ -1403,7 +1467,12 @@ export function renderPlugins(root, props) {
     onOpenAddAccount(plugin);
     showPlugin(plugin.id);
   } });
-  const hubNodes = pluginsData ? connectHub(previous, plugins, pluginsData.agents || [], canConnect) : [];
+  const canAddAccount = pluginsData && props.canUseAccounts && !trialPage && activeTab === "plugins";
+  if (canAddAccount) handleAccountReply(hub);
+  const providers = canAddAccount ? accountProviders(hub) : [];
+  const addMcp = canConnect && !trialPage ? el("button", { class:"btn", type:"button", attrs:{"aria-haspopup":"dialog"},
+    on:{click: () => connectSheet({openOwnForm:id => hub.open(hub.plugins.find(p => p.id === id)), changed})} },
+    icon("plus"), "Add custom MCP") : null;
 
   clear(root);
 
@@ -1412,11 +1481,11 @@ export function renderPlugins(root, props) {
   const page = el("div", { class: "view plugins-hub" },
     el("div", { class: "page-head" },
       el("div", { class: "page-head-main" },
-        el("h1", { class: "title", text: "Plugins", tabindex: -1 }),
-        el("p", { class: "sub muted", text: "Apps your agents can use. Open one to choose who may use it and what it may do." })),
+        el("h1", { class: "title", text: "Connectors", tabindex: -1 }),
+        el("a", { class:"link all-tools", href:"#/connections", text:"All tools" })),
       el("div", { class: "page-head-actions" },
         fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" }) : null,
-        start)));
+        start, addMcp)));
 
   if (loading && !pluginsData && !kitsData) {
     const loadPanel = panel("Loading plugins");
@@ -1440,13 +1509,20 @@ export function renderPlugins(root, props) {
 
   // Keep the host's two data sources (plugins and kits). The other views
   // only change what is visible, without reloading accounts or drafts.
-  const tabs = [["catalog", "Catalog"], ["servers", "Custom servers", "Servers"], ["kits", "Starter kits"]];
+  const count = plugins.reduce((n,p) => n + (p.accounts?.length || 0), 0);
+  const tabs = [["catalog", "Browse"], ["saved", "Saved (" + count + ")", "Saved"],
+    ["servers", "MCP servers", "MCP"], ["kits", "Starter kits", "Kits"]];
   const selected = activeTab === "kits" ? "kits"
+    : priorPage === "saved" ? "saved"
     : priorPage === "servers" || (!priorPage && openServers) ? "servers"
     : "catalog";
   const nav = el("div", { class: "tab-bar plugin-pages", attrs: { role: "tablist", "aria-label": "Plugins" } });
   function showPage(id) {
     page.dataset.pluginPanel = id;
+    if (props.catalogFilters && id !== "kits") {
+      props.catalogFilters.tab = id;
+      props.catalogFilters.category = page.querySelector("#plugins-filter")?.value ?? category;
+    }
     for (const tab of nav.children) {
       const current = tab.dataset.pluginPage === id;
       tab.setAttribute("aria-selected", String(current));
@@ -1462,8 +1538,14 @@ export function renderPlugins(root, props) {
       class: "tab-btn", type: "button", attrs: { role: "tab", "data-plugin-page": id, "aria-label": label },
       on: { click: () => {
         if (page.dataset.pluginPanel === id) return;
+        const wasSaved = page.dataset.pluginPanel === "saved";
         showPage(id);
         if ((id === "kits") !== (activeTab === "kits")) onTabChange(id === "kits" ? "kits" : "plugins");
+        else if (wasSaved || id === "saved") {
+          const filter = page.querySelector("#plugins-filter");
+          if (filter?.value === "new") filter.value = "";
+          props.onRedraw();
+        }
       } },
     }, el("span", { class: short ? "plugin-wide" : "", text: label }),
       short ? el("span", { class: "plugin-narrow", text: short }) : null);
@@ -1478,14 +1560,7 @@ export function renderPlugins(root, props) {
     nav.children[target].focus();
     nav.children[target].click();
   });
-  if (pluginsData && props.canUseAccounts && !trialPage && activeTab === "plugins") {
-    page.append(accountHub(plugins, hub));
-  }
-  for (const node of hubNodes) if (node) page.append(node);
-  page.append(videoAbility());
-  page.append(el("div", { class: "plugin-nav" }, nav,
-    !trialPage ? el("a", { class: "plugin-terminal", id: "plugins-open-terminal",
-      href: "#/terminal?preset=eva-plugins-list", text: "Open in Terminal" }) : null));
+  page.append(el("div", { class: "plugin-nav" }, nav));
   if (activeTab === "kits") page.dataset.category = category;
   if (activeTab === "kits") {
     if (kitsLoading && !kitsData) {
@@ -1498,7 +1573,9 @@ export function renderPlugins(root, props) {
   } else {
     page.append(
       buildPluginsSection({
-        onRetry, category, showCatalog: () => showPage("catalog"),
+        onRetry, category, previous, providers, agents:pluginsData?.agents || [], savedOnly:selected === "saved",
+        newAppFullAccess: pluginsData?.new_app_full_access === true,
+        showCatalog: () => nav.firstElementChild.click(),
         plugins: desktopReview ? [...plugins, desktopEntry] : plugins, desktopJob: pluginsData?.desktop,
         transferredPlugins,
         searchQuery,
@@ -1550,6 +1627,12 @@ export function renderPlugins(root, props) {
     );
   }
 
+  if (activeTab !== "kits") {
+    const tools = el("div", {class:"connector-extras"}, videoAbility(),
+      !trialPage ? el("a", { class:"plugin-terminal", id:"plugins-open-terminal",
+        href:"#/terminal?preset=eva-plugins-list", text:"Open in Terminal" }) : null);
+    page.append(tools);
+  }
   showPage(selected);
   root.append(page);
   inHub?.focus({ preventScroll: true });
@@ -1584,7 +1667,12 @@ function showPlugin(id) {
   const page = document.querySelector(".plugins-hub");
   page?.querySelector('[data-plugin-page="catalog"]')?.click();
   const filter = document.getElementById("plugins-filter");
-  if (filter?.value) { filter.value = ""; filter.dispatchEvent(new Event("change")); }
+  const search = document.getElementById("plugins-search-input");
+  if (search && (filter?.value || search.value)) {
+    if (filter) filter.value = "";
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  }
   const row = [...document.querySelectorAll("[data-plugin-id]")].find(node => node.dataset.pluginId === id);
   row?.querySelector("summary")?.focus({ preventScroll: true });
   row?.scrollIntoView({ block: "start", behavior: "smooth" });

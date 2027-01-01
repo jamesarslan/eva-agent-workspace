@@ -112,7 +112,7 @@ pub(crate) struct Options {
     color: String,
     avatar: String,
     portrait: String,
-    pinned: bool,
+    pub(crate) pinned: bool,
     style: Style,
     pub project: String,
     pub(crate) model: Model,

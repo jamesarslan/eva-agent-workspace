@@ -2,7 +2,7 @@
 // question answers, templates, routines, providers and Google Vertex. Pages remember their filters.
 const page = name => wait(() => document.body.dataset.page === name && !top(), name);
 const secret = "sk-" + "a1B2c3D4".repeat(5);
-const go = async name => { location.hash = "#/" + name; await page(name.split("?")[0]); };
+const go = async (name, view = name.split("?")[0]) => { location.hash = "#/" + name; await page(view); };
 
 // Computers. A running check redraws the page around the form.
 const computer = name => [...document.querySelectorAll(".machine-card")].find(c => q("h2", c).textContent === name);
@@ -59,7 +59,7 @@ await wait(() => !top() && !stored(), "closed remote sessions");
 const ids = ["a", "b"].map(letter => letter.repeat(16));
 answers["GET /api/local/plugins"] = () => Response.json({
   agents: [{ id: "eva", policy_accounts: ids, enabled: true }],
-  plugins: [{ label: "Browser", transport: "stdio", accounts: ids.map((id, i) => ({
+  plugins: [{ label: "Browser", category: "browser", transport: "stdio", accounts: ids.map((id, i) => ({
     id, label: ["Docs", "Research"][i], ready: true, enabled_harnesses: ["eva", "omp", "pi"],
     omp_chat_tools: ["inspect_page"], pi_chat_tools: ["inspect_page"] })) }],
 });
@@ -501,15 +501,21 @@ check((await wait(() => q('[aria-label="Search agents"]'), "Agents again")).valu
 await wait(() => q("#main-content").textContent.includes("No matching agents."), "the filtered agents");
 await go("models?tab=library");
 type(await wait(() => q("#models-search"), "Models"), "local");
-await go("connections");
-type(await wait(() => q('[aria-label="Search connections"]'), "Connections"), "notion");
-// The accounts of models stand on the page Models, and nowhere a second time.
-check(![...document.querySelectorAll('[aria-label="Connection type"] button')].some(b => b.textContent.startsWith("Models")), "Connections lists models, too");
-[...document.querySelectorAll('[aria-label="Connection type"] button')].find(b => b.textContent.startsWith("Apps")).click();
+await go("connectors", "plugins");
+type(await wait(() => q("#plugins-search-input"), "Connectors"), "Research");
+// Model accounts belong to Models. Connector filters should include the saved app only.
+check(![...document.querySelectorAll(".plugin-pages button, #plugins-filter option")].some(b => b.textContent.startsWith("Models")),
+  "Connectors lists models, too");
+const category = q("#plugins-filter");
+category.value = "category:Browsers";
+category.dispatchEvent(new Event("change"));
+q('[data-plugin-page="saved"]').click();
 await go("models?tab=library");
 check((await wait(() => q("#models-search"), "the library")).value === "local", "Models forgot its search");
-await go("connections");
-check(q('[aria-label="Search connections"]').value === "notion" &&
-  q('[aria-label="Connection type"] [aria-pressed=true]').textContent.startsWith("Apps"), "Connections forgot its filters");
+await go("connectors", "plugins");
+const search = await wait(() => q("#plugins-search-input"), "Connectors again");
+check(search.value === "Research" && q("#plugins-filter").value === "category:Browsers" &&
+  q('[data-plugin-page="saved"][aria-selected="true"]'), "Connectors forgot its filters");
+check(q('[data-your-plugin="' + ids[1] + '"]') && !q('[data-your-plugin="' + ids[0] + '"]'), "the filters lost the chosen account");
 check(!bar() && !stored(), "a filter became a draft");
 return "ok";

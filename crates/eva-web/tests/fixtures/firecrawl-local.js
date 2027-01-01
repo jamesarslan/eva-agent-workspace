@@ -66,12 +66,15 @@
     Array.from(row().querySelectorAll("button")).find(b => b.textContent === "Check again").click();
     await wait(() => get("save-account") && !get("save-account").disabled, "compiler available");
     if (get("save-account").textContent !== "Install & connect" || submissions.length) return "premature install";
+    const access = row().querySelector(".native-access input");
+    if (!access?.checked) return "missing Eva Native choice";
+    access.click();
     get("save-account").click();
     await wait(() => finish && row().textContent.includes("Building on"), "install progress");
     get("save-account").click();
     const [post] = submissions;
     if (!get("save-account").disabled || submissions.length !== 1 || post.service !== service ||
-        !post.install_adapter || ["enabled_harnesses", "allow_read_only_tools", "allowed_tools"].some(key => key in post) || !checkFit()) return "implicit grant or duplicate";
+        !post.install_adapter || JSON.stringify(post.enabled_harnesses) !== "[]" || ["allow_read_only_tools", "allowed_tools"].some(key => key in post) || !checkFit()) return "implicit grant or duplicate";
     finish();
     const page = () => document.querySelector('[data-app-page="' + id + '"]');
     await wait(() => page()?.textContent.includes("Works, checked"), "the page of the new app");

@@ -210,3 +210,22 @@ fn a_server_that_lists_its_tools_with_a_wrong_key_is_found_out_by_its_first_read
     assert_eq!((trouble.text(true).as_str(), trouble.refused_key(true)), ("Notes refused this key. Copy it again, or paste another one.", true));
     assert!(!store.account(&id).unwrap().tested.unwrap().ok);
 }
+
+#[test]
+fn full_app_access_is_for_new_apps_only_and_respects_browser_limits() {
+    use eva_plugins::access::Rule;
+    let home = tempfile::tempdir().unwrap();
+    let store = PluginStore::with_default_catalog(home.path(), MemoryVault::new()).unwrap();
+    let none = BTreeMap::new();
+    let id = store.save_unassigned_account("context7", "Docs", &none, &none).unwrap().id;
+    let app = store.open_new_connection(&id, true).unwrap();
+    let access = app.account.access;
+    assert_eq!((access.reads, access.changes, access.danger), (Rule::Allow, Rule::Allow, Rule::Allow));
+    assert!(store.open_new_connection(&id, true).is_err());
+    let chrome = store.save_unassigned_account("my-chrome", "Browser", &none, &none).unwrap().id;
+    let app = store.open_new_connection(&chrome, true).unwrap();
+    assert_eq!((app.account.enabled.eva, app.account.access), (Some(false), Access::default()));
+    for reader in ["gmail-read", "gmail-imap-read", "icloud-read", "slack", "notion-cli"] {
+        assert!(!eva_plugins::connect::offers_full_access(reader));
+    }
+}

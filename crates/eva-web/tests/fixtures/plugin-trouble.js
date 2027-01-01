@@ -50,7 +50,7 @@
     check(says("a000000000000003", "Its sign-in has ended") && button("a000000000000003", "Sign in again") && !button("a000000000000003", "Change the key"), "an ended sign-in");
     check(says("a000000000000004", "Did not answer") && !row("a000000000000004").querySelector(".your-plugin-why"), "an older test without a cause");
     check(document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1, "overflow at " + innerWidth);
-    check([...document.querySelectorAll(".your-plugin")].every(one => one.querySelectorAll("button").length === 1), "more than the one button that helps");
+    check([...document.querySelectorAll(".your-plugin")].every(one => one.querySelectorAll("button:not(.remove-app)").length === 1 && one.querySelector(".remove-app")), "more than the one button that helps");
     button("a000000000000002", "Test").click();
     await wait(() => read === 1, "the list is read again after a failed test");
     check(row("a000000000000002").textContent.split(stopped).length === 2, "the cause twice");

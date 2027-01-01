@@ -1,22 +1,23 @@
 // The one list of the side bar: chats and Work of this Eva together, and every other computer below
 // (hub.js). What needs somebody stands on top. The rest goes by what the person wrote last, so
 // nothing jumps while an agent works. eva-d sends the rows (other-evas.js asks for them).
-import { el, formatDateTime } from "./dom.js";
+import { announce, el, formatDateTime } from "./dom.js";
 import { icon } from "./components.js";
+import { avatar } from "./companions.js";
 import { known, mine, onForget, redraw, refreshMine, showEvery, view } from "./other-evas.js";
 import { placeComputers } from "./hub.js";
 import { moreButton } from "./menu.js";
 import { DEFAULT_THREAD_ID, readPinnedChats } from "./chat-pins.js";
 import { buildProjectHistory } from "./view-projects.js";
-import { readPref, writePref } from "./studio.js";
+import { flash, readPref, writePref } from "./studio.js";
 
 // So many rows before More. Beside other computers it is fewer, so that these stay in sight.
 const FEW = 16, FEW_BESIDE = 7;
 // Somebody with fewer chats may have some in another program.
 const BEGINS = 6;
 const first = new Map(); // When each row had last changed as this page first saw it, or was last open.
-let host = null, every = false, drawn = "";
-onForget(() => { first.clear(); every = false; drawn = ""; });
+let host = null, every = false, allBots = false, drawn = "";
+onForget(() => { first.clear(); every = allBots = false; drawn = ""; });
 
 const time = text => Date.parse(text) || 0;
 const works = row => row.state === "running" || row.state === "starting";
@@ -103,16 +104,63 @@ function fold(name, text, draw, content) {
   open ? content() : null];
 }
 
+// A sidebar pin is a choice on this device. Until the person makes one, follow the agent's
+// own pin. Never update a whole agent profile just to rearrange the list on a phone.
+function bots(rows, drafts, draw) {
+  const pins = readPref("botPins", {});
+  const list = host.bots().map(bot => {
+    const saved = pins[bot.dot.id];
+    return { ...bot, pinned: typeof saved === "boolean" ? saved : !!bot.prefs?.options?.pinned };
+  }).sort((a, b) => Number(b.pinned) - Number(a.pinned) || Number(!!b.prefs?.custom) - Number(!!a.prefs?.custom));
+  const create = "#/agents?new=1";
+  const box = el("section", { class: "rail-bots", attrs: { "aria-label": "Bots" } },
+    el("div", { class: "rail-bots-head" },
+      el("a", { href: "#/agents", text: "Bots", title: "Manage bots and agents", attrs: { "data-key": "manage bots" } }),
+      el("a", { class: "rail-bot-action", href: create, title: "Create a bot", attrs: {
+        "aria-label": "Create a bot", "data-key": "create bot" }, on: { click: event => {
+          if (location.hash !== create || event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+          event.preventDefault();
+          document.getElementById("create-agent")?.click();
+        } } }, icon("plus"))));
+  const compact = list.filter((bot, index) => index < 3 || bot.pinned || bot.active);
+  for (const { dot, prefs, active, pinned } of allBots ? list : compact) {
+    const { id, name } = dot;
+    const draft = drafts.fresh.find(d => d.agent === id);
+    const last = rows.find(row => row.kind === "chat" && row.agent === id && !row.archived);
+    const label = active ? "Return to " + name : draft ? "Resume draft with " + name :
+      last ? "Resume chat with " + name : "New chat with " + name;
+    const open = el("button", { class: "rail-bot-open", type: "button", title: label,
+      attrs: { "aria-label": label, "aria-current": active ? "location" : null, "data-key": "bot " + id },
+      on: { click: () => host.openBot(id, { last, draft }) } }, avatar(dot, prefs), el("span", { class: "rail-bot-name", text: name }));
+    const action = (text, mark, click, attrs = {}) => el("button", { class: "rail-bot-action", type: "button", title: text,
+      attrs: { "aria-label": text, "data-key": "bot " + mark + " " + id, ...attrs }, on: { click } }, icon(mark));
+    const pin = action((pinned ? "Unpin " : "Pin ") + name + " on this device", "pin", () => {
+      writePref("botPins", { ...readPref("botPins", {}), [id]: !pinned });
+      if (readPref("botPins", {})[id] !== !pinned) return flash("This browser could not save the pin.");
+      if (pinned && list.length > 3) allBots = true;
+      draw();
+      if (document.activeElement?.dataset.key === "bot pin " + id) document.activeElement.scrollIntoView({ block: "nearest" });
+      announce(name + (pinned ? " unpinned" : " pinned") + " on this device.");
+    }, { "aria-pressed": String(pinned) });
+    box.append(el("div", { class: "rail-bot" + (active ? " is-active" : ""), attrs: { "data-bot": id } },
+      open, (active || draft || last) && action("New chat with " + name, "plus", () => host.openBot(id, { fresh: true })), pin));
+  }
+  if (list.length > compact.length) box.append(el("button", { class: "agent-chats-more", type: "button",
+    text: allBots ? "Show fewer bots" : "Show all bots", attrs: { "aria-expanded": String(allBots), "data-key": "more bots" },
+    on: { click: () => { allBots = !allBots; draw(); } } }));
+  return box;
+}
+
 function content(draw) {
   const seen = mine(), drafts = host.drafts(), pins = readPinnedChats();
-  if (!seen) return [el("p", { class: "agent-chats-note", text: "Reading your chats…" })];
+  const nodes = [bots(seen?.rows || [], drafts, draw)];
+  if (!seen) return [...nodes, el("p", { class: "agent-chats-note", text: "Reading your chats…" })];
   const asked = new Set(seen.asks.map(keyOf));
   const rows = seen.rows.filter(row => !asked.has(keyOf(row)));
   const pinned = rows.filter(row => pins.has(row.id)), rest = rows.filter(row => !pins.has(row.id));
   const few = known().length ? FEW_BESIDE : FEW;
   const kept = row => host.isOpen(row) || works(row) || drafts.threads.has(chatId(row));
   const shown = every ? rest : rest.filter((row, at) => at < few || kept(row));
-  const nodes = [];
   if (pinned.length) nodes.push(label("Pinned"), ...pinned.map(row => rowOf(row, drafts, pins)));
   // Only where the words would go, never what they are.
   for (const { agent, project } of drafts.fresh) {
@@ -153,7 +201,8 @@ function content(draw) {
 
 /** Everything that the list shows: without a change it stays as it is, with an open menu and the focus. */
 const picture = () => JSON.stringify([mine()?.mark, every, host.shown(), [...readPinnedChats()], [...host.drafts().threads], host.drafts().fresh,
-  host.projects(), readPref("listProjects", false), host.archive.mark(), known().length > 0, new Date().toDateString(), host.dots()]);
+  host.projects(), readPref("listProjects", false), host.archive.mark(), known().length > 0, new Date().toDateString(), host.dots(),
+  allBots, readPref("botPins", {})]);
 
 /** Draw it again when something on this page changed: another chat is open, a draft began. */
 export function drawList() { if (host && picture() !== drawn) redraw(); }

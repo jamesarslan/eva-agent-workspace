@@ -52,7 +52,7 @@ export function inShort(report) {
   const does = { reads: "reads", changes: "changes things", danger: "deletes, sends or pays" };
   const noun = { reads: "reading", changes: "changes", danger: "deleting, sending or paying" };
   if (off.length === 3) return "All its tools are off.";
-  if (alone.length === 3) return "It does everything without a question.";
+  if (alone.length === 3) return "All tool groups are set to Allow. Some tools can still require approval.";
   if (asks.length === 3) return "It asks before each step.";
   const parts = [alone.length && list(alone.map(id => does[id])) + " alone",
     asks.length && "asks before " + (asks.length === 2 && asks[0] === "changes" ? "changes" : list(asks.map(id => noun[id])))].filter(Boolean);

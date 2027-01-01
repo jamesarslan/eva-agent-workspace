@@ -448,6 +448,16 @@ fn the_list_has_chats_and_work_with_what_waits_on_top() {
 }
 
 #[test]
+fn sidebar_bots_open_the_right_composer_and_offer_the_available_editor() {
+    run_after(
+        "sidebar bots",
+        include_str!("fixtures/sidebar-bots-setup.js"),
+        include_str!("fixtures/sidebar-bots.js"),
+        &[(1280, 800, false), (320, 740, true)],
+    );
+}
+
+#[test]
 fn an_empty_chat_greets_with_questions_that_fit_the_agent_and_sends_none_by_itself() {
     run_at(
         "#/chat",

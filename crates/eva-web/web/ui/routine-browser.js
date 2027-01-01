@@ -27,7 +27,7 @@ export const chosenBrowser = ({ sites, browser }) => screensHere && sites?.trim(
 const terms = sites => el("p", { class:"browser-terms", text:"This routine may open " + (list(sites) || "the websites you list") +
   " in your own Chrome, with the sign-ins you have there. It only opens and reads them, in tabs of its own that it closes again. " +
   "It cannot click, type, send or open other websites. The text of those pages goes to the model of this agent, and your other tabs never reach it. " +
-  "You can end this on the routine’s page at any time, or for every routine with Stop sharing in Plugins." });
+  "You can end this on the routine’s page at any time, or for every routine with Stop sharing in Connectors." });
 
 /** Both browsers as one choice. Choosing Chrome shows what the person agrees to. */
 export function browserChoice({ key, value, sites, hasChrome, owner, disabled = false, onChange }) {

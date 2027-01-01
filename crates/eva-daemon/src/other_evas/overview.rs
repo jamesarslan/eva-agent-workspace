@@ -28,9 +28,10 @@ fn agents(st: &AppState) -> Result<Vec<AgentLine>, String> {
     let used = last_used(&st.db)?;
     let clean = |text: &str| st.db.secrets_vault.scrub_output(text);
     let in_use = |d: &db::DotProfile| d.enabled && !saved.get(&d.id).is_some_and(|p| p.archived);
-    Ok(st
-        .db
-        .list_dots()?
+    // Keep saved bot shortcuts near the top even on peers without a pin field.
+    let mut dots = st.db.list_dots()?;
+    dots.sort_by_key(|d| !saved.get(&d.id).is_some_and(|p| p.options.pinned));
+    Ok(dots
         .into_iter()
         .filter(in_use)
         .map(|d| {

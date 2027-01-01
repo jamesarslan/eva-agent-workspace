@@ -164,6 +164,9 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
   const held = { ...keys };
   let withKey = !server.known && Boolean(held.access_key), signInAt = "", problem = "", another = false;
   const accounts = server.accounts || [];
+  const full = server.new_app_full_access && !server.own_form
+    ? el("input", { type: "checkbox", checked: true }) : null;
+  const grant = () => full?.checked ? { full_access: true } : {};
   const account = accounts.find(a => a.agents.includes(chat?.agent)) || accounts[0];
   const agent = chat?.name;
   const label = el("input", { class: "studio-input", value: server.label, maxLength: 50, attrs: { "aria-label": "Name" } });
@@ -194,7 +197,17 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
       row(inBrowser(), action("Use a key instead", () => choose(true), "quiet"), help()), afterwards());
   }
 
-  const afterwards = () => sub("After that Eva’s agents can use it. " + (server.known ? "It reads alone and asks before changes." : "It asks before each step."));
+  const afterwards = () => {
+    const standard = "After that Eva’s agents can use it. " + (server.known ? "It reads alone and asks before changes." : "It asks before each step.");
+    if (!full) return sub(standard);
+    const detail = sub("");
+    const explain = () => { detail.textContent = full.checked
+      ? "Agents with access may send, change or delete data without asking. The app’s own limits still apply."
+      : standard; };
+    full.onchange = explain;
+    explain();
+    return stack(el("label", { class: "row" }, full, "Full app access"), detail);
+  };
 
   const help = () => server.docs_url && el("a", { class: "studio-action quiet", href: server.docs_url, target: "_blank", rel: "noreferrer", text: "Help from the maker" });
 
@@ -293,7 +306,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     announce(wait);
     try {
       const done = await api("connect", { ...source, label: server.known ? "" : label.value, fields, secrets,
-        with_key: withKey && !server.known, keys: held, account: again ? account.id : "" });
+        with_key: withKey && !server.known, keys: held, account: again ? account.id : "", ...(again ? {} : grant()) });
       if (done.ok) return again ? renewed(done) : works(done);
       problem = done.problem;
       if (done.sign_in_at && !withKey) { signInAt = done.sign_in_at; problem = ""; }
@@ -311,7 +324,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
 
   function signIn() {
     problem = "";
-    card.replaceChildren(title(), code(), signInBox({ ...source, label: server.known ? "" : label.value }, { done: works, stopped: text => { problem = text; form(); } }));
+    card.replaceChildren(title(), code(), signInBox({ ...source, ...grant(), label: server.known ? "" : label.value }, { done: works, stopped: text => { problem = text; form(); } }));
   }
 
   function renewed(done) {
@@ -327,7 +340,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     const status = stack(), can = el("span"), rules = appRules(app, { changed: () => { say(); appsChanged(); } });
     const barred = chat?.agent && !agents.some(a => a.id === chat.agent && a.can_use);
     const able = agents.filter(a => a.can_use);
-    const all = able.length === agents.length ? "All of Eva’s agents can use it." : able.length ? names(able.map(a => a.name)) + " can use it." : "No agent can use it yet, because their settings allow no apps.";
+    const all = !able.length ? "No agent has access yet." : able.length === agents.length ? "All of Eva’s agents can use it." : names(able.map(a => a.name)) + " can use it.";
     let who = all;
     const say = () => { can.textContent = who + " " + inShort(rules.now()); };
     const look = letItLook(app) && action(letItLook(app), async () => { await rules.letLook(); look.remove(); });
@@ -342,7 +355,7 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     card.replaceChildren(row(el("strong", { text: label + " is ready" }), chip(count(toolCount(app), "tool"), "ok")),
       el("p", { class: "app-line" }, can, change),
       app.looks_only ? sub("It is connected for looking only. Its page has the button that lets it make changes.") : "",
-      barred ? note(agent + " cannot use it, because its settings allow no apps.", "warn") : "",
+      barred ? note(agent + " does not have access to this app.", "warn") : "",
       more, status, row(look, action("Done", () => {
         card.replaceChildren(row(el("strong", { text: label + " is ready" }), link("Open its page", pageOf(id))));
         changed(true);
@@ -352,8 +365,8 @@ function serverCard(server, source, { openOwnForm, useKey, chat, changed, reread
     changed(false, id);
   }
 
-  // The row already shows the whole command, so nothing is left to ask.
-  const ready = !server.own_form && !server.missing_program && !server.fields.some(f => f.required || f.secret);
+  // An imported command still needs to show the choice before a full grant.
+  const ready = !full && !server.own_form && !server.missing_program && !server.fields.some(f => f.required || f.secret);
   if (open) form();
   else card.replaceChildren(title(server.connected.length ? chip("In Eva", "ok") : null, chip(names(server.programs))), code(server.runs),
     server.connected.length ? "" : row(action("Use in Eva too", () => ready ? connect() : form())));

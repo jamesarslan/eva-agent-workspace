@@ -1,18 +1,4 @@
 /* The box that connects any app, and the short rows of connected apps. */
-.account-hub { margin-bottom: var(--space-7); min-width: 0; grid-template-columns: minmax(0, 1fr); }
-.account-hub strong { overflow-wrap: anywhere; min-width: 0; }
-.account-hub .studio-heading, .account-hub h3 { margin: 0; }
-.account-hub h3 { padding-top: var(--space-5); border-top: 1px solid var(--border); font-size: var(--text-base); }
-.saved-accounts > .studio-stack + .studio-stack { padding-top: var(--space-4); border-top: 1px solid var(--border); }
-.saved-accounts > .studio-stack > .studio-row { justify-content: space-between; }
-.saved-accounts .studio-stack:empty { display: none; }
-@media (max-width: 550px) {
-  .account-hub > .studio-row, .saved-accounts .studio-row .studio-row {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%;
-  }
-  .saved-accounts .studio-action:last-child:nth-child(odd) { grid-column: 1 / -1; }
-  .account-hub .studio-action { min-height: 44px; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-}
 .connect-box { display: grid; gap: var(--space-5); margin-bottom: var(--space-7); }
 .plugin-group .connect-box { margin-bottom: 0; }
 .connect-line { display: flex; align-items: flex-start; gap: var(--space-4); }

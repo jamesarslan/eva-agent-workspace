@@ -165,7 +165,7 @@
     await wait(() => query("#chat-input"), "return to Chat");
     command("/settings show me skills");
     query("#guide-result a").click();
-    await wait(() => query('[role=tab][aria-selected=true]')?.innerText.includes("Starter kits"), "skills destination");
+    await wait(() => query('[role=tab][data-plugin-page="kits"][aria-selected=true]')?.getAttribute("aria-label") === "Starter kits", "skills destination");
     check(!dialog(), "guide closed on navigation");
     location.hash = "#/settings";
     await wait(() => query("#settings-guide-open"), "Settings entry");

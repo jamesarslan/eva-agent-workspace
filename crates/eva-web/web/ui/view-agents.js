@@ -939,11 +939,17 @@ export function renderAgents(host, { params = {}, updated, onChat, quickAgent, d
     } catch { problem.replaceChildren(note("Choose a valid Eva template file under 100 KB.","error")); }
     file.value="";
   };
+  const create = action("New agent",()=>{
+    if (desktop) editor();
+    else if (quickAgent) quickAgent(null,ready,id=>load(id));
+    else flash("Create an agent on the computer running Eva.");
+  },"primary","plus");
+  create.id = "create-agent";
   const top=el("header",{class:"studio-mast"},
     row(el("h1",{text:"Agents"}),refresh,status),
     row(file,link("Usage","#/usage"),desktop && action("Import template",()=>file.click()),
       desktop && quickAgent && action("Quick setup",()=>quickAgent(null,ready,id=>load(id))),
-      action("New agent",()=>quickAgent && !desktop ? quickAgent(null,ready,id=>load(id)) : editor(),"primary","plus")));
+      create));
   async function done(id,message) {
     flash(message);
     if (!ready()) return;
@@ -1109,7 +1115,7 @@ export function renderAgents(host, { params = {}, updated, onChat, quickAgent, d
           }
           editor(dot,{section:params.section,suggestion});
         }
-        else if (params.new==="1") editor();
+        else if (params.new==="1") create.click();
       }
     } catch(e) {
       if (!ready() || own!==generation) return;

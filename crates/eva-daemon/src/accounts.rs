@@ -27,6 +27,8 @@ pub(crate) enum Action {
         account: String,
     },
     GmailPassword {
+        #[serde(default)]
+        enabled_for_eva: bool,
         label: String,
         username: String,
         password: String,
@@ -40,6 +42,8 @@ pub(crate) enum Action {
         enabled: bool,
     },
     Begin {
+        #[serde(default)]
+        enabled_for_eva: bool,
         provider: String,
         label: String,
     },
@@ -49,6 +53,8 @@ pub(crate) enum Action {
         code: String,
     },
     Icloud {
+        #[serde(default)]
+        enabled_for_eva: bool,
         label: String,
         username: String,
         password: String,
@@ -61,6 +67,7 @@ struct Wait {
     origin: String,
     label: String,
     browser: String,
+    enabled_for_eva: bool,
     flow: Pending,
 }
 #[derive(Default)]
@@ -105,6 +112,9 @@ fn label_of(label: String) -> Result<String, &'static str> {
 fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Value, &'static str> {
     let dir = st.db.data_dir();
     let store = PluginStore::open_default(&dir).map_err(|_| "Eva could not open Accounts.")?;
+    // Older clients never displayed the sharing choice. Leave those grants off.
+    // For OAuth bind it to the initiating request, never to the return page.
+    let mut share = false;
     let id = match action {
         Action::List => {
             let providers = ["gmail-read", "outlook-read", "slack"]
@@ -113,6 +123,7 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
                 .collect::<Vec<_>>();
             return Ok(json!({
                 "configured": providers,
+                "supports_eva_access": true,
                 "setup": {
                     "gmail-read": "https://console.cloud.google.com/auth/clients",
                     "gmail-imap-read": "https://myaccount.google.com/apppasswords",
@@ -122,7 +133,11 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
                 }
             }));
         }
-        Action::Begin { provider, label } => {
+        Action::Begin {
+            provider,
+            label,
+            enabled_for_eva,
+        } => {
             let label = label_of(label)?;
             let (flow, open, state, browser) = Pending::begin(&dir, &provider, &origin)?;
             let wait = Wait {
@@ -130,6 +145,7 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
                 origin,
                 label,
                 browser: browser.clone(),
+                enabled_for_eva,
                 flow,
                 expires: Instant::now() + Duration::from_secs(600),
             };
@@ -148,13 +164,16 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
                 .lock()
                 .map_err(|_| AGAIN)?
                 .claim(&state, &browser, &origin, &actor)?;
+            share = wait.enabled_for_eva;
             wait.flow.finish(&store, &code, &wait.label)?
         }
         Action::Icloud {
             label,
             username,
             password,
+            enabled_for_eva,
         } => {
+            share = enabled_for_eva;
             let label = label_of(label)?;
             let username = username.trim().to_owned();
             let password = password.trim().to_owned();
@@ -183,7 +202,9 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
             label,
             username,
             password,
+            enabled_for_eva,
         } => {
+            share = enabled_for_eva;
             let label = label_of(label)?;
             let user = username.trim().to_owned();
             let password = password.replace(' ', "");
@@ -267,10 +288,59 @@ fn run(st: AppState, actor: String, origin: String, action: Action) -> Result<Va
     };
     st.db
         .append_audit(&actor, "account_connected", &format!("account={id}"));
+    let on = share && enable_new_reader(&store, &id).is_ok();
+    if share {
+        st.db.append_audit(
+            &actor,
+            "connector_access",
+            &format!("account={id} enabled={on}"),
+        );
+    }
     eva_local::invalidate_plugins_cache();
-    Ok(
-        json!({"account":id,"message":"Connected and verified. Choose access under Accounts in Tools."}),
-    )
+    let message = match (share, on) {
+        (_, true) => "Connected. Eva can read this account.",
+        (true, false) => {
+            "Account saved. Eva could not enable access. Choose Manage access to review it."
+        }
+        _ => "Connected. Choose Manage access to share this account.",
+    };
+    Ok(json!({"account":id,"enabled_for_eva":on,"message":message}))
+}
+
+// This runs only on a fresh, verified account. Narrow the audience and set
+// the permitted read tools before switching on the engine.
+fn enable_new_reader<V: eva_plugins::Vault>(
+    store: &PluginStore<V>,
+    id: &str,
+) -> Result<(), &'static str> {
+    let a = store.account(id).map_err(|_| AGAIN)?;
+    if a.enabled.eva != Some(false)
+        || a.enabled.only_for.is_some()
+        || a.enabled.paused
+        || a.enabled.harnesses.values().any(|&on| on)
+        || a.enabled.freehand_chat_only
+    {
+        return Err(AGAIN);
+    }
+    if a.service != "slack" {
+        return set_reader(store, id, true);
+    }
+    store
+        .set_only_for(id, Some(eva_plugins::OnlyFor::Agents(vec!["eva".into()])))
+        .map_err(|_| AGAIN)?;
+    store
+        .set_allowed_tools(
+            id,
+            &[
+                "channels_me",
+                "conversations_history",
+                "conversations_replies",
+            ],
+        )
+        .map_err(|_| AGAIN)?;
+    store
+        .set_account_engines(id, true, &Default::default())
+        .map_err(|_| AGAIN)
 }
 // Restrict the audience before enabling the native engine. Never broaden
 // an existing grant to another assistant or program.
@@ -341,6 +411,44 @@ pub(crate) async fn handle(
 mod tests {
     use super::*;
     #[test]
+    fn new_connection_sharing_is_a_choice_for_eva_only() {
+        let old: Action =
+            serde_json::from_value(json!({"action":"begin","provider":"slack","label":"Team"}))
+                .unwrap();
+        assert!(matches!(
+            old,
+            Action::Begin {
+                enabled_for_eva: false,
+                ..
+            }
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            PluginStore::with_default_catalog(tmp.path(), eva_plugins::MemoryVault::new()).unwrap();
+        let row = store
+            .save_unassigned_account(
+                "slack",
+                "Team",
+                &Default::default(),
+                &[("bot_token".into(), "demo".into())].into(),
+            )
+            .unwrap();
+        enable_new_reader(&store, &row.id).unwrap();
+        let now = store.account(&row.id).unwrap();
+        assert_eq!(now.enabled.eva, Some(true));
+        assert!(now.enabled.includes("eva", None));
+        assert!(!now.enabled.includes("other", None));
+        assert_eq!(
+            now.allowed_tools,
+            [
+                "channels_me",
+                "conversations_history",
+                "conversations_replies"
+            ]
+        );
+        assert!(enable_new_reader(&store, &row.id).is_err());
+    }
+    #[test]
     fn owner_can_share_only_the_read_only_inbox_with_eva_then_turn_it_off() {
         let tmp = tempfile::tempdir().unwrap();
         let store =
@@ -397,6 +505,7 @@ mod tests {
                     label: "Inbox".into(),
                     origin: origin.into(),
                     browser: browser.clone(),
+                    enabled_for_eva: true,
                     flow,
                 },
             )
@@ -406,7 +515,12 @@ mod tests {
         assert!(waits
             .claim(&state, &browser, "https://other.example.com", "owner")
             .is_err());
-        assert!(waits.claim(&state, &browser, origin, "owner").is_ok());
+        assert!(
+            waits
+                .claim(&state, &browser, origin, "owner")
+                .unwrap()
+                .enabled_for_eva
+        );
         assert!(waits.claim(&state, &browser, origin, "owner").is_err());
     }
 }
