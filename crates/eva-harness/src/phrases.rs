@@ -472,6 +472,9 @@ pub(crate) fn cut_off_call_finish_phrase(tool_name: &str) -> String {
     format!("Could not finish {action}: the request was cut short")
 }
 
+/// A blocked read can be resolved by the person in Chat. Keep paths out of the notice.
+pub const OUTSIDE_WORKSPACE: &str = "File outside this workspace. Attach it or open its folder.";
+
 fn failure_phrase(tool_name: &str, args: &Value, output: &ToolOutput) -> String {
     let raw_summary = output
         .summary
@@ -481,8 +484,7 @@ fn failure_phrase(tool_name: &str, args: &Value, output: &ToolOutput) -> String 
     let clean_reason = sanitize_user_phrase(raw_summary, tool_name, "");
 
     match tool_name {
-        "read_file" if output.content.contains("outside the open workspace") =>
-            "File outside this workspace. Attach it or open its folder.".to_string(),
+        "read_file" if output.summary == OUTSIDE_WORKSPACE => OUTSIDE_WORKSPACE.to_string(),
         "read_file" => match clean_rel_path(args.get("path").and_then(Value::as_str)) {
             Some(path) => format!("Could not read {path}"),
             None => "Could not read that file".to_string(),

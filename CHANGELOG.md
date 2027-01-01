@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- After a blocked file read, Eva Native offers **Attach files** and **Choose folder** beside the answer. Reviewing a job leaves scratch untouched. Chat retries interrupted status checks, and Runs links back to the conversation when its saved job ID matches.
+
 - Open pinned bots above chat history. Pick one to continue its conversation or use **+** for a new chat in its project.
 - Open **Connectors** from Settings, Tools or the chat menu. Search apps, add mail and Slack, and manage saved accounts in one place. Owners can set a [default for new app permissions](docs/plugins.md#full-app-access).
 - Personal hosts can [verify a Cloudflare Access identity](docs/hosting.md) to open the dashboard without copying an Eva token.

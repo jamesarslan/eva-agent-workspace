@@ -9,6 +9,7 @@
   const link = "#/runs/" + run.run_id;
   const turn = { turn_id: "turn1", running: true };
   const messages = [];
+  let offline = false, percent = 45;
   let stream, finished = false, details = 0, polls = 0;
   const send = (kind, body) => stream.enqueue(new TextEncoder().encode("event: " + kind + "\ndata: " + JSON.stringify(body) + "\n\n"));
   window.fetch = async (target, options = {}) => {
@@ -16,11 +17,16 @@
     check(url.origin === location.origin, "external request");
     if (url.pathname === path && url.searchParams.get("progress") === "true") {
       polls++;
+      if (offline) return Response.json({ error: "offline" }, { status: 503 });
       const progress = finished ? { state: "failed", state_label: "Failed" }
-        : { state: "running", state_label: "Running", stage_title: "Build", progress_pct: 45 };
+        : { state: "running", state_label: "Running", stage_title: "Build", progress_pct: percent };
       return Response.json({ run: { id: run.run_id, ...progress } });
     }
-    if (url.pathname.startsWith("/api/runs/")) details++;
+    if (url.pathname === path) {
+      details++;
+      return Response.json({ run: { id: run.run_id, title: "Test", status: "failed", state: "failed", state_label: "Failed",
+        verification: { state: "failed", detail: "Sample check failed." }, timeline: [], chat: { dot_id: "eva", thread_id: "" } } });
+    }
     if (url.pathname.endsWith("/threads") && options.method !== "POST") return Response.json({ threads: [] });
     if (url.pathname.endsWith("/messages")) return Response.json({ messages });
     if (/\/chat\/(routed\/)?stream$/.test(url.pathname)) {
@@ -66,7 +72,20 @@
     check(q(".chat-run-list")?.getAttribute("href") === "#/runs", "legacy message guessed a run");
     const rect = q(saved).getBoundingClientRect();
     check(rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth + 1, "run link outside screen");
+    offline = true;
+    for (let i = 0; i < 3; i++) {
+      const previous = polls;
+      window.dispatchEvent(new Event("online"));
+      // Wait for this response even if the previous one already said Reconnecting.
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      await wait(() => polls > previous && q(saved)?.textContent.includes("Reconnecting"), "lost retry on disconnect");
+    }
+    offline = false;
+    percent = null;
+    window.dispatchEvent(new Event("online"));
+    await wait(() => q(saved)?.textContent.includes("Build · Progress unknown"), "stale or guessed progress after reconnect");
     finished = true;
+    window.dispatchEvent(new Event("online"));
     await wait(() => q(saved)?.textContent.includes("Failed"), "completion did not replace running state");
     check(!q(saved).textContent.includes("45%") && !details, "stale progress or full run loaded in Chat");
     const total = polls;
@@ -74,6 +93,10 @@
     check(polls === total, "finished run still polled");
     q(saved).click();
     await wait(() => location.hash === link && details && q("#nav-runs")?.getAttribute("aria-current") === "page", "did not open the matching run");
+    await wait(() => q("#run-chat") && document.body.textContent.includes("Sample check failed."), "missing failure or return link");
+    check(q("#run-chat").getAttribute("href") === "#/chat/eva/__default__", "wrong conversation");
+    q("#run-chat").click();
+    await wait(() => q(saved)?.textContent.includes("Failed") && q(saved).getAttribute("href") === link, "could not return to launch");
     return "ok";
   } finally { window.fetch = original; }
 })()

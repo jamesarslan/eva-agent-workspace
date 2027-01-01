@@ -68,6 +68,8 @@ pub struct DelegateForgeParams {
     pub profile: Option<String>,
     pub workflow: Option<String>,
     pub policy: Option<String>,
+    /// Only the approval handler can supply the destination seen by the owner.
+    pub reviewed: Option<Delegation>,
 }
 
 impl DelegateForgeParams {
@@ -88,6 +90,7 @@ impl DelegateForgeParams {
             profile: opt_str("profile"),
             workflow: opt_str("workflow"),
             policy: opt_str("policy"),
+            reviewed: None,
         }
     }
 
@@ -134,7 +137,7 @@ pub fn preview_delegation(
     let stored = route::stored_policy(db).map(|(p, _)| p);
     let action_val = params.to_action_value();
     let project = chat.and_then(|(_, thread)| crate::projects::project_for_runs(db, thread));
-    route::resolve_delegation_in(&route::effective_workbench(cfg, db), stored, &action_val, user_text, &installed, project.as_ref())
+    route::preview_delegation_in(&route::effective_workbench(cfg, db), stored, &action_val, user_text, &installed, project.as_ref())
 }
 
 /// Start a Workbench (`wb`) run after checking read-only lane and capability policy. `chat` is
@@ -178,7 +181,7 @@ pub fn delegate_forge(
 
     on_starting();
     let action_val = params.to_action_value();
-    let notice = route::delegate_from_chat_notice(cfg, db, actor, &action_val, user_text, env, chat);
+    let notice = route::delegate_from_chat_notice(cfg, db, actor, &action_val, user_text, env, chat, params.reviewed.as_ref());
     let started = notice
         .as_ref()
         .is_some_and(|n| n.kind == "task_started");

@@ -15,8 +15,10 @@ export function runHref(run) {
 
 function describe(run) {
   const ongoing = run.state === "running" || run.state === "waiting";
-  const percent = run.state === "running" && Number.isFinite(run.progress_pct)
-    ? Math.max(0, Math.min(100, Math.round(run.progress_pct))) + "%" : "";
+  if (run.state_label === "Queued" || run.state_label === "Paused") return run.state_label;
+  const value = run.progress_pct;
+  const percent = run.state !== "running" ? "" :
+    Number.isFinite(value) && value >= 0 && value <= 100 ? Math.round(value) + "%" : "Progress unknown";
   return [run.state_label || "Open run", ongoing && run.stage_title, percent].filter(Boolean).join(" · ");
 }
 
@@ -44,6 +46,7 @@ async function refresh(group) {
   if (document.hidden || group.request || group.settled) return;
   const controller = new AbortController();
   group.request = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     const { run } = await fetchRunDetail(group.id, { progress: true, signal: controller.signal });
     if (run?.id !== group.id) throw new Error();
@@ -52,16 +55,19 @@ async function refresh(group) {
     group.settled = ["done", "stopped", "failed"].includes(run.state);
     group.failures = 0;
   } catch (error) {
-    group.text = "Open run";
+    group.failures++;
+    group.settled = error.unauthorized || error.status === 403 || error.status === 404;
+    group.text = group.settled ? "Status unavailable · Open run" : "Reconnecting…";
     group.state = "";
-    group.settled = error.unauthorized || error.status === 403 || ++group.failures >= 3;
+  } finally {
+    clearTimeout(timeout);
   }
-  if (controller.signal.aborted) return;
+  if (visible.get(group.id) !== group) return;
   group.request = null;
   if (group.revision !== currentSessionRevision()) return stop(group);
   show(group);
   if (!group.settled && !document.hidden) {
-    group.timer = setTimeout(() => refresh(group), group.failures ? 15000 : 5000);
+    group.timer = setTimeout(() => refresh(group), group.failures ? Math.min(60000, 15000 * group.failures) : 5000);
   }
 }
 
@@ -103,12 +109,14 @@ export function runLink(run, { finished = false, id } = {}) {
   if (typeof IntersectionObserver !== "undefined") {
     if (!observer) {
       observer = new IntersectionObserver(track);
-      document.addEventListener("visibilitychange", () => {
+      const resume = () => {
         for (const group of visible.values()) {
           clearTimeout(group.timer);
           if (!document.hidden) refresh(group);
         }
-      });
+      };
+      document.addEventListener("visibilitychange", resume);
+      window.addEventListener("online", resume);
     }
     links.set(link, { id: key, revision: currentSessionRevision() });
     observer.observe(link);

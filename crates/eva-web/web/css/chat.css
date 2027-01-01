@@ -660,6 +660,30 @@ body:not(.keyboard-open) .chat-view.is-start .chat-composer-wrap { position: sta
   overflow-wrap: anywhere;
 }
 
+.chat-file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.chat-file-actions button {
+  min-height: 44px;
+  padding-inline: var(--space-4);
+  gap: var(--space-2);
+  color: var(--accent);
+  font-size: inherit;
+}
+.chat-file-actions .box-pick:not(.is-plus) {
+  width: auto !important;
+  max-width: 100%;
+  padding-inline: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.chat-file-actions .box-pick-text { display: inline; }
+.chat-file-actions .icon { color: inherit; margin: 0; }
+
 .chat-run {
   display: flex;
   align-items: center;

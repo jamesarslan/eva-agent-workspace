@@ -38,7 +38,7 @@
     { efforts: ["low", "high"] }));
   menu.accounts[1].on = menu.accounts[1].total = 2;
   for (const entry of catalog.filter(c => c.provider_label === "OpenRouter")) entry.model_label = "OpenRouter · demo/old";
-  const messages = [], posts = [];
+  const messages = [], posts = [], threads = [];
   let loads = 0;
   window.fetch = async (target, options = {}) => {
     const url = new URL(target, location.href);
@@ -51,17 +51,19 @@
     }
     if (url.pathname.endsWith("/chat/routed/stream")) {
       const body = JSON.parse(options.body);
+      if (body.thread_id && !threads.length) threads.push({ id: body.thread_id, dot_id: "eva", title: "Test" });
       posts.push(body);
       const turn = "t" + posts.length;
       messages.push({ id: posts.length * 2 - 1, sender: "user", content: body.message, turn_id: turn, turn_outcome: "done",
         route_engine: "harness", route_profile: body.route.profile_id, route_model: body.chat_model || null });
-      const reply = { id: posts.length * 2, sender: "assistant", content: "Reply " + posts.length, turn_id: turn };
+      const reply = { id: posts.length * 2, sender: "assistant", content: "Reply " + posts.length, turn_id: turn,
+        model_used: accounts.find(a => a.id === body.route.profile_id)?.model };
       messages.push(reply);
       return new Response("event: activity\ndata: " + JSON.stringify({ turn_id: turn, running: true }) +
         "\n\nevent: reply\ndata: " + JSON.stringify({ reply }) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
     }
-    if (url.pathname.endsWith("/threads") && method === "GET") return Response.json({ threads: [] });
-    if (url.pathname.endsWith("/messages") && method === "GET") return Response.json({ messages });
+    if (url.pathname.endsWith("/threads") && method === "GET") return Response.json({ threads });
+    if (url.pathname.endsWith("/messages") && method === "GET") return Response.json({ messages: threads.length && !url.searchParams.get("thread_id") ? [] : messages });
     return original.call(window, target, options);
   };
   const picker = "chat-model-picker";
@@ -166,6 +168,20 @@
     const sibling = await send("Use the other model");
     check(sibling.route.profile_id === "shared:alternate" && sibling.chat_model === "thinking:high", "wrong model or effort");
     check(!$("#chat-switch-note"), "notice remained after switching");
+    const consistent = () => shown() === "Review · High" &&
+      [...document.querySelectorAll(".is-assistant .chat-msg-label")].at(-1)?.textContent.endsWith(" · Review");
+    await wait(consistent, "answer and selected model disagree");
+    location.hash = "#/settings";
+    await wait(() => $("#settings-guide-open"), "leave chat");
+    location.hash = "#/chat/eva/" + (threads[0]?.id || "__default__");
+    await wait(consistent, "model and effort not restored");
+    await menuKit.level(picker, "Review", "Low", "shared:one");
+    await wait(() => shown() === "Review · Low", "could not change effort");
+    const lower = await send("Change effort only");
+    check(lower.route.profile_id === "shared:alternate" && lower.chat_model === "thinking:low", "effort switched models");
+    await menuKit.pick(picker, "Auto", "shared:one");
+    checkNotice("openrouter/auto");
+    check((await send("Back to main")).route.profile_id === "shared:one", "could not switch back");
     check(document.documentElement.scrollWidth <= innerWidth + 1, "overflow");
     return "ok";
   } catch (e) {

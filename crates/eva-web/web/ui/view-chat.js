@@ -702,7 +702,7 @@ export function runCardChoices(run, route) {
   // The scratch folder is made the first time a run uses it: until then it is asked for by name.
   const folders = runFolderChoices(route)
     .filter((f) => f.usable)
-    .map((f) => ({ value: f.kind === "scratch" && !f.exists ? "scratch" : f.path, path: f.path, label: f.label }));
+    .map((f) => ({ value: f.kind === "scratch" && !f.exists && f.path !== run.repo ? "scratch" : f.path, path: f.path, label: f.label }));
   if (!folders.some((f) => f.value === run.repo)) {
     const name = run.repo.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || run.repo;
     folders.unshift({ value: run.repo, path: run.repo, label: name + " (the folder Eva chose)" });
@@ -3899,6 +3899,21 @@ export function renderChat(
       why: () => locked ? "Files can be added when this message is answered." : "" });
   }
   const eva = activeEngine === "harness" && !chatConnection;
+  // Only the latest reply can act on this draft. Reuse the normal file and
+  // project pickers, never a path from the model or an automatic retry.
+  if (eva && !locked && !loading && !editing && msgList.at(-1)?.sender === "assistant") {
+    const note = thread.querySelector('.chat-msg:last-of-type [data-notice-kind="file_outside_workspace"] .chat-msg-notice-text');
+    if (note && (chooser || !projectLocked)) {
+      note.append(el("span", { class: "chat-file-actions" },
+        chooser && el("button", { class: "btn sm", type: "button", id: "chat-recover-attach", on: { click: chooser.choose } },
+          icon("attach"), "Attach files"),
+        !projectLocked && listButton({
+          id: "chat-recover-folder", icon: "folder", text: "Choose folder", name: "Choose folder",
+          list: { label: "Folder", side: "trigger", entries: projectEntries },
+        }),
+      ));
+    }
+  }
   const planFirst = eva && chatMode === "plan";
   const tools = locked || loading ? null : chatTools;
   const toolList = (title, empty, rows) => ({ title, empty, load: tools.read, entries: () => tools.now() && [...rows(tools.now()),

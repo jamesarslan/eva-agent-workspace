@@ -207,13 +207,22 @@ pub(crate) fn remember_run_ids(db: &EvaDb, launches: &mut [LaunchRecord], instan
             continue;
         };
         let run_id = run_id.to_string();
-        let stored = db.open_conn().and_then(|c| {
-            c.execute("UPDATE run_launches SET run_id = ?1 WHERE id = ?2 AND run_id IS NULL", rusqlite::params![run_id, launch.id])
-                .map_err(|e| e.to_string())
-        });
-        match stored {
-            Ok(_) => launch.run_id = Some(run_id),
-            Err(e) => eprintln!("eva-d: storing the run id of launch {} failed: {e}", launch.id),
+        if remember_run_id(db, &launch.id, &run_id) {
+            launch.run_id = Some(run_id);
+        }
+    }
+}
+
+pub(crate) fn remember_run_id(db: &EvaDb, key: &str, run_id: &str) -> bool {
+    let stored = db.open_conn().and_then(|c| {
+        c.execute("UPDATE run_launches SET run_id = ?1 WHERE id = ?2 AND run_id IS NULL", rusqlite::params![run_id, key])
+            .map_err(|e| e.to_string())
+    });
+    match stored {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("eva-d: storing the run id of launch {key} failed: {e}");
+            false
         }
     }
 }
