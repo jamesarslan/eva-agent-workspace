@@ -109,8 +109,10 @@ function vertexGuide() {
     section("Set up Google Cloud sign-in",
       el("p", { text: "Use a Google Cloud project with billing and the Vertex AI API enabled, with Application Default Credentials (ADC) for the user running Eva. If ADC is already set up, keep it." }),
       el("p", { text: "Run this in a terminal on the computer running Eva only if needed. It replaces that user’s previous ADC sign-in, which other apps may use." }),
-      commandBox("gcloud auth application-default login"),
-      el("p", { text: "A regular gcloud login is separate. Never paste the output of gcloud into Eva." })),
+      commandBox(preferRemoteSignIn() ? "gcloud auth application-default login --no-launch-browser" : "gcloud auth application-default login"),
+      el("p", { text: preferRemoteSignIn()
+        ? "Open the link on this device. Enter the code in the terminal where you started gcloud. Keep it out of Eva and chat."
+        : "A regular gcloud login is separate. Never paste the output of gcloud into Eva." })),
     section("Use with Eva Native",
       el("p", { text: "Already listed in Models? Choose it there as the default model, or pick it in Chat or for one Work session." }),
       el("p", { text: "Otherwise, add a connection to eva.toml on the Eva host and restart Eva. Replace the example project and choose a supported model and location." }),

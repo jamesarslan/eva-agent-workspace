@@ -46,7 +46,10 @@
     claude: { installed: true, host_browser: true },
     freehand: { installed: true, host_browser: true },
   };
-  let release, hold, login;
+  const claudeLink = "https://claude.com/cai/oauth/authorize?code=true&client_id=sample-client&response_type=code" +
+    "&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback" +
+    "&scope=user%3Aprofile+user%3Ainference&code_challenge=sample-challenge&code_challenge_method=S256&state=sample-state";
+  let release, hold, login, manualLink = claudeLink, answered = false;
   window.fetch = async (url, opts = {}) => {
     const target = new URL(url, location.href);
     if (target.origin !== location.origin) throw new Error("remote request");
@@ -67,6 +70,7 @@
       const id = "vp_" + String(rows.length + 1).padStart(32, "0");
       const profile = { id, agent, label, existing: false, ready: false, in_use: false,
         installed: true, state: "saved", can_open_browser: options[agent].host_browser };
+      if (agent === "claude") profile.can_sign_in = options.claude.manual_login;
       if (agent === "omp") profile.profile = "eva-" + id.slice(3);
       rows.push(profile);
       if (hold) await hold;
@@ -75,6 +79,25 @@
     if (body.action === "sign_in" && body.method === "host_browser" && body.id === rows.at(-1)?.id) {
       login = rows.at(-1);
       return Response.json({ request_id: "c".repeat(32), method: "host_browser", expires_in: 60 });
+    }
+    if (body.action === "sign_in" && body.method === "claude_code" && body.id === rows.at(-1)?.id) {
+      login = rows.at(-1);
+      answered = false;
+      return Response.json({ request_id: "d".repeat(32), method: "claude_code", url: manualLink, expires_in: 60 });
+    }
+    if (body.request_id === "d".repeat(32) && login) {
+      if (body.action === "submit_claude_code") {
+        check(opts.redirect === "error" && opts.cache === "no-store" && !answered &&
+          body.code === "sample-answer#sample-state", "unexpected Claude code submission");
+        answered = true;
+        return Response.json({ state: "pending" });
+      }
+      if (body.action === "cancel") return Response.json({ state: "cancelled" });
+      if (body.action === "poll") {
+        if (!answered) return Response.json({ state: "pending" });
+        Object.assign(login, { state: "ready", ready: true, can_sign_in: false });
+        return Response.json({ state: "complete", profile: login });
+      }
     }
     if (body.action === "poll" && body.request_id === "c".repeat(32) && login) {
       Object.assign(login, { state: "ready", ready: true, can_open_browser: false });
@@ -142,12 +165,38 @@
         posts[from].existing === false && posts[from + 1].method === "host_browser", "wrong profile or method");
     }
     options.omp.host_browser = false;
+    options.claude.host_browser = false;
+    options.claude.manual_login = true;
     card().querySelector('[aria-label="Refresh agent sign-ins"]').click();
     await wait(() => !card().inert, "recheck headless host");
     await open("omp");
     check(!modal().querySelector("[data-method=host_browser]") && modal().querySelector("[data-method=terminal]"),
       "invalid desktop method on a terminal host");
     click("Cancel");
+    await open("claude");
+    check(modal().querySelector(".btn.primary")?.dataset.method === "claude_code" &&
+      !modal().querySelector("[data-method=host_browser]"), "no remote Claude sign-in");
+    click("Sign in with Claude");
+    await wait(() => $("#agent-claude-code"), "Claude code field missing");
+    fit();
+    const link = modal().querySelector("a"), input = $("#agent-claude-code");
+    check(link.href === claudeLink && link.target === "_blank" && link.rel.includes("noreferrer") &&
+      link.innerText.includes("Continue to Claude") && input.type === "password", "unsafe Claude sign-in prompt");
+    for (const bad of ["https://example.com", "sample-answer#wrong-state", "sk-example-key", "x".repeat(513)]) {
+      type(input, bad);
+      click("Submit code");
+      check(!input.value && !posts.some(p => p.action === "submit_claude_code"), "posted invalid code");
+    }
+    type(input, "sample-answer#sample-state");
+    click("Submit code");
+    check(!input.value && input.disabled, "code left in field");
+    await ready("Claude Code 2 is signed in");
+    check(answered && !document.body.innerText.includes("sample-answer"), "Claude sign-in not confirmed privately");
+    manualLink = claudeLink.replace("platform.claude.com", "example.com");
+    await open("claude");
+    click("Sign in with Claude");
+    await ready("invalid sign-in link");
+    check(posts.at(-1).action === "cancel" && !$("#agent-claude-code"), "offered an untrusted login page");
     const count = posts.length;
     location.hash = "#/";
     await wait(() => $("#chat-model-picker:enabled") && $("#chat-input"), "Chat");

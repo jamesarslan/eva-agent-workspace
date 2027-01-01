@@ -1,6 +1,6 @@
 //! Codex app-server uses stdio only. Pi uses its private device terminal.
-//! Other supported agents open their own browser on the Eva host. All
-//! methods use the same owner-bound cancellation, lease and expiry.
+//! Claude can accept its one-time code over stdin. All methods, including
+//! desktop browser sign-in, share owner-bound cancellation, lease and expiry.
 use super::*;
 use std::process::Stdio;
 use tokio::{
@@ -220,6 +220,7 @@ struct Flow {
     id: String,
     start: Instant,
     stop: Option<oneshot::Sender<()>>,
+    claude: Option<claude::Prompt>,
     done: Option<Result<()>>,
 }
 #[derive(Default)]
@@ -233,6 +234,7 @@ pub(super) fn expire(accounts: &Accounts, request_id: &str) {
 
 enum Active {
     Codex(Client, String),
+    Claude(claude::Login),
     Pi(pi::Device),
     Host(host_browser::Login),
 }
@@ -248,23 +250,41 @@ impl Active {
                 device.finished().await?;
                 pi::status(db, row, bin).await
             }
+            Self::Claude(login) => {
+                login.finish().await?;
+                status::probe(db, row, bin).await
+            }
             Self::Host(login) => login.finish(db, row, bin).await,
         }
     }
 }
 
-async fn launch(db: &EvaDb, row: &Row, bin: &Path, method: &str) -> Result<(Active, Value)> {
+async fn launch(
+    db: &EvaDb,
+    row: &Row,
+    bin: &Path,
+    method: &str,
+) -> Result<(Active, Value, Option<claude::Prompt>)> {
+    if method == "claude_code" {
+        let (login, url, prompt) = claude::Login::launch(db, row, bin).await?;
+        return Ok((
+            Active::Claude(login),
+            json!({"method":method, "url":url, "expires_in":LIFETIME.as_secs()}),
+            Some(prompt),
+        ));
+    }
     if method == "host_browser" {
         let login = host_browser::Login::launch(db, row, bin)?;
         return Ok((
             Active::Host(login),
             json!({"method":method, "expires_in":LIFETIME.as_secs()}),
+            None,
         ));
     }
     let device = method == "device";
     if row.agent == "pi" {
         let (terminal, response) = pi::Device::launch(db, row, bin).await?;
-        return Ok((Active::Pi(terminal), response));
+        return Ok((Active::Pi(terminal), response, None));
     }
     let cmd = row.command(db, bin)?;
     let mut client = Client::start(cmd).await?;
@@ -281,7 +301,7 @@ async fn launch(db: &EvaDb, row: &Row, bin: &Path, method: &str) -> Result<(Acti
         .ok_or(LOGIN_FAILED)?
         .to_owned();
     match challenge(&result, device) {
-        Ok(response) => Ok((Active::Codex(client, login), response)),
+        Ok(response) => Ok((Active::Codex(client, login), response, None)),
         Err(e) => {
             client.cancel(&login).await;
             Err(e)
@@ -312,6 +332,7 @@ pub(super) async fn begin_using(
     let lease = Lease::claim(db, id, true)?;
     let row = lookup(db, id)?;
     let allowed = match method {
+        "claude_code" => claude::eligible(&row),
         "host_browser" => host_browser::eligible(&row),
         "browser" => row.agent == "codex",
         "device" => row.agent == "codex" || (row.agent == "pi" && row.fingerprint.is_none()),
@@ -337,6 +358,7 @@ pub(super) async fn begin_using(
                 id: id.to_owned(),
                 start: Instant::now(),
                 stop: Some(tx),
+                claude: None,
                 done: None,
             },
         );
@@ -345,7 +367,7 @@ pub(super) async fn begin_using(
         .await
         .map_err(|_| TIMEOUT)
         .and_then(|r| r);
-    let (mut active, mut result) = match started {
+    let (mut active, mut result, prompt) = match started {
         Ok(v) => v,
         Err(e) => {
             if let Ok(mut flows) = accounts.native_logins.0.lock() {
@@ -357,6 +379,12 @@ pub(super) async fn begin_using(
             return Err(e);
         }
     };
+    if let Some(prompt) = prompt {
+        let mut flows = accounts.native_logins.0.lock().map_err(|_| BUSY)?;
+        let flow = flows.get_mut(&request_id).ok_or(EXPIRED)?;
+        flow.start = Instant::now();
+        flow.claude = Some(prompt);
+    }
     result["request_id"] = json!(request_id);
     tokio::spawn(async move {
         let checked = tokio::select! {
@@ -374,6 +402,7 @@ pub(super) async fn begin_using(
         drop(active);
         if let Ok(mut flows) = accounts.native_logins.0.lock() {
             if let Some(flow) = flows.get_mut(&request_id) {
+                flow.claude = None;
                 if flow.stop.take().is_some() {
                     flow.done = Some(record(&accounts.db, &row, checked).map(|(row, _)| {
                         crate::local::menu::health::cleared(&accounts.db, &row.id);
@@ -384,6 +413,22 @@ pub(super) async fn begin_using(
         }
     });
     Ok(result)
+}
+
+pub(super) fn submit_claude_code(
+    accounts: &Accounts,
+    owner: &str,
+    request_id: &str,
+    code: String,
+) -> Result<Value> {
+    let mut flows = accounts.native_logins.0.lock().map_err(|_| BUSY)?;
+    let prompt = flows
+        .get_mut(request_id)
+        .filter(|f| f.owner == owner && f.start.elapsed() < LIFETIME)
+        .and_then(|f| f.claude.as_mut())
+        .ok_or(EXPIRED)?;
+    prompt.submit(code)?;
+    Ok(json!({"state":"pending"}))
 }
 
 pub(super) fn progress(

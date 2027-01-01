@@ -4,7 +4,7 @@ import { el } from "./dom.js";
 import { currentSessionRevision, fetchCustomMcpServers, fetchLocalPlugins, request } from "./api.js";
 import { icon } from "./components.js";
 import { connectPlanner } from "./work-brief.js";
-import { accountHub } from "./account-hub.js";
+import { accountHub, mailConnectors } from "./account-hub.js";
 import { pluginAccountsList } from "./view-plugins.js";
 import { viewState } from "./drafts.js";
 import { appsChanged, connectBox } from "./plugin-connect.js";
@@ -36,14 +36,15 @@ function entry({ title, kind, description, status, tone, controls }) {
   return box;
 }
 
-export function renderConnections(host, { openPlugin, openMcp, canConnect, canUseAccounts }) {
-  if (host.querySelector(".connections-page")) return;
+export function renderConnections(host, { openPlugin, openMcp, canConnect, canUseAccounts, connectors = false }) {
+  const page = connectors ? "connectors" : "connections";
+  if (host.querySelector(`.connections-page[data-view="${page}"]`)) return;
   const revision = currentSessionRevision();
-  const seen=viewState("connections");
+  const seen=viewState(page);
   let {tab="all", show="all"}=seen;
   if (tab==="models") tab="all";
   let generation=0, items=[], pending=0, errors=[];
-  const root=el("section",{class:"studio studio-page connections-page"});
+  const root=el("section",{class:"studio studio-page connections-page",attrs:{"data-view":page}});
   const query=el("input", {type:"search", class:"studio-input", placeholder:"Find an app",
     value:seen.query || "",
     attrs:{"aria-label":"Search connections"}, on:{input:draw}});
@@ -53,15 +54,22 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect, canUs
   const guide=action("Setup guide",toolGuide,"","library");
   guide.setAttribute("aria-haspopup","dialog");
   const header=el("header",{class:"studio-mast"},
-    el("h1",{text:"Tools"}),row(guide,canConnect ? null : action("Add MCP server",openMcp,"","plus")));
+    el("h1",{text:connectors ? "Connectors" : "Tools"}),
+    row(connectors ? link("All tools","#/connections") : link("Connectors","#/connectors","primary"),
+      connectors ? null : guide,canConnect ? null : action("Add MCP server",openMcp,"","plus")));
   const native=stack(), accountsBox=stack();
-  const yours=el("div",{class:"tools-apps",tabIndex:-1},head("Your apps"),
+  const yours=el("div",{class:"tools-apps",tabIndex:-1},head("Your apps",link("Manage plugins","#/plugins")),
     sub("Eva Native uses enabled MCP servers and apps your agent can access. Choose access in Agents."),native);
   const shortcuts=row(link("Agent access","#/agents","quiet"),link("Models","#/models","quiet"),
-    link("Manage plugins","#/plugins","quiet"),action("Connect an assistant",connectPlanner,"quiet"),action("Refresh",()=>load(true),"quiet","refresh"));
+    action("Connect an assistant",connectPlanner,"quiet"),action("Refresh",()=>load(true),"quiet","refresh"));
   shortcuts.lastElementChild.id="refresh-connections";
   const box=canConnect ? connectBox({openOwnForm:openPlugin,changed:()=>load(true)}) : "";
-  root.append(header,accountsBox,toolsFront(()=>{yours.scrollIntoView({block:"start"});(box?.querySelector?.("input")||query).focus({preventScroll:true});}),yours,box,tabs,messages,groups,shortcuts);
+  root.append(header,accountsBox);
+  if (!connectors) root.append(toolsFront(()=>{
+    yours.scrollIntoView({block:"start"});
+    (box?.querySelector?.("textarea")||query).focus({preventScroll:true});
+  }));
+  root.append(yours,box,tabs,messages,groups,shortcuts);
   host.replaceChildren(root);
 
   function changeTab(next){ tab=next; show="all"; filters(); draw(); }
@@ -137,7 +145,17 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect, canUs
     offerNative(report);
     if (canUseAccounts) {
       const plugins = report.plugins || [];
-      accountsBox.replaceChildren(accountHub(plugins, { plugins, open: plugin => openPlugin(plugin.id), changed: () => load(true) }));
+      const hub = { plugins, open: plugin => openPlugin(plugin.id), changed: () => load(true) };
+      accountsBox.replaceChildren(accountHub(plugins, hub));
+      for (const { name, vendor, accounts, add } of mailConnectors(hub)) {
+        const saved = accounts.length > 0;
+        const labels = accounts.map(a=>a.label||a.name).join(", ");
+        items.push({tab:"apps",kind:"mail",title:name,saved,
+          group:saved ? "Connected apps" : sections.mail,order:saved ? 0 : 13,
+          description:labels || "Read recent inbox previews.",keywords:vendor + " mail inbox",
+          status:saved ? "Saved" : "", controls:[action("Add",add),
+            ...accounts.map(a=>link("Manage " + (a.label||a.name),"#/plugins?app="+encodeURIComponent(a.id)))]});
+      }
     }
     for(const plugin of report.plugins||[]){
       const accounts=pluginAccountsList(plugin);
@@ -166,11 +184,18 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect, canUs
 
   function load(fresh=false){
     const key=++generation;
+    if (canUseAccounts) accountsBox.replaceChildren(loading("Loading accounts…"));
+    else if (connectors) accountsBox.replaceChildren(note("This host does not offer the Accounts panel. Browse the available apps below."));
     pending=2; errors=[]; items=[]; native.replaceChildren(); filters(); draw();
     const alive=()=>key===generation && revision===currentSessionRevision() && root.isConnected;
     const add=async (label,task,apply)=>{
       try {const data=await task;if(alive()) apply(data);}
-      catch(e){if(alive()) errors.push(label+" · "+failure(e));}
+      catch(e){
+        if(!alive()) return;
+        if (canUseAccounts && apply===apps) accountsBox.replaceChildren(
+          note("Could not load accounts and apps. " + failure(e),"warn"),row(action("Try again",()=>load(true))));
+        else errors.push(label+" · "+failure(e));
+      }
       finally{if(alive()){pending--; if(!pending) filters();draw();}}
     };
     void add("Apps",fetchLocalPlugins({fresh}),apps);

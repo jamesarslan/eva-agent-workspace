@@ -109,6 +109,7 @@ export function parseHash(rawHash) {
   const parts = pathPart.split("/").filter(Boolean);
   const focus = queryParams.focus === "approvals" ? { focus: "approvals" } : {};
   if (!parts.length) return { name: "chat", params: focus };
+  if (parts[0] === "connectors") return { name: "connections", params: { section: "connectors" } };
   if (parts[0] === "watch-factory") return { name: "watch-factory", params: queryParams };
   if (parts[0] === "work") {
     if (parts[1] === "s" && parts[2]) {

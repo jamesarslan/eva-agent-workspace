@@ -101,6 +101,13 @@ const SETTINGS_MAP_GROUPS = [
         href: "#/usage",
       },
       {
+        id: "connectors",
+        title: "Connectors",
+        desc: "Add mail, Slack and other apps. Manage access to saved accounts.",
+        keywords: "gmail google icloud apple outlook microsoft imap plugins connections",
+        href: "#/connectors",
+      },
+      {
         id: "apps",
         title: "Tools",
         desc: "Web search, browser, voice, apps and tool servers.",
@@ -124,7 +131,7 @@ const SETTINGS_MAP_GROUPS = [
       },
       {
         id: "plugins",
-        title: "Plugins & connectors",
+        title: "Plugins",
         desc: "Connected accounts and allowed tools.",
         href: "#/plugins",
       },
@@ -488,6 +495,17 @@ function buildTemplatesPanel(editable) {
       : "Type /template in Chat or Work to choose a prompt." }),
     el("a", { class: "btn link", id: "settings-templates-link", href: "#/templates" },
       editable ? "Manage templates" : "Open templates", icon("forward")),
+  ));
+  return p.el;
+}
+
+function buildConnectorsPanel(canUseAccounts) {
+  const p = panel("Connectors", { id: "settings-connectors-panel" });
+  p.body.append(el("div", { class: "settings-setup-row" },
+    el("p", { class: "hint", text: canUseAccounts
+      ? "Add Gmail, iCloud Mail, Outlook, Slack or another app. Choose which agents can use each account."
+      : "Browse apps and plugins, connect a tool server or manage access to saved accounts." }),
+    el("a", { class: "btn primary", href: "#/connectors" }, "Open connectors", icon("forward")),
   ));
   return p.el;
 }
@@ -3346,6 +3364,7 @@ export function renderSettings(
     tagPanel(buildMemoryPanel(returning, health?.features), "memory"),
     tagPanel(workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null, "safety"),
     tagPanel(buildSecretsPanel(), "safety"),
+    tagPanel(buildConnectorsPanel(health?.features?.includes("account_hub")), "connections"),
     tagPanel(health?.features?.includes("web_search") ? webSearchPanel() : null, "connections"),
     tagPanel(buildConnectionPanel({ authEnforced, signedIn, onSignOut }), "connections"),
     tagPanel(phonePair && phonePair.available ? buildPhonePanel(phonePair) : null, "connections"),

@@ -234,7 +234,7 @@ a.tool-row:hover { background:var(--surface-hover); }
 .connection-entry:hover, .connection-entry:focus-within { background:var(--surface-hover); }
 .connection-entry > .studio-stack { flex:1 1 173px; min-width:0; gap:5px; overflow-wrap:anywhere; }
 .connection-entry > .studio-row { margin-inline-start:auto; }
-.connection-entry .studio-action { font-size:var(--text-sm); min-height:34px; padding:6px 12px; }
+.connection-entry .studio-action { font-size:var(--text-sm); min-height:34px; padding:6px 12px; min-width:0; overflow-wrap:anywhere; }
 .connection-logo { width:42px; height:42px; border-radius:11px; display:grid; place-items:center; position:relative; color:var(--accent); background:var(--accent-soft); }
 .connection-logo .icon { width:21px; height:21px; }
 .connection-logo small { position:absolute; inset:auto -3px -3px auto; font-size:10px; font-weight:690; background:var(--surface-control); padding:0 3px; border-radius:5px; }
@@ -246,6 +246,7 @@ a.tool-row:hover { background:var(--surface-hover); }
   .connection-entry { padding:13px 10px; gap:10px; }
   .connection-entry + .connection-entry { border-top:1px solid var(--border); }
   .connection-entry > .studio-stack { flex-basis:calc(100% - 60px); }
+  .connection-entry .studio-action, .tools-apps .studio-action { min-height:44px; }
   .connection-logo { width:36px; height:36px; }
 }
 

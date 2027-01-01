@@ -5,9 +5,9 @@ import { action, failure, field, head, link, note, row, sheet, stack, sub } from
 
 const providers = [
   ["gmail-read", "Gmail", "Google", "google-workspace"],
+  ["icloud-read", "iCloud Mail", "Apple", "imap"],
   ["outlook-read", "Outlook", "Microsoft", "microsoft-365"],
   ["slack", "Slack", "Slack", "slack"],
-  ["icloud-read", "iCloud Mail", "Apple", "imap"],
 ];
 const call = body => request("/api/accounts", {method:"POST", headers:{"X-Eva-Agent":"active"}, body, redirect:"error"});
 function external(text, href) {
@@ -95,13 +95,24 @@ async function connect([provider, name, vendor, alternative], hub) {
   label.focus();
 }
 
+// Both Gmail sign-in methods belong to one result in the apps directory.
+export function mailConnectors(hub) {
+  return providers.filter(([id]) => id.endsWith("-read")).map(item => {
+    const [id, name, vendor] = item;
+    const accounts = hub.plugins.filter(p => p.id === id || (id === "gmail-read" && p.id === "gmail-imap-read"))
+      .flatMap(p => p.accounts || []);
+    return { name, vendor, accounts, add: () => connect(item, hub) };
+  });
+}
+
 export function accountHub(plugins, hub) {
   const reply = window.evaAccountReply;
   delete window.evaAccountReply;
   if (reply) queueMicrotask(() => result(reply, hub));
   const box = el("section", {class:"studio account-hub connect-card",attrs:{"aria-label":"Accounts"}},
-    head("Accounts"), sub("Add mail or Slack. Check a saved sign-in without opening messages."),
+    head("Accounts"), sub("Choose a service to see its sign-in options. You decide which agents can use each account."),
     row(...providers.map(item => action("Add " + item[1], () => connect(item,hub)))));
+  const saved = el("div", {class:"studio-stack saved-accounts"});
   for (const [id, name] of [...providers, ["gmail-imap-read","Gmail"], ["imap","IMAP"]]) {
     const app = plugins.find(p => p.id === id);
     for (const account of app?.accounts || []) {
@@ -150,10 +161,15 @@ export function accountHub(plugins, hub) {
         }, "primary");
         ui.foot.append(action("Cancel",ui.close,"quiet"),apply);
       }) : null;
-      const kind = gmail ? "Gmail · mail trigger" : id === "imap" ? "Mail trigger" :
-        reader ? name + (account.paused ? " · paused" : active ? " · enabled for Eva Native" : " · off for Eva") : name;
-      box.append(stack(row(el("strong",{text:account.label}), sub(kind), check, button, manage(account.id)), status));
+      const kind = gmail ? "Gmail · mail trigger" : id === "imap" ? "Mail trigger" : name;
+      const state = account.paused ? "paused" : account.needs_key || account.ready === false ? "check setup" :
+        reader ? active ? "enabled for Eva Native" : "off for Eva" : "";
+      saved.append(stack(row(stack(el("strong",{text:account.label}), sub([kind,state].filter(Boolean).join(" · "))),
+        row(check, button, manage(account.id))), status));
     }
   }
+  if (saved.childElementCount) box.append(el("h3",{text:"Saved accounts"}),
+    sub("Check access without opening messages."), saved);
+  else box.append(sub("No mail or Slack accounts saved yet."));
   return box;
 }

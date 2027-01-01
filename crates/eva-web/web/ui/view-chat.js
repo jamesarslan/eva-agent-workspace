@@ -3868,6 +3868,7 @@ export function renderChat(
     { id: "project", icon: "folder", text: "Folder", note: chosenProject?.name || "None", disabled: projectLocked, more: { title: "Folder", entries: projectEntries } },
     tools && { id: "apps", icon: "plugins", text: "Apps", note: tools.now()?.note || (tools.limited ? "Chosen for this chat" : ""),
       more: toolList("Apps", "No app is connected yet.", (found) => found.apps) },
+    !locked && { id: "connectors", icon: "connections", text: "Connectors", line: "Add or manage accounts and apps", href: "#/connectors" },
     tools?.skills && { id: "skills", icon: "library", text: "Skills", note: tools.now()?.skillsNote, more: toolList("Skills", "No skills yet.", (found) => found.skills) },
     !locked && { id: "templates", icon: "templates", text: "Templates", more: templateList(input, "Chat") },
     "-",

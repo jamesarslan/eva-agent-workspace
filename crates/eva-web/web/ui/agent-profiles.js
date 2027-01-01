@@ -1,5 +1,5 @@
 // Named sign-ins use the agent installed on Eva's computer. Codex and Pi can
-// present device codes. Desktop agents own their own browser and callbacks.
+// present device codes. Claude Code can accept a one-time code over stdin.
 import { currentSessionRevision, fetchModelConnections, relayOAuthCallback, request, trialPage } from "./api.js";
 import { announce, clear, el, formatDateTime } from "./dom.js";
 import { chip, commandBox, customSelect, icon, mark, notice, panel } from "./components.js";
@@ -113,6 +113,7 @@ function looksOffline(err) {
 function signInStartProblem(err, row) {
   if (err?.status === 403) return "Only the owner can manage sign-ins on this computer.";
   if (looksOffline(err)) return loginService(row) + " could not be reached. Check your internet connection and try again.";
+  if (row.agent === "claude") return "Claude Code couldn’t start sign-in. Check for an update on Eva’s computer.";
   return "Sign-in did not begin. You can try again.";
 }
 
@@ -386,13 +387,16 @@ function toolSignIn(scope, agent, recheck) {
   const ui = modal(scope, "Sign in to " + name);
   const command = loginCommands[agent];
   const again = button("Recheck", () => { ui.close(); recheck(); }, "btn primary sm");
+  const separate = agent === "claude" && scope.agents?.claude?.manual_login === true
+    ? button("Sign in with a separate profile", () => { ui.close(); addAgentProfile(agent); }) : null;
   ui.cancel.textContent = "Close";
   ui.body.append(el("div", { class: "model-account-form" },
     el("p", { text: trialPage ? "This trial has a separate home. Sign in from regular Eva, or choose an API account."
+      : agent === "claude" ? "To sign in to the computer’s own Claude Code account, run this on Eva’s computer, over SSH if needed. Open the printed link in this browser. Paste the code into that terminal, then choose Recheck."
       : command ? "Run this in a terminal on Eva’s computer. " + name + " keeps the sign-in. Then choose Recheck."
       : "Sign in with " + name + " on Eva’s computer. Then choose Recheck." }),
     command && !trialPage ? commandBox(command) : null,
-    actions(ui.cancel, again)));
+    actions(ui.cancel, separate, again)));
   again.focus();
 }
 
@@ -609,7 +613,7 @@ export function preferRemoteSignIn(host = globalThis.location?.hostname) {
   return elsewhere || Boolean(host && !["localhost", "[::1]", "::1"].includes(host) && !/^127\.\d+\.\d+\.\d+$/.test(host));
 }
 
-// The desktop option is separate from Codex's link and Pi's device code.
+// The desktop option is separate from sign-ins completed in this browser.
 // Only offer it when the daemon can run this agent's own browser flow.
 function methods(scope, id, row) {
   if (id === "pi") return [["device", "Device code"]];
@@ -618,6 +622,15 @@ function methods(scope, id, row) {
     list.push(["browser", "Browser"], ["device", "Device code"]);
   } else {
     const desktop = row ? row.can_open_browser : scope.agents?.[id]?.host_browser;
+    if (id === "claude" && (row ? row.can_sign_in : scope.agents?.claude?.manual_login) === true) {
+      list.push(["claude_code", "Sign in with Claude"]);
+      if (desktop === true) {
+        list.push(["host_browser", "Browser on Eva’s computer"]);
+        if (!preferRemoteSignIn()) list.reverse();
+      }
+      if (!trialPage && !scope.preview) list.push(["terminal", "Terminal command"]);
+      return list;
+    }
     if (desktop === true) list.push(["host_browser", id === "claude" ? "Sign in with Claude" : "Sign in with ChatGPT"]);
     if (!trialPage && !scope.preview) list.push(["terminal", "Terminal command"]);
   }
@@ -645,7 +658,8 @@ function setupGuide(id, href) {
   return null;
 }
 
-function helpFor(id, existing, desktop, provider) {
+function helpFor(id, existing, routes, provider) {
+  const desktop = routes.some(([m]) => m === "host_browser");
   if (existing) {
     if (id === "codex") return "Link Codex already signed in on Eva’s computer. If you only use ChatGPT in a browser, choose New profile.";
     if (id === "omp") return "Choose an OMP profile with one sign-in. Leave it blank for the default. For Vertex, use Agent default.";
@@ -659,6 +673,7 @@ function helpFor(id, existing, desktop, provider) {
       : provider === "kimi-coding" ? "your Kimi Code plan" : "your ChatGPT plan’s Codex models";
     return "Pi 1.10.0 uses " + plan + ". Choose a model after sign-in. Chat only, without tools. Pi verifies the profile, not the signed-in person.";
   }
+  if (routes.some(([m]) => m === "claude_code")) return "Choose Sign in with Claude to open the link in this browser. Paste the one-time code here to finish in Claude Code on Eva’s computer.";
   if (trialPage && !desktop) return "This trial has a separate home. Use regular Eva for terminal sign-ins, or choose an API account.";
   if (trialPage) return "Use the browser on Eva’s computer. This sign-in stays in the trial’s separate home.";
   if (id === "omp") return desktop
@@ -759,7 +774,7 @@ function edit(scope, removing = null, selected = "codex", existing = false, back
       ? "This is only a label. Confirm the right account at sign-in."
       : "Leave blank for the suggested name. No keys or codes.";
     help.textContent = duplicate ? "This sign-in is already linked as “" + duplicate.label + "”. Choose New profile for another account."
-      : helpFor(id, existing, available.some(([m]) => m === "host_browser"), plan.getValue());
+      : helpFor(id, existing, available, plan.getValue());
     if (id === "freehand") help.textContent += " FreeHand requires Turbo and can run commands without asking. On Windows, use WSL.";
     if (scope.preview && !duplicate) {
       help.textContent = "Preview only. Use an example name. This simulates " +
@@ -1000,7 +1015,7 @@ function signIn(scope, row, direct = "") {
   const buttons = routes.map(([method, text], i) =>
     button(text, () => start(method), i ? "btn" : "btn primary"));
   box.append(hint(scope.preview ? "Preview only. Try a sample sign-in without contacting a provider."
-    : helpFor(row.agent, false, row.can_open_browser === true, row.provider)),
+    : helpFor(row.agent, false, routes, row.provider)),
     actions(ui.cancel, ...buttons));
   (buttons[0] || ui.cancel).focus();
 }
@@ -1051,6 +1066,7 @@ function terminal(scope, ui, box, row, fresh) {
   });
   box.append(hint(row.agent === "omp"
     ? "Run this on the computer running Eva. For ChatGPT, choose OpenAI Codex in OMP. Finish sign-in, then choose Check."
+    : row.agent === "claude" ? "Run this on Eva’s computer, over SSH if needed. Open the printed link in this browser. Paste the code into that terminal, then choose Check."
     : "Run this in a terminal on the computer running Eva. Finish sign-in with the agent, then choose Check."),
     el("div", { class: "cmd-box" }, el("div", { class: "cmd-row" }, el("code", { text: command }), copy), feedback),
     ...(row.agent === "omp" ? [ompRelay(ui)] : []),
@@ -1065,6 +1081,18 @@ function challengeURL(result, method, row) {
       /[\s\\]/.test(result.url) || !Number.isFinite(result.expires_in) || result.expires_in <= 0 ||
       (method === "device" && (typeof result.user_code !== "string" || !/^[a-zA-Z0-9-]{4,32}$/.test(result.user_code)))) throw new Error();
   const url = new URL(result.url);
+  if (row.agent === "claude") {
+    const params = url.searchParams;
+    const page = result.url.split("?")[0];
+    if (method !== "claude_code" || "user_code" in result ||
+        !["https://claude.com/cai/oauth/authorize", "https://claude.ai/oauth/authorize"].includes(page) ||
+        result.url.includes("#") || /[^!-~]/.test(result.url) ||
+        [...params].length !== 8 || params.get("code") !== "true" || params.get("response_type") !== "code" ||
+        !["https://platform.claude.com/oauth/code/callback", "https://console.anthropic.com/oauth/code/callback"].includes(params.get("redirect_uri")) ||
+        params.get("code_challenge_method") !== "S256" || !/^[a-zA-Z0-9:_ -]+$/.test(params.get("scope") || "") ||
+        ["state", "client_id", "code_challenge"].some(k => !/^[a-zA-Z0-9_-]{8,512}$/.test(params.get(k) || ""))) throw new Error();
+    return url.href;
+  }
   if (row.agent === "pi") {
     const page = { "openai-codex": "auth.openai.com/codex/device", xai: "accounts.x.ai/oauth2/device", "kimi-coding": "www.kimi.com/code" };
     if (method !== "device" || !namedPiProfile(row) || url.protocol !== "https:" ||
@@ -1082,10 +1110,11 @@ function challengeURL(result, method, row) {
 async function requestLogin(scope, ui, box, row, method) {
   if (!ui.live() || ui.onClose) return;
   busy(scope, true);
-  let id = "", timer, expiry;
+  let id = "", timer, expiry, codeField;
   const clear = () => {
     clearTimeout(timer);
     clearTimeout(expiry);
+    if (codeField) codeField.value = "";
     const pending = id;
     id = "";
     return pending;
@@ -1143,11 +1172,45 @@ async function requestLogin(scope, ui, box, row, method) {
         hint("If the browser doesn’t open, cancel and check the profile." + (trialPage ? "" : " You can use the terminal command instead.")));
     } else {
       const href = challengeURL(result, method, row);
-      const service = row.provider === "xai" ? "xAI" : row.provider === "kimi-coding" ? "Kimi" : "OpenAI";
+      const service = loginService(row);
       const text = "Continue to " + service;
-      focus = el("a", { class: "btn primary", href, target: "_blank", rel: "noopener noreferrer", text: text + " ↗",
+      focus = el("a", { class: "btn primary", href, target: "_blank", rel: "noopener noreferrer", referrerPolicy: "no-referrer", text: text + " ↗",
         attrs: { "aria-label": text + " in a new tab" } });
       box.append(focus);
+      if (method === "claude_code") {
+        const code = el("input", { type: "password", id: "agent-claude-code",
+          attrs: { autocomplete: "one-time-code", autocapitalize: "none", spellcheck: "false" } });
+        codeField = code;
+        const status = el("p", { class: "field-error", attrs: { role: "alert" } });
+        const send = button("Submit code", async () => {
+          if (!ui.live() || !id || send.disabled) return;
+          const value = code.value.trim();
+          code.value = "";
+          if (value.length > 512 || !/^(?!sk-)[a-zA-Z0-9_-]{8,512}(?:#[a-zA-Z0-9_-]{8,512})?$/.test(value) ||
+              (value.includes("#") && value.split("#")[1] !== new URL(href).searchParams.get("state"))) {
+            status.textContent = "Paste only the one-time code from this Claude sign-in.";
+            code.focus();
+            return;
+          }
+          status.textContent = "";
+          send.disabled = code.disabled = true;
+          try {
+            const result = await post({ action: "submit_claude_code", request_id: id, code: value });
+            if (!ui.live() || !id) return;
+            if (result?.state !== "pending") throw new Error();
+            box.replaceChildren(el("p", { attrs: { role: "status" }, text: "Claude Code is checking the sign-in…" }), actions(ui.cancel));
+            ui.cancel.focus();
+          } catch (_) {
+            if (!ui.live() || !id) return;
+            const pending = clear();
+            ui.close();
+            await cancel(pending, "Couldn’t confirm the code. Check the profile and try signing in again.");
+          }
+        }, "btn");
+        code.addEventListener("keydown", event => { if (event.key === "Enter") send.click(); });
+        box.append(hint("Approve this sign-in in the new tab. Paste only the one-time code Claude shows you. Never enter an API key."),
+          el("label", {}, el("span", { class: "field-label", text: "Claude sign-in code" }), code), status, send);
+      }
       if (method === "device") {
         box.append(hint("Enter this code only on the " + service + " sign-in page. Never share it."),
           el("code", { class: "device-code", text: result.user_code }));

@@ -408,6 +408,8 @@ export function openChatGpt(one, { preview = false, codexAccounts = [], onUseMod
   let meta = { button: "Continue with ChatGPT", using: "Using ChatGPT plan", manage: "" };
 
   const stopWaiting = (cancelRemote = false) => {
+    const pasted = pane.body.querySelector("#chatgpt-return");
+    if (pasted) pasted.value = "";
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = 0;
@@ -562,17 +564,59 @@ export function openChatGpt(one, { preview = false, codexAccounts = [], onUseMod
       message.replaceChildren();
       const openLink = extLink(meta.button || "Continue with ChatGPT", openUrl, "studio-action primary");
       const cancelWait = action("Cancel", () => { stopWaiting(true); showMain(); });
+      const id = begun.id;
+      const manual = begun.paste_return && window.isSecureContext;
+      const waiting = loading("Waiting for your browser…");
+      const paste = () => {
+        const input = el("input", { id: "chatgpt-return", class: "studio-input", type: "password",
+          placeholder: "Paste the complete return address", maxlength: 15000,
+          attrs: { autocomplete: "off", autocapitalize: "off", spellcheck: "false" } });
+        const finish = action("Finish sign-in", async () => {
+          if (!live() || waitingId !== id || finish.disabled) return;
+          const link = input.value.trim();
+          input.value = "";
+          finish.disabled = true;
+          const expected = "http://127.0.0.1:" + begun.port + "/auth/callback?";
+          if (!link.startsWith(expected)) {
+            message.replaceChildren(note("Copy the full address of the last page, including the part after the question mark.", "error"));
+            input.focus();
+            return;
+          }
+          input.disabled = true;
+          message.replaceChildren();
+          try {
+            await send(chatGptAddress + "/sign-in/" + encodeURIComponent(id) + "/return", { link });
+            if (!live() || waitingId !== id) return;
+            box.replaceChildren(sub("Return address received. Checking with OpenAI…"));
+            waiting.hidden = true;
+          } catch {
+            if (!live() || waitingId !== id) return;
+            input.disabled = false;
+            message.replaceChildren(note("Eva could not accept this address. Copy it from the latest sign-in tab, or cancel and start again.", "error"));
+            input.focus();
+          }
+        });
+        finish.disabled = true;
+        input.addEventListener("input", () => { finish.disabled = !input.value.trim(); });
+        input.addEventListener("keydown", event => {
+          if (event.key === "Enter") { event.preventDefault(); finish.click(); }
+        });
+        const box = stack(
+          sub("If the next tab cannot reach 127.0.0.1, copy its full address and paste it here. Only use the tab you just opened. Keep this address private."),
+          field("Return address", input), row(finish),
+        );
+        return box;
+      };
       pane.body.replaceChildren(stack(
-        sub("Open the sign-in page of OpenAI in your browser. Eva goes on here when you are done."),
+        sub("Sign in with OpenAI in a new tab. Keep this window open."),
         row(openLink),
-        el("p", { class: "studio-sub sign-in-link-url", text: openUrl }),
-        begun.elsewhere ? note(begun.elsewhere, "warn") : null,
-        loading("Waiting for your browser…"),
+        manual ? (begun.elsewhere ? paste() : el("details", {}, el("summary", { text: "Signing in from another device?" }), paste()))
+          : begun.elsewhere ? note(begun.elsewhere, "warn") : null,
+        waiting,
       ), message);
       pane.foot.replaceChildren(cancelWait);
       openLink.focus();
 
-      const id = begun.id;
       const poll = async () => {
         if (!live() || waitingId !== id) return;
         try {

@@ -637,7 +637,17 @@ Before starting a `stdio` plugin, Eva checks `PATH` for the required local progr
 
 ## Add mail and Slack accounts
 
-Open **Tools → Accounts**. The owner can add a named account here or in Plugins.
+Choose **Tools → Connectors** or **+ → Connectors** in chat. You can also
+open **Settings → Connections & Phone → Open connectors**. The owner can
+add a named account here or in Plugins.
+
+![Connectors with an example inbox](images/account-connectors.png)
+
+When a browser sign-in for an app shows a **Return address** field and the
+last tab cannot reach the local address, paste that tab's entire address
+into the field in Eva. Keep the address private. If you have closed the
+dialog, start again.
+
 Use a different label for each mailbox or workspace. **Check access** contacts
 the provider without fetching message bodies. It checks the current sign-in.
 Choose **Use in Eva** to share an inbox with the default Eva assistant

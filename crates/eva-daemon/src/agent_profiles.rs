@@ -3,6 +3,7 @@
 //! comparison, never account output, a browser link or a sign-in code.
 
 pub(crate) mod choice;
+mod claude;
 mod codex;
 pub(crate) mod host;
 mod host_browser;
@@ -317,8 +318,11 @@ impl Row {
             out["profile"] = json!(name);
         }
         if host_browser::supports(&self.agent) {
-            out["can_open_browser"] = json!(installed && private && !occupied
-                && host_browser::has_desktop() && host_browser::eligible(self));
+            let available = installed && private && !occupied;
+            out["can_open_browser"] = json!(available && host_browser::has_desktop() && host_browser::eligible(self));
+            if self.agent == "claude" {
+                out["can_sign_in"] = json!(available && claude::eligible(self));
+            }
         }
         if self.agent == "pi" {
             out["provider"] = json!(pi::provider(self));
@@ -455,6 +459,7 @@ pub(crate) fn sign_in_options(cfg: &EvaConfig) -> Value {
         );
     }
     let mut options = Value::Object(options);
+    options["claude"]["manual_login"] = options["claude"]["installed"].clone();
     options["agy"] = json!({"installed": host::view("agy")["installed"], "native": false, "host_browser": false});
     for agent in ["codex", "claude", "agy", "pi"] {
         let known = host::view(agent);
@@ -827,6 +832,10 @@ enum Request {
         id: String,
         method: String,
     },
+    SubmitClaudeCode {
+        request_id: String,
+        code: String,
+    },
     SignOut {
         #[serde(default)]
         id: Option<String>,
@@ -1043,6 +1052,9 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
         Request::SignIn { id, method } => {
             lent::forget(cfg, db, &id);
             return codex::begin(accounts, &owner, &id, &method).await
+        }
+        Request::SubmitClaudeCode { request_id, code } => {
+            return codex::submit_claude_code(&accounts, &owner, &request_id, code)
         }
         Request::SignOut { id, agent } => {
             return sign_out_using(cfg, db, id, agent, None).await;

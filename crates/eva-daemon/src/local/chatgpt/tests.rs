@@ -122,6 +122,43 @@ async fn a_sign_in_can_be_stopped_and_a_new_one_takes_its_place() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_remote_browser_finishes_only_its_own_chatgpt_sign_in_once() {
+    with(|eva| {
+        let start = eva.begin(json!({}));
+        assert_eq!(start["paste_return"], true);
+        let q = provider::query(start["open"].as_str().unwrap());
+        let endpoint = format!("/sign-in/{}/return", start["id"].as_str().unwrap());
+        let post = |link: &str| eva.ask("POST", &endpoint, &[], Some(json!({"link":link})));
+        let back = &q["redirect_uri"];
+        let link = format!("{back}?state={}&code=c.{}&client_id=oaiapp_demo", q["state"], q["nonce"]);
+        for bad in [
+            link.replace(back, "http://example.com/auth/callback"),
+            link.replace(back, &format!("{back}/..//auth/callback")),
+            link.replace(&q["state"], "another"),
+            format!("{link}&%73tate=two"),
+            format!("{link}&code=two"),
+            format!("{link}#fragment"),
+            format!("{link}&iss=https://example.com"),
+            format!("{link}&access_token=extra"),
+        ] {
+            let (status, error) = post(&bad);
+            assert_eq!(status, 400);
+            assert!(!error.to_string().contains(&q["nonce"]));
+        }
+        assert!(eva.provider.requests().is_empty());
+        assert_eq!(post(&link), (200, json!({"waiting":true})));
+        assert_eq!(post(&link).0, 400);
+        let signed = eva.end(&start);
+        assert_eq!(signed["account"]["ready"], true, "{signed}");
+        assert!(!signed.to_string().contains(&q["nonce"]));
+        let other = eva.begin(json!({}));
+        let path = format!("/sign-in/{}", other["id"].as_str().unwrap());
+        assert_eq!(eva.ask("DELETE", &path, &[], None).0, 200);
+        assert_eq!(eva.ask("POST", &format!("{path}/return"), &[], Some(json!({"link":link}))).0, 400);
+    }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_page_on_another_computer_hears_how_its_browser_gets_there() {
     with(|eva| {
         let base = eva.base.clone();
