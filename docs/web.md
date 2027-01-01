@@ -196,7 +196,16 @@ Type `/` to see the commands. `/new` starts a chat, `/model` opens the model lis
 
 ### Eva Native in a project
 
-Choose a project, and the mode decides how Eva Native changes files there. **Ask for everything** asks before every change and command, **Ask for changes** before edits, **Accept edits** before commands other than tests and simple ones that `/undo` takes back, **Smart** works on its own and asks about the rest, and **Allow everything** does not ask (see [Safety](safety.md#allowing-everything-for-one-session)). A mode that this computer or the agent does not allow is grey and says why. A change also counts for the answer that is running, from its next step. **Plan first** reads and makes a plan, and changes nothing. For a sandboxed project, open **Work**. Other agents have their own modes there: **Chat**, **Plan**, **Build** and **Autonomous**.
+Choose a project and open the shield beside the folder. On a phone, tap the shield icon to see the mode name. Changing access keeps the conversation. To read files and make a plan without editing, use **+ → Plan first**.
+
+![Permission choices in a project chat on a phone](images/project-access-phone.png)
+
+- **Smart** handles routine work and asks about riskier steps.
+- **Accept edits** lets Eva change files and run tests. It asks before other commands except for simple ones that `/undo` can reverse.
+- **More** includes **Ask for changes** and **Ask for everything**. The first asks before edits and commands other than tests. The second asks before each change, command and web page.
+- **[Allow everything](safety.md#allowing-everything-for-one-session)** can run commands and change files without asking. Review the confirmation and the groups that still require approval. This choice applies to this conversation on its host.
+
+A mode that this computer or the agent does not allow is grey and says why. A change also counts for the answer that is running, from its next step. For a sandboxed project, open **Work**. Other agents have their own modes there, including **Chat**, **Plan**, **Build** and **Autonomous**.
 
 When a [Native preset](models-and-lanes.md#native-presets) is active for this conversation, Native Chat can ask read-only helpers to investigate separate questions. **Use helpers** adds `orchestrate` to the draft to ask for them explicitly. Helpers use the answering model unless the agent or preset assigns another. They can incur extra calls and may run one at a time. Eva collects their findings and requests approval for changes. You can also type `swarm`. Typing `ultrathink` asks for extra checks and the highest [level](models-and-lanes.md#effort-levels) Eva knows for the model, unless you chose one yourself.
 

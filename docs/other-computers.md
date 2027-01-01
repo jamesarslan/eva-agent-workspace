@@ -45,6 +45,12 @@ Eva herself starts with **Look and work**, so she can work on a saved computer f
 
 Choose the computer icon beside **New chat** and pick the computer with your files. After sending a message, open the same title under that computer on another paired desktop or sign in to that computer’s Eva on your phone. The computer keeps a single conversation. Local chats on different installations remain private to those installations.
 
+![The computer button beside New chat opens the list of paired computers](images/pick-host.png)
+
+Check the computer name below the message before sending. With a project selected you can ask questions, dictate a task or review changes here.
+
+![A paired conversation with the project, approval setting, computer name and microphone visible](images/paired-compose.png)
+
 If you started without a folder, choose **Choose project** in the idle chat and confirm with **Use project**. You keep the previous messages. The computer checks that the conversation and folder have not changed before accepting your next request. If another device got there first, read the update before sending again. Older versions can require choosing the folder on the host.
 
 On supported Eva Native chats, open the shield and choose **Plan first** to ask for a read-only turn. The usual mode still asks before remote changes. Choosing a computer never grants extra access.
