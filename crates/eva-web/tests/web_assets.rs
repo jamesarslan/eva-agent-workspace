@@ -8115,7 +8115,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates") {
+    if (chatItems !== "general,agents,usage,connectors,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8186,7 +8186,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,agents,usage,connectors,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8234,7 +8234,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route"
+      "general,agents,usage,connectors,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }

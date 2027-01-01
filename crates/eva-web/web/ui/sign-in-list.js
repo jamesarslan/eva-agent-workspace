@@ -576,8 +576,10 @@ export function openChatGpt(one, { preview = false, codexAccounts = [], onUseMod
           const link = input.value.trim();
           input.value = "";
           finish.disabled = true;
-          const expected = "http://127.0.0.1:" + begun.port + "/auth/callback?";
-          if (!link.startsWith(expected)) {
+          let address;
+          try { address = new URL(link); } catch { /* Show the same hint for every invalid address. */ }
+          if (address?.protocol !== "http:" || address.host !== "127.0.0.1:" + begun.port ||
+              address.pathname !== "/auth/callback" || !link.startsWith(address.origin + address.pathname + "?")) {
             message.replaceChildren(note("Copy the full address of the last page, including the part after the question mark.", "error"));
             input.focus();
             return;
