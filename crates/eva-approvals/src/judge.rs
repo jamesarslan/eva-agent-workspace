@@ -142,6 +142,7 @@ pub mod reason {
     pub const PLUGIN_NEW: &str = "This tool is new or changed, and you have not looked at it yet.";
     pub const PAGE_ACTS: &str = "This can pay, send, publish, delete or sign in, so Eva asks.";
     pub const PAGE_STEP: &str = "This opens a page, clicks or types in the agent's browser.";
+    pub const CHECK_ADDRESS: &str = "Playwright will open this address in Eva’s browser. Check the destination before allowing it.";
     pub const PAGE_UNCLEAR: &str = "Eva cannot tell what this does, so it asks.";
     pub const OWN_CHROME: &str = "This works in your own Chrome, with your sign-ins, so Eva asks.";
     pub const PERSON_HERE: &str = "The site wants to know that a person is here, so only you can answer.";

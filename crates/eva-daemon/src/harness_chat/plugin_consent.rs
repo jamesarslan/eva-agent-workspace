@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 pub(super) struct PluginConsent {
     pub scope: String,
     label: String,
+    /// Only the bundled catalogue entry, never a custom server with the same name.
+    pub playwright: bool,
 }
 
 impl PluginConsent {
@@ -19,6 +21,7 @@ impl PluginConsent {
                 account.native_revision.as_deref().unwrap_or("original")
             ),
             label: account.label.clone(),
+            playwright: account.service == "playwright",
         }
     }
 
@@ -29,6 +32,7 @@ impl PluginConsent {
         Self {
             scope: format!("custom:{fingerprint:x}"),
             label: String::new(),
+            playwright: false,
         }
     }
 

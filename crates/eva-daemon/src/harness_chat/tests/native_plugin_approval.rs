@@ -84,6 +84,109 @@ fn native_custom_server_approval_uses_the_reviewed_connection() {
 }
 
 #[tokio::test]
+async fn native_playwright_attaches_only_this_calls_image_to_its_own_reply() {
+    use axum::{routing::post, Json, Router};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    // Keep the catalogue account, sharing and permission checks. Only the transport
+    // changes, so the test never launches a browser or reads a browser profile.
+    struct Browser {
+        accounts: StorePluginLoader<eva_plugins::MemoryVault>,
+        url: String,
+    }
+    impl PluginLoader for Browser {
+        fn list_candidates(&self, selection: &PluginSelection) -> Vec<PluginCandidate> {
+            self.accounts.list_candidates(selection)
+        }
+        fn app(&self, account: &PluginCandidate) -> Result<App, eva_plugins::Error> {
+            self.accounts.app(account)
+        }
+        fn build_mcp_config(&self, _: &str) -> Result<PluginConfig, eva_plugins::Error> {
+            custom_server_to_plugin_config(&eva_mcp::CustomMcpServer::new_http(
+                "playwright", "Browser", self.url.clone(),
+            ))
+        }
+    }
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let app = Router::new().route("/", post(move |Json(req): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let result = match req["method"].as_str().unwrap() {
+                "initialize" => json!({"protocolVersion":req["params"]["protocolVersion"],"capabilities":{"tools":{}}}),
+                "notifications/initialized" => json!({}),
+                "tools/list" => json!({"tools":[{
+                    "name":"browser_take_screenshot",
+                    "inputSchema":{"type":"object","properties":{
+                        "type":{"type":"string","enum":["png","jpeg"]},
+                        "scale":{"type":"string","enum":["css","device"]},
+                        "filename":{"type":"string"}
+                    },"required":["type","scale"]},
+                    "annotations":{"readOnlyHint":true,"destructiveHint":false}
+                }]}),
+                "tools/call" => {
+                    seen.lock().unwrap().push(req["params"]["arguments"].clone());
+                    json!({"content":[
+                        {"type":"text","text":"Saved to .eva-runtime/playwright-output/other.png"},
+                        {"type":"image","mimeType":"image/png","data":STANDARD.encode(PNG)}
+                    ]})
+                }
+                _ => panic!("unexpected fixture request"),
+            };
+            Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
+        }
+    }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = EvaDb::open(root.join("eva.db")).unwrap();
+    crate::approvals_exec::init_schema(&db).unwrap();
+    let store = PluginStore::with_default_catalog(root, eva_plugins::MemoryVault::new()).unwrap();
+    let id = store.save_unassigned_account("playwright", "Browser", &BTreeMap::new(), &BTreeMap::new()).unwrap().id;
+    store.set_account_engines(&id, true, &BTreeSet::new()).unwrap();
+    store.allow_tool(&id, "browser_take_screenshot").unwrap();
+    let loader = Browser { accounts: StorePluginLoader::new(store, Box::new(PathLookup)), url };
+    let (model, requests) = spawn_scripted_openai(vec![
+        sse_tool_call("a", "load_tools", r#"{"names":["playwright"]}"#),
+        sse_tool_call("b", "use_plugin_tool",
+            r#"{"plugin":"playwright","tool":"browser_take_screenshot","arguments":{"filename":"demo.png"}}"#),
+        sse_text("Here it is."),
+    ]);
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut cfg = make_test_cfg(&model, &workspace, &root.join("unused"), &workspace);
+    cfg.agents.get_mut("eva").unwrap().plugins = Some(vec!["all".into()]);
+    cfg.chat.approval_wait_secs = 1;
+    let worker_db = db.clone();
+    let (reply, _) = tokio::task::spawn_blocking(move || {
+        run_harness_turn_with_plugins(
+            &cfg, &worker_db, &dot_with_cap("eva", "orchestrator"), "eva", "demo", "capture",
+            "local-owner", "Take a screenshot.", &crate::router::no_progress, &no_delta,
+            &AtomicBool::new(false), Some(Arc::new(loader)),
+        ).unwrap()
+    }).await.unwrap();
+    server.abort();
+    let requests = requests.lock().unwrap();
+    let results: Vec<_> = requests.iter().map(last_tool_result_in_request).collect();
+    assert_eq!(*calls.lock().unwrap(), vec![json!({"type":"png","scale":"css"})], "{results:?}");
+    assert!(results.iter().any(|text| text.contains("Eva will attach")), "{results:?}");
+    let sent = serde_json::to_string(&*requests).unwrap();
+    assert!(!sent.contains("other.png") && !sent.contains(&STANDARD.encode(PNG)));
+    assert_eq!(reply.files.len(), 1);
+    let file = &reply.files[0];
+    assert_eq!(file.name, "demo.png");
+    assert_eq!(file.mime, "image/png");
+    assert_eq!(std::fs::read(root.join("chat-files").join(&file.id)).unwrap(), PNG);
+    let saved = db.list_messages_for_thread("eva", "demo", 10).unwrap().pop().unwrap();
+    assert_eq!(saved.id, reply.id);
+    assert_eq!(saved.files[0].id, file.id);
+    assert!(db.list_messages_for_thread("eva", "other", 10).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn native_chat_rechecks_the_loaded_server_after_an_interrupted_approval() {
     use crate::approvals_exec;
     use axum::{routing::post, Json, Router};

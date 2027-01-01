@@ -46,6 +46,7 @@ const ASKED: &[&str] = &[
     reason::PLUGIN_RUNS,
     reason::PAGE_ACTS,
     reason::PAGE_UNCLEAR,
+    reason::CHECK_ADDRESS,
     reason::PERSON_HERE,
     reason::EVERY_TIME,
 ];

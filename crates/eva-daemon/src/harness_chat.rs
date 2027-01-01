@@ -1115,6 +1115,7 @@ mod card;
 pub(crate) mod title;
 mod github;
 mod my_chrome;
+mod playwright;
 mod app_calls;
 mod plugin_consent;
 mod refused_key;
@@ -1532,6 +1533,7 @@ struct PluginSession {
     tool_outputs: Arc<Mutex<Vec<String>>>,
     failures: eva_mcp::FailureMemory,
     chrome_seen: my_chrome::Seen,
+    screenshots: playwright::Screenshots,
 }
 
 // A custom server contributes one short description, regardless of how
@@ -1593,6 +1595,7 @@ impl PluginSession {
             tool_outputs,
             failures: Default::default(),
             chrome_seen: my_chrome::Seen::default(),
+            screenshots: Default::default(),
         }
     }
 
@@ -1616,6 +1619,7 @@ impl PluginSession {
             tool_outputs: Arc::new(Mutex::new(Vec::new())),
             failures: Default::default(),
             chrome_seen: my_chrome::Seen::default(),
+            screenshots: Default::default(),
         }
     }
 
@@ -1637,10 +1641,11 @@ impl PluginSession {
             .map(|c| c.catalogue_line.as_str())
             .collect();
         format!(
-            "\n\n<plugins>\nPlugins available on demand (call load_tools with the plugin name to load its tools, then call use_plugin_tool):\n{}{}{}\n</plugins>",
+            "\n\n<plugins>\nPlugins available on demand (call load_tools with the plugin name to load its tools, then call use_plugin_tool):\n{}{}{}{}\n</plugins>",
             lines.join("\n"),
             if self.github_topic.is_some() { github::GUIDE } else { "" },
-            if self.candidates.iter().any(|c| c.my_chrome) { my_chrome::GUIDE } else { "" }
+            if self.candidates.iter().any(|c| c.my_chrome) { my_chrome::GUIDE } else { "" },
+            if matches!(self.asks, Asks::Chat(_)) && self.candidates.iter().any(|c| c.consent.playwright) { playwright::GUIDE } else { "" }
         )
     }
 
@@ -1864,6 +1869,11 @@ impl PluginSession {
             )
         };
 
+        let screenshot = account.consent.playwright && norm_tool == playwright::SCREENSHOT;
+        let mut arguments = arguments;
+        if screenshot {
+            playwright::defaults(&def, &mut arguments);
+        }
         let arguments = match client.prepare_native(&def, arguments) {
             Ok(valid) => valid,
             Err(reason) => return ToolOutput::err(reason),
@@ -1883,6 +1893,33 @@ impl PluginSession {
             return ToolOutput::err(message);
         }
         let page = arguments["page"].as_u64().unwrap_or(1);
+        if let Asks::Chat(chat) = &self.asks {
+            if screenshot {
+                let timeout = client.call_timeout().min(ctx.command_timeout_max);
+                let mut image = None;
+                let mut input = arguments.clone();
+                let label = playwright::inline_label(&def, &mut input);
+                let path_requested = input.get("filename").is_some();
+                let result = client.native_call_with_image(&def.name, input, timeout, ctx, |mime, data| {
+                    image = playwright::image(mime, data, label);
+                });
+                if let Err(message) = self.check_consent(account) {
+                    return ToolOutput::err(message);
+                }
+                if ctx.cancel.load(Ordering::Relaxed) {
+                    return ToolOutput::err("Screenshot cancelled.");
+                }
+                // Never promote paths from browser text to attachments or give them to a model.
+                return match result {
+                    Ok(result) if !result.is_error && path_requested && image.is_none() => ToolOutput::ok(
+                        "Playwright completed the file request without returning image bytes. For a chat attachment, take the screenshot without filename. Do not look for files or start a job.",
+                        "Playwright completed the file request",
+                    ),
+                    Ok(result) if !result.is_error => self.screenshots.received(&chat.db, image),
+                    _ => ToolOutput::err("Playwright could not take the screenshot. Check the current page with browser_snapshot and try once without a filename. Do not look for files or start another job."),
+                };
+            }
+        }
         let asked = account.my_chrome.then(|| arguments.clone());
         let result = match (&chrome, self.chrome_hub()) {
             (Some(link), Ok(hub)) => {
@@ -5727,6 +5764,9 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         &tools_used,
         tools_used_omitted,
     )?;
+    if let Some(session) = plugin_session.filter(|_| !was_cancelled) {
+        session.screenshots.attach(db, &mut saved)?;
+    }
     if publish {
         match suggested.publish(db,dot_id,project.as_ref().map(|p|p.id.as_str()).unwrap_or(""),saved.id) {
             Ok(card) => saved.notices.extend(card),

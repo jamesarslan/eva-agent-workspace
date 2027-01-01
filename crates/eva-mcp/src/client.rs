@@ -207,6 +207,17 @@ impl McpClient {
         timeout: Option<Duration>,
         cancel: Option<&AtomicBool>,
     ) -> Result<CallToolResult, McpError> {
+        self.call_tool_value(name, arguments, timeout, cancel)
+            .and_then(CallToolResult::from_value)
+    }
+
+    pub(crate) fn call_tool_value(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Option<Duration>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let effective_timeout = timeout.unwrap_or(self.timeouts.call_tool);
         let req = JsonRpcRequest::new(
@@ -222,10 +233,7 @@ impl McpClient {
             .transport
             .send_request(&req, effective_timeout, cancel)
         {
-            Ok(resp) => {
-                let val = resp.into_result()?;
-                CallToolResult::from_value(val)
-            }
+            Ok(resp) => resp.into_result(),
             Err(err @ McpError::Cancelled { .. }) => {
                 self.send_cancelled(id, "cancelled by caller");
                 Err(err)

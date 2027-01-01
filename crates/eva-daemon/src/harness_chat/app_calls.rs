@@ -191,7 +191,10 @@ impl PluginSession {
             Asks::Work { agent, folder, .. } => (Who::Agent { id: agent, chat: None, mode: Mode::Strict }, folder.as_path()),
             Asks::Nobody { agent, folder, .. } => (Who::Routine { agent }, folder.as_path()),
         };
-        let answer = app.decide(def, arguments, folder, &Caller { who, only_reads: self.lane_read_only.load(Ordering::Relaxed) });
+        let mut answer = app.decide(def, arguments, folder, &Caller { who, only_reads: self.lane_read_only.load(Ordering::Relaxed) });
+        if account.consent.playwright {
+            playwright::navigation(&mut answer, def, arguments, &app, who, &eva_webtools::SystemResolver);
+        }
         if answer.says == Says::Off { Err(self.refused(account, &answer)) } else { Ok(answer) }
     }
 
@@ -217,7 +220,14 @@ impl PluginSession {
             Asks::Nobody { .. } => return Err(self.refused(account, &answer)),
         }
         // The person may have switched the tool or the app off while the question stood.
-        self.judged(account, def, arguments).map(|_| ())
+        let current = self.judged(account, def, arguments)?;
+        // A public name may resolve to a private address on the second check.
+        // A previous decision for a public page cannot authorize that change.
+        let check_address = |a: &Answer| a.step.findings.iter().any(|f| f.reason == reason::CHECK_ADDRESS);
+        if check_address(&current) && !check_address(&answer) {
+            return Err(ToolOutput::err("The page address needs a new check. Ask before opening it."));
+        }
+        Ok(())
     }
 
     fn ask_in_chat(&self, chat: &ApprovalContext, account: &PluginCandidate, answer: &Answer, def: &McpToolDef, arguments: &Value) -> Result<(), ToolOutput> {

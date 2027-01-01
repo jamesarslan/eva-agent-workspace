@@ -147,6 +147,7 @@ places! {
     PLUGIN_READS => Runs, 6, Plugin,
     PAGE_UNCLEAR => Unclear, 6, Page,
     PAGE_STEP => Runs, 6, Page,
+    CHECK_ADDRESS => Always, 5, Page,
     JUDGE_STOPS => Runs, 6, Judge,
     JUDGE_BLIND => Runs, 6, Judge,
     JUDGE_SILENT => Runs, 6, Judge,
