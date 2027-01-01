@@ -1137,6 +1137,7 @@ async fn direct_text_uses_plan_only_metadata_and_preserves_chat_history_without_
         let captured = calls.lock().unwrap();
         assert_eq!(captured.len(), 3);
         for req in captured.iter() {
+            assert_eq!(req["max_tokens"], 8192);
             let prompt = req.to_string();
             assert!(
                 prompt.contains("Orbit") && prompt.contains("Rust"),

@@ -617,6 +617,8 @@ async fn ask(
                 CHANGED
             } else if picture {
                 "This model could not analyze your photo. Try a smaller picture or ask the owner to check the selected vision model."
+            } else if e == "No model answered." || e == "No answer was produced." {
+                "I couldn’t finish that reply. Please try again here in a moment."
             } else {
                 NO_ROUTE
             }

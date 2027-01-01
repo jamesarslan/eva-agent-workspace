@@ -227,11 +227,17 @@ fn remember(db: &EvaDb, id: &str, msg: &str) -> Result<bool> {
     Ok(fresh)
 }
 
-fn bound(text: &str) -> String {
+fn bound(text: &str, linked: bool) -> String {
+    // The linked bridge splits long text into phone messages. Other channels
+    // receive just one. Keep a ceiling even when a model ignores the prompt.
+    let limit = if linked { 15_360 } else { 3840 };
     let mut n = 0;
     for (i, c) in text.char_indices() {
         n += c.len_utf16();
-        if n > 3840 {
+        if n > limit {
+            if linked {
+                return format!("{}\n… Ask me to continue.", &text[..i]);
+            }
             return format!("{}\n… Open the chat in Eva for the rest.", &text[..i]);
         }
     }
@@ -242,7 +248,10 @@ pub(super) async fn reply(hub: Hub, session: Arc<Session>, link: Link, answer: S
     if session.closed() {
         return;
     }
-    let text = bound(&hub.st.db.secrets_vault.scrub_output(&answer));
+    let text = bound(
+        &hub.st.db.secrets_vault.scrub_output(&answer),
+        link.kind == Kind::Whatsapp && link.id.starts_with("linked-"),
+    );
     let s = session.clone();
     let ok = tokio::task::spawn_blocking(move || {
         if s.closed() || s.lock().link.scope_revision != link.scope_revision {
