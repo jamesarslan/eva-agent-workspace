@@ -37,12 +37,12 @@
 </head>
 <body class="home" itemscope itemtype="https://schema.org/SoftwareApplication">
   <meta itemprop="name" content="Eva">
-  <meta itemprop="softwareVersion" content="0.30.0">
+  <meta itemprop="softwareVersion" content="0.31.0">
   <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
   <meta itemprop="applicationCategory" content="DeveloperApplication">
   <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
-  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.30.0/LICENSE">
-  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.30.0">
+  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/LICENSE">
+  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0">
   <a class="skip" href="#main">Skip to content</a>
   <header class="wrap nav">
     <a class="brand" href="#top"><img width="36" height="36" alt="" src="assets/eva-app-dark.svg">Eva</a>
@@ -60,13 +60,13 @@
   <main id="main">
     <section class="wrap intro" aria-labelledby="headline">
       <div class="pitch">
-        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.30.0 · MIT</div>
+        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.31.0 · MIT</div>
         <h1 id="headline">Let your tests decide <em>when it’s fixed.</em></h1>
         <p itemprop="description">Eva is an open-source coding agent for your terminal and browser. Give Eva a bug and a check to run. If it fails, Eva reads the error and tries again. Use a local model, an API key or a ChatGPT plan.</p>
         <div class="buttons">
           <a class="button solid" id="get" href="#install"><span>Get Eva</span> <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
           <a class="more" href="#install" id="other" hidden>Other systems</a>
-          <a class="more" href="#new">New in 0.30.0 →</a>
+          <a class="more" href="#new">New in 0.31.0 →</a>
         </div>
         <pre class="copyable"><code>eva run --check "npm test" "Fix the bug that makes the test fail. Leave the test unchanged."</code></pre>
         <p class="meta">macOS, Linux and Windows · No Eva account needed.<br>Eva runs with your permissions and has no sandbox. <a href="#before">Read the safety notes</a>.</p>
@@ -108,16 +108,16 @@
     <section class="band" id="new" aria-labelledby="new-title">
       <div class="wrap split">
         <div>
-          <div class="eyebrow"><i aria-hidden="true"></i>New in 0.30.0</div>
-          <h2 id="new-title">Teach it once. Ask again tomorrow.</h2>
-          <p>Tell a project assistant, “Give me one way to check each plan.” With automatic Dream, it can remember that preference for the next chat. See what changed, open the source or undo it.</p>
-          <a class="more" href="docs/web/#project-assistants-and-dream-mode">Set up Dream with Neon High or local Muse →</a>
+          <div class="eyebrow"><i aria-hidden="true"></i>New in 0.31.0</div>
+          <h2 id="new-title">Choose what your bot remembers.</h2>
+          <p>Want future answers to include a test you can run? Open the menu on your message and choose <strong>Remember this message</strong>. Edit the note before saving. It can apply across that bot’s chats and projects.</p>
+          <a class="more" href="docs/web/#review-a-bots-memory">Review or remove a note →</a>
         </div>
         <div>
-          <h2>Start where the work is.</h2>
-          <p>Create an assistant from Work. It opens a fresh chat for the same project and leaves your terminal history in place.</p>
-          <p><a href="docs/plugins/#add-mail-and-slack-accounts">Connect mail or Slack</a> and choose which agents can read it. Or <a href="docs/voice/#english-swedish-and-turkish-with-tinyasr">dictate a message</a> in English, Swedish or Turkish and edit it before sending.</p>
-          <a class="more" href="#try-an-agent">Meet the starter agents →</a>
+          <h2>Follow a job back to Chat.</h2>
+          <p>Open a job from its conversation to check progress. When Eva can match the job to a single chat, <strong>Back to chat</strong> takes you straight to the original request.</p>
+          <p>If Eva Native can’t read a file, attach it or choose a folder beside the answer.</p>
+          <a class="more" href="docs/web/#runs">See how to follow a job →</a>
         </div>
       </div>
     </section>
@@ -143,7 +143,7 @@
         <div>
           <h2>One GPU, 56 tasks, two tries each.</h2>
           <p>Eva and Goose ran the same public tasks with the same 30B model on one RTX 5090. The people working on Eva had not read the tasks beforehand.</p>
-          <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.30.0 itself has not run these tasks yet.</p>
+          <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.31.0 itself has not run these tasks yet.</p>
           <a class="more" href="docs/results/">Every task, and how it was measured ↗</a>
         </div>
         <dl class="panel rows numbers">
@@ -255,15 +255,15 @@
       </div>
       <div class="panel">
         <div class="platforms">
-          <a data-system="windows" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/Eva-0.30.0-windows-x86_64-setup.exe">Windows <span>x64</span></a>
-          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/Eva-0.30.0-macos-aarch64.dmg">Mac <span>Apple silicon</span></a>
-          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/Eva-0.30.0-macos-x86_64.dmg">Mac <span>Intel</span></a>
-          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/eva_0.30.0_amd64.deb">Debian, Ubuntu <span>x86_64</span></a>
-          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/eva-0.30.0-1.x86_64.rpm">Fedora <span>x86_64</span></a>
+          <a data-system="windows" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-windows-x86_64-setup.exe">Windows <span>x64</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-macos-aarch64.dmg">Mac <span>Apple silicon</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-macos-x86_64.dmg">Mac <span>Intel</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva_0.31.0_amd64.deb">Debian, Ubuntu <span>x86_64</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-1.x86_64.rpm">Fedora <span>x86_64</span></a>
           <a href="guide/#install">Other ways <span>ARM64, archive, Docker, source</span></a>
         </div>
         <p><a href="docs/hosting/#native-installers--packages">Homebrew, Scoop and WinGet files →</a></p>
-        <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.30.0">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.30.0/SHA256SUMS">Checksums ↗</a></div>
+        <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS">Checksums ↗</a></div>
       </div>
     </section>
 
@@ -294,7 +294,7 @@
         <details id="not-for-you"><summary>When is Eva not for me?</summary>
           <p>You have no key, and your computer is too small for a model of its own. You need signed programs, or a sandbox around the agent.</p></details>
         <details id="licence"><summary>What does the licence say?</summary>
-          <p>Eva is open source under the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.30.0/LICENSE">MIT license</a>. You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.</p></details>
+          <p>Eva is open source under the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/LICENSE">MIT license</a>. You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.</p></details>
         <details id="inside-eva"><summary>What does she look like in the browser?</summary>
           <p>Nine pages, with sample data. Each opens as a picture. The pictures are older than 0.27.</p>
           <ul>

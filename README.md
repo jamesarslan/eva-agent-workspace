@@ -4,11 +4,11 @@
 
 **Give Eva a bug and a test.** Eva is an open-source coding agent for your terminal, desktop and browser. With `eva run --check`, your test decides whether the fix worked.
 
-**[Public beta 0.30.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
+**[Public beta 0.31.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
 
 Pick a model on a [connected computer](docs/other-computers.md), send a correction while Eva works and [reopen the chat by link](docs/web.md#find-archive-and-delete-chats). You can also [talk to an agent by text](docs/messaging.md) over Telegram or WhatsApp Business. Keep your work in Git while Eva is in beta.
 
-**New in 0.30.0** · [Create a project assistant](docs/web.md#project-assistants-and-dream-mode) from Work, [connect an inbox](docs/plugins.md#add-mail-and-slack-accounts) or [dictate a message](docs/voice.md#english-swedish-and-turkish-with-tinyasr). With automatic Dream, a correction can change the next chat. See what the agent learned and undo it from Agents.
+**New in 0.31.0** · [Review a bot’s memory](docs/web.md#review-a-bots-memory) from Chat, [follow a job](docs/web.md#runs) back to its conversation or [connect an account](docs/plugins.md#add-mail-and-slack-accounts) from Settings.
 
 **Using MCP servers?** [Connect an app](docs/plugins.md#native-tool-calls) and ask Eva to look something up. In Work, open a tool step to inspect the saved input and output.
 
@@ -74,7 +74,7 @@ No test at hand? Type `eva` in a folder and tell her what you need.
 | Goose 1.64.0 | 93 of 112 |
 | Eva, a newer trial build | 90 of 112 |
 
-The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.30.0 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
+The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.31.0 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
 
 ### Your model, your key or your plan
 
