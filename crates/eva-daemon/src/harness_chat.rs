@@ -1536,6 +1536,7 @@ struct PluginSession {
     failures: eva_mcp::FailureMemory,
     chrome_seen: my_chrome::Seen,
     screenshots: playwright::Screenshots,
+    work_browser: Option<playwright::WorkBrowser>,
 }
 
 // A custom server contributes one short description, regardless of how
@@ -1593,6 +1594,7 @@ impl PluginSession {
             failed_notices: Mutex::new(BTreeSet::new()),
             notices,
             asks: Asks::Chat(approval),
+            work_browser: None,
             lane_read_only,
             tool_outputs,
             failures: Default::default(),
@@ -1617,6 +1619,7 @@ impl PluginSession {
             notices,
             github_topic: None,
             asks,
+            work_browser: None,
             lane_read_only,
             tool_outputs: Arc::new(Mutex::new(Vec::new())),
             failures: Default::default(),
@@ -1920,6 +1923,19 @@ impl PluginSession {
                     Ok(result) if !result.is_error => self.screenshots.received(&chat.db, image),
                     _ => ToolOutput::err("Playwright could not take the screenshot. Check the current page with browser_snapshot and try once without a filename. Do not look for files or start another job."),
                 };
+            }
+        }
+        // Playwright itself refuses file: URLs. Use the same short-lived
+        // project preview as the terminal. Never pass an unchecked file URL.
+        let mut arguments = arguments;
+        if account.consent.playwright && def.name == "browser_navigate" {
+            if let (Some(browser), Asks::Work { folder, .. }) = (&self.work_browser, &self.asks) {
+                if let Some(raw) = arguments["url"].as_str().filter(|s| url::Url::parse(s).is_ok_and(|u| u.scheme() == "file")) {
+                    let Some(page) = browser.preview(raw, folder) else {
+                        return ToolOutput::err("Preview a visible HTML file inside this project.");
+                    };
+                    arguments["url"] = Value::String(page);
+                }
             }
         }
         let asked = account.my_chrome.then(|| arguments.clone());

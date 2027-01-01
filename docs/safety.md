@@ -485,6 +485,8 @@ An answered card goes away. A step that you allowed carries a small mark, **You 
 
 In a new web chat, you can make this choice before you type. Eva waits for the server to confirm the setting for that chat before sending the first message. If confirmation fails, the text stays in the message box. Review the mode and send again.
 
+With **Allow everything**, the bundled Playwright browser can visit ordinary public pages without a question. Links with query strings, fragments or account actions such as signing out can still ask. In Native Work, Eva also previews visible HTML files inside the project and checks which session started a local server. On Linux and macOS, a server started by a command in this session can open without asking. If Eva cannot verify that, she asks. After restarting Eva, start the preview server again from Work or open the HTML file directly. A tool set to **Ask** still asks.
+
 When starting Work, changing projects clears the check mark. Choose **Allow everything** again if you want it for that project. The next session remembers an ordinary mode change only after Eva confirms it.
 
 The question has two boxes, unticked at first on the page. You can change them later in the same menu:

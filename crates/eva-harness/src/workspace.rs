@@ -78,6 +78,7 @@ pub struct Workspace {
     opened: Opened,
     elsewhere: Elsewhere,
     sandbox_commands: bool,
+    pub(crate) command_mark: Option<String>,
 }
 
 /// What the model is told when the whole computer is open.
@@ -101,7 +102,13 @@ impl Workspace {
                 canonical.display()
             )));
         }
-        Ok(Self { root: canonical, attached: Arc::default(), opened: Opened::default(), elsewhere: Elsewhere::default(), sandbox_commands: false })
+        Ok(Self { root: canonical, attached: Arc::default(), opened: Opened::default(), elsewhere: Elsewhere::default(), sandbox_commands: false, command_mark: None })
+    }
+
+    /// Distinguish background servers of separate sessions in one daemon.
+    pub fn with_command_mark(mut self, mark: String) -> Self {
+        self.command_mark = Some(mark);
+        self
     }
 
     /// Confine commands (including checks) to this disposable project and system tools.

@@ -2158,6 +2158,7 @@ impl LiveInner {
 
 /// One live daemon-owned Work Session surviving browser disconnects.
 pub struct LiveWorkSession {
+    preview_mark: String,
     mcp_failures: eva_mcp::FailureMemory,
     pub id: String,
     assignment: Option<assignment::Assignment>,
@@ -2956,6 +2957,7 @@ impl WorkSessionManager {
             .map_err(WorkSessionError::Internal)?;
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Ok(Arc::new(LiveWorkSession {
+            preview_mark: uuid::Uuid::new_v4().simple().to_string(),
             mcp_failures: Default::default(),
             id: row.id.clone(),
             project_id: row.project_id.clone(),

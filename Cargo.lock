@@ -1774,9 +1774,12 @@ dependencies = [
 name = "eva-webtools"
 version = "0.31.0"
 dependencies = [
+ "eva-approvals",
  "eva-harness",
  "serde",
  "serde_json",
+ "sysinfo",
+ "tempfile",
  "tungstenite",
  "ureq",
  "url",

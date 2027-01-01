@@ -5,8 +5,7 @@
 //! always shut down on exit, Drop, or Ctrl-C.
 
 mod own_page;
-mod project_files;
-mod served;
+use eva_webtools::{project_files, served};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

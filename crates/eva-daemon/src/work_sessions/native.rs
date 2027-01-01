@@ -715,10 +715,11 @@ fn turn(
     let (dot, role, cap) = (dot.as_str(), *role, *cap);
     let scope = crate::agent_spaces::effective_scope(agent.as_ref(), None, None);
     let ask = Arc::clone(&live);
+    let browser = Arc::clone(&live);
     let limit = cfg.harness.command_limit();
     let cards = cards::Cards::default();
     let plugins = worker.apps(&cfg, &dir).and_then(|(policy, scope)| {
-        WorkPlugins::open(&dir, &policy, scope.as_ref(), &cards.0, (dot, &live.cwd), live.mcp_failures.clone(), move |request, call, stop| told(approve_app(&ask, request, call, limit, stop)))
+        WorkPlugins::open(&dir, &policy, scope.as_ref(), &cards.0, (dot, &live.cwd), live.mcp_failures.clone(), (live.preview_mark.clone(), move || browser.mode()), move |request, call, stop| told(approve_app(&ask, request, call, limit, stop)))
     });
     if let Some(plugins) = &plugins {
         words.say(&plugins.prompt());
@@ -767,7 +768,7 @@ fn turn(
     attached.extend(work_files::readable(&live.db, &live.id));
     let workspace = Workspace::new(&live.cwd).map_err(|_| MOVED.to_string())?.with_attached(attached);
     let (chosen, cwd) = (Arc::clone(&live), live.cwd.clone());
-    let workspace = workspace.with_elsewhere(move |real| chosen.assignment.is_none() && modes::elsewhere(chosen.mode(), &cwd, real));
+    let workspace = workspace.with_command_mark(live.preview_mark.clone()).with_elsewhere(move |real| chosen.assignment.is_none() && modes::elsewhere(chosen.mode(), &cwd, real));
     let store = ContextWindowStore::for_turns(&dir);
     let plugins = plugins.map(Arc::new);
     let ask = Arc::clone(&live);

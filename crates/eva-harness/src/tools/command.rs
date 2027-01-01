@@ -198,6 +198,9 @@ impl Tool for RunCommandTool {
         } else {
             (command(program, &arg_list, &work_dir), None)
         };
+        if let Some(mark) = &ctx.workspace.command_mark {
+            cmd.env(RUN_MARK, mark);
+        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {

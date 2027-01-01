@@ -102,6 +102,43 @@ impl Screenshots {
     }
 }
 
+/// Unlike a terminal command, one daemon hosts many unrelated sessions.
+pub(super) struct WorkBrowser {
+    pub mode: Box<dyn Fn() -> Mode + Send + Sync>,
+    pub serves: Box<dyn Fn(u16) -> bool + Send + Sync>,
+    pub files: eva_webtools::project_files::ProjectFiles,
+}
+
+impl WorkBrowser {
+    fn project_html(raw: &str, folder: &Path) -> bool {
+        url::Url::parse(raw).is_ok_and(|u| u.scheme() == "file" && u.host().is_none()
+            && matches!(u.path().to_ascii_lowercase().rsplit('.').next(), Some("html" | "htm")))
+            && eva_webtools::project_files::is_of_project(raw, folder)
+    }
+
+    pub(super) fn preview(&self, raw: &str, folder: &Path) -> Option<String> {
+        if !Self::project_html(raw, folder) { return None; }
+        self.files.address(raw, folder)
+    }
+
+    pub(super) fn owns(&self, raw: &str, folder: &Path) -> bool {
+        Self::project_html(raw, folder) || eva_webtools::port_on_this_computer(raw).is_some_and(|port|
+            !eva_approvals::is_port_of_eva(port) && (self.files.is_at(port) || (self.serves)(port)))
+    }
+}
+
+// Ordinary public pages, including articles. Leave account actions, opaque
+// paths and addresses with parameters for the owner to check.
+fn reading_page(url: &url::Url) -> bool {
+    if url.port().is_some() || url.query().is_some() || url.fragment().is_some() { return false; }
+    let path = url.path().to_ascii_lowercase();
+    path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+        && !path.split('/').any(|part| part.starts_with('.') ||
+            ["logout","log-out","signout","sign-out","delete","remove","unsubscribe","revoke",
+             "confirm","approve","accept","purchase","checkout","authorize","oauth","reset","token"]
+                .iter().any(|action| part.contains(action)))
+}
+
 /// Playwright marks every navigation as destructive because navigating can
 /// discard the current page. Never turn this into a grant for all URLs.
 pub(super) fn navigation(
@@ -111,6 +148,7 @@ pub(super) fn navigation(
     app: &App,
     who: Who<'_>,
     resolver: &dyn eva_webtools::HostResolver,
+    preview: impl Fn(&str) -> bool,
 ) {
     if def.name != "browser_navigate" || app.account.service != "playwright"
         || answer.says == Says::Off || answer.step.refused().is_some()
@@ -118,22 +156,20 @@ pub(super) fn navigation(
     {
         return;
     }
-    // Both launchers of the bundled server use --isolated. Only an ordinary
-    // public landing page can follow Allow everything without a question.
+    // Both launchers of the bundled server use --isolated.
     let Who::Agent { mode, .. } = who else { return };
-    let public = matches!(mode, Mode::Everything(_))
+    let automatic = matches!(mode, Mode::Everything(_))
         && !matches!(app.account.access.tools.get(&def.name), Some(Own::Ask))
         && !answer.tool.fresh()
         && def.input_schema["properties"].as_object().is_some_and(|p| p.len() == 1 && p.get("url").is_some_and(|url| url["type"] == "string"))
         && arguments.as_object().is_some_and(|o| o.len() == 1)
         && arguments["url"].as_str().is_some_and(|raw| {
-            eva_webtools::public_page_candidate(raw)
-                && url::Url::parse(raw).is_ok_and(|url| url.path() == "/" && url.query().is_none()
-                    && url.fragment().is_none() && url.port().is_none())
-                && eva_webtools::validate_url(raw, &[], resolver).is_ok()
+            preview(raw) || (eva_webtools::public_page_candidate(raw)
+                && url::Url::parse(raw).is_ok_and(|url| reading_page(&url))
+                && eva_webtools::validate_url(raw, &[], resolver).is_ok())
         });
     answer.step.findings.retain(|f| f.reason != reason::PLUGIN_DESTRUCTIVE);
-    answer.step = answer.step.clone().with(Some(if public { reason::PAGE_STEP } else { reason::CHECK_ADDRESS }));
+    answer.step = answer.step.clone().with(Some(if automatic { reason::PAGE_STEP } else { reason::CHECK_ADDRESS }));
     answer.always = false;
     answer.session_reads = None;
     answer.chosen = false;
@@ -205,18 +241,33 @@ mod tests {
             "inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
             "annotations":{"readOnlyHint":false,"destructiveHint":true}
         })).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.html");
+        std::fs::write(&file, "<p>Example</p>").unwrap();
+        let local = url::Url::from_file_path(file).unwrap();
+        let preview = WorkBrowser {
+            mode: Box::new(|| Mode::Everything(Default::default())),
+            serves: Box::new(|port| port == 8123),
+            files: Default::default(),
+        };
         let judge = |app: &App, url: &str, mode: Mode, public: bool| {
             let who = Who::Agent { id:"eva", chat:Some("demo"), mode };
             let args = json!({"url":url});
             let mut answer = app.decide(&def, &args, Path::new("."), &Caller { who, only_reads:false });
-            navigation(&mut answer, &def, &args, app, who, &Resolve(public));
+            navigation(&mut answer, &def, &args, app, who, &Resolve(public), |raw| preview.owns(raw,dir.path()));
             answer
         };
         let mode = Mode::Everything(Default::default());
         let public = "https://example.com/";
-        assert_eq!(eva_approvals::decide(mode, &judge(&app, public, mode, true).step), Verdict::Run);
+        for page in [public, "https://example.com/docs/topic", local.as_str(), "http://127.0.0.1:8123/demo.html"] {
+            assert_eq!(eva_approvals::decide(mode, &judge(&app, page, mode, true).step), Verdict::Run);
+        }
+        assert!(preview.preview(local.as_str(),dir.path()).unwrap().starts_with("http://127.0.0.1:"));
         for (addr, resolved, mode) in [
             ("http://127.0.0.1:8001", true, mode),
+            ("https://example.com/docs?token=sample",true,mode),
+            (local.as_str(),true,Mode::Strict),
+            ("http://localhost:8123/demo.html",true,Mode::Smart),
             ("http://192.0.2.10", true, mode),
             ("https://example.com/logout", true, mode),
             (public, false, mode),

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Playwright follows **Allow everything** in Native Work for ordinary public pages, project HTML previews and local servers Eva can verify belong to that session.
+
 ### Added
 
 - Verified hub owners can opt in to **Allow everything** for one Native chat. Open the shield to start Work, or choose **+ → Include another chat** for context.
