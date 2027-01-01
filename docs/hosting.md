@@ -297,6 +297,12 @@ read-only, without connected apps. A chat assistant gets an empty conversation. 
 The owner can also view and edit each assistant’s [memory](memory.md#recap-a-chat-and-review-an-assistants-notes)
 from Chat. This includes notes previously saved on the desktop.
 
+In Eva Native Chat, ask for a skill in a text message. Review the checked results under the
+answer and choose **Add** for that assistant or the chat’s visible project. **Take it back**
+removes the assignment and leaves the documents in the library. A moved or archived chat,
+a hidden project or a sandboxed folder cannot grant access through an old card. Other library
+changes still require the computer running Eva.
+
 Eva verifies the signed Access identity, application, browser origin and Eva sign-in again on save.
 This setting does not enable Native Work approvals, permission changes or desktop settings.
 Remove the table and restart Eva to turn off this hosted option.

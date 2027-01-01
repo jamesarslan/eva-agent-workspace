@@ -328,12 +328,7 @@ pub(super) fn package(db: &EvaDb, token: &str) -> Result<Package, String> {
 
 /// The person pressed Add: the checked skill joins the library and is given to one agent or project.
 pub(super) fn add(db: &EvaDb, token: &str, to: &given::To) -> Result<(Summary, String), String> {
-    let (package, flagged) = kept(db, token)?;
-    let checked = check(db, &package, flagged);
-    if checked.serious {
-        return Err(format!("Eva does not add this one. {}", checked.says.join(" ")));
-    }
-    let summary = package.summary(None)?;
+    let (package, summary) = for_add(db, token)?;
     match installed(db)?.into_iter().find(|s| s.name.eq_ignore_ascii_case(&summary.name)) {
         Some(same) if same.digest == summary.digest => {}
         Some(_) if package.link.is_empty() => return Err(format!("Your library has another skill named {}. Ask for another name for this one.", summary.name)),
@@ -342,6 +337,16 @@ pub(super) fn add(db: &EvaDb, token: &str, to: &given::To) -> Result<(Summary, S
     }
     let label = given::set(db, &summary, to, true)?;
     Ok((summary, label))
+}
+
+pub(super) fn for_add(db: &EvaDb, token: &str) -> Result<(Package, Summary), String> {
+    let (package, flagged) = kept(db, token)?;
+    let checked = check(db, &package, flagged);
+    if checked.serious {
+        return Err(format!("Eva does not add this one. {}", checked.says.join(" ")));
+    }
+    let summary = package.summary(None)?;
+    Ok((package, summary))
 }
 
 /// Who has the skills of a card now, after a reload.

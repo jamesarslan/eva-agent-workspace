@@ -1,10 +1,10 @@
 // Skills from the public hubs: under an answer that looked for one, and on the Skills page. Eva has read and
 // checked each one already. Everything a maker wrote is shown as text. Adding happens only with a press here.
 import { el, announce } from "./dom.js";
+import { request, usesBrowserAccess } from "./api.js";
 import { action, chip, failure, head, list, loading, note, row, select, send, sheet, stack, sub } from "./studio.js";
 import { writeSkill } from "./view-market.js";
 
-const market = (op, args = {}) => send("/api/market", { op, ...args });
 const several = (n, one, many = one + "s") => n + " " + (n === 1 ? one : many);
 const few = names => names.length > 4 ? names.slice(0, 3).join(", ") + " and " + (names.length - 3) + " more" : list(names);
 
@@ -31,7 +31,7 @@ export function skillRow(item, buttons) {
 }
 
 // The whole text, before anything is added.
-function read(item, add) {
+function read(market, item, add) {
   const ui = sheet(item.name, { size: "wide" });
   ui.body.append(loading("Opening the text…"));
   market("found", { id: item.id }).then(({ files, installed, summary }) => {
@@ -48,6 +48,11 @@ function read(item, add) {
 
 // `place`: { agent, name }. `data`: { query, items, problems, project }. Without items nobody has searched yet.
 export function skillCard({ text, data }, place) {
+  const message = /^chat\/([1-9][0-9]*)$/.exec(place.key)?.[1];
+  const market = (op, args) => request("/api/market", {
+    method: "POST", redirect: "error", body: { op, ...args },
+    headers: { "X-Eva-Agent": "active", ...(message ? { "X-Eva-Skill-Card": message } : {}) },
+  });
   const box = el("section", { class: "studio connect-box skill-box", attrs: { "aria-label": "Skills for this" } });
   const { query, project } = data;
   const targets = [project && ["project", project.id, "this project", project.name], ["agent", place.agent, place.name, place.name]].filter(Boolean);
@@ -69,7 +74,7 @@ export function skillCard({ text, data }, place) {
   }
   // After a reload, and after each press: who has them now.
   async function look() {
-    try { held = (await market("holders", { ids: (items || []).map(i => i.id) })).items; } catch { /* Only on the computer running Eva. */ }
+    try { held = (await market("holders", { ids: (items || []).map(i => i.id) })).items; } catch { /* The next press shows the refusal. */ }
     draw();
   }
   async function search() {
@@ -89,6 +94,11 @@ export function skillCard({ text, data }, place) {
     }
     const missing = problems.length ? sub("Not everything could be asked. " + problems.join(" ")) : "";
     if (!items.length) {
+      if (usesBrowserAccess()) {
+        box.replaceChildren(el("strong", { text: "No skill about “" + query + "” found" }), missing,
+          sub("Ask " + place.name + " to try different search words."));
+        return;
+      }
       box.replaceChildren(el("strong", { text: "No skill about “" + query + "” found" }), missing,
         sub("Ask " + place.name + " to write one. It looks at what the task needs and shows you the draft."),
         row(action("Write it yourself", () => writeSkill("", undefined, query, { key: "for " + query }))));
@@ -96,9 +106,9 @@ export function skillCard({ text, data }, place) {
     }
     const rows = items.map(item => {
       const add = { label: "Add for " + target[2], run: () => change(item, "add") };
-      return stack(skillRow(item, item.serious ? [chip("Eva does not add this one", "warn"), action("Read it", () => read(item), "quiet")]
-        : has(item) ? [chip("Added for " + target[2], "ok"), action("Read it", () => read(item), "quiet"), action("Take it back", () => change(item, "take"), "quiet")]
-          : [action(add.label, add.run, "primary"), action("Read it", () => read(item, add), "quiet")]), notes[item.id] || "");
+      return stack(skillRow(item, item.serious ? [chip("Eva does not add this one", "warn"), action("Read it", () => read(market, item), "quiet")]
+        : has(item) ? [chip("Added for " + target[2], "ok"), action("Read it", () => read(market, item), "quiet"), action("Take it back", () => change(item, "take"), "quiet")]
+          : [action(add.label, add.run, "primary"), action("Read it", () => read(market, item, add), "quiet")]), notes[item.id] || "");
     });
     box.replaceChildren(row(el("strong", { text: "Skills about “" + query + "”" }),
       targets.length > 1 && select("Add for", targets.map(t => [t[0], (t[0] === "project" ? "For the project " : "For ") + t[3]]), target[0], kind => {
@@ -118,7 +128,7 @@ export function hubResults(query, { review, more }) {
   const search = action("Search the public hubs for “" + query + "”", async () => {
     box.replaceChildren(loading("Searching the public hubs for “" + query + "”…"));
     try {
-      const { items, problems } = await market("find", { query });
+      const { items, problems } = await send("/api/market", { op: "find", query });
       box.replaceChildren(head("From the public hubs", chip(String(items.length))),
         ...(items.length ? items.map(item => skillRow(item, [action("Review", () => review(signal => send("/api/market", { op: "found", id: item.id }, signal)))]))
           : [note("No skill about “" + query + "” found.")]),

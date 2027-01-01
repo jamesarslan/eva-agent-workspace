@@ -4661,6 +4661,11 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     );
     let can_set_up = !planning && !desktop && !reference && db.direct_chat
         && !project.as_ref().is_some_and(|p|p.sandbox_enabled) && crate::memory::memory_owner(cfg,actor);
+    let hosted_skills = db.hub_skills && !planning && !desktop && !reference
+        && !project.as_ref().is_some_and(|p| p.sandbox_enabled) && crate::memory::memory_owner(cfg, actor);
+    if hosted_skills {
+        words.about("find_skill", "When asked for a skill, use find_skill to show checked options. Only the person can add one from its card.");
+    }
     let mut db = db.clone();
     db.reaches = if can_set_up { other_computers } else { crate::agent_spaces::OtherComputers::Off };
     let db = &db;
@@ -4908,11 +4913,6 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 follows: extras.chat_model.is_none() && db.chat_bridge().is_none() && db.chat_sign_in().is_none(),
             }));
             let said = what_they_said(db, dot_id, thread_id, user_text);
-            extra_tools.push(Box::new(crate::find_skill::FindSkill {
-                // Without the internet it only offers the search on a card, for the person to press.
-                db: db.clone(), notices: Arc::clone(&notices_shared), said: if outside.web { said.clone() } else { Vec::new() },
-                project: project.as_ref().map(|p| (p.id.clone(), p.name.clone())), can_write: db.agent.as_ref().is_some_and(|p| p.options.disable_learning),
-            }));
             extra_tools.push(Box::new(crate::connect_card::ConnectApp::new(db, &notices_shared, said)
                 .with_apps(plugin_session.as_ref().map(|s| s.ready()).unwrap_or_default())));
             if offer_folder {
@@ -4971,6 +4971,15 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         });
         if let Some(tool)=given {extra_tools.push(tool);}
         if let Some(tool)=look {extra_tools.push(Box::new(tool));}
+    }
+    if can_set_up || hosted_skills {
+        // Without internet permission the card waits for the person to press Search.
+        extra_tools.push(Box::new(crate::find_skill::FindSkill {
+            db: db.clone(), notices: Arc::clone(&notices_shared),
+            said: if outside.web { what_they_said(db, dot_id, thread_id, user_text) } else { Vec::new() },
+            project: project.as_ref().map(|p| (p.id.clone(), p.name.clone())),
+            can_write: can_set_up && db.agent.as_ref().is_some_and(|p| p.options.disable_learning),
+        }));
     }
     let watching_lane = crate::video::NowLane::default();
     if !desktop && !reference {
@@ -8582,6 +8591,32 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(f.project.join("approved.txt")).unwrap(), "project result");
         assert!(!f.project.join("denied.txt").exists());
         assert!(!f.ws.join("approved.txt").exists());
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn hosted_skill_search_shows_a_card_without_desktop_setup_tools() {
+        let mut f = project_fixture("hosted-skill");
+        f.db.hub_skills = true;
+        let (url, requests) = spawn_scripted_openai(vec![
+            sse_tool_call("a", "find_skill", r#"{"query":"video"}"#),
+            sse_text("Check the card."),
+        ]);
+        let cfg = make_test_cfg(&url, &f.ws, &f.dir.join("no-workbench"), &f.repo);
+        let dot = dot_with_cap("eva", "orchestrator");
+        let thread = f.db.create_thread("eva", "Clips").unwrap();
+        let answer = run_harness_turn_with_env_and_extras(
+            &cfg, &f.db, &dot, "eva", &thread.id, "t-hub", "local-owner", "Help me cut a clip",
+            &crate::router::no_progress, &no_delta, &AtomicBool::new(false), None, &BinEnv::default(),
+            HarnessTurnExtras { chat_mode: Some("chat".into()), ..Default::default() },
+        ).unwrap();
+        let reqs = requests.lock().unwrap();
+        let tools = tool_names_in_request(&reqs[0]);
+        for name in ["set_up", "setup_action", "open_folder", "manage_skill", "connect_app"] {
+            assert!(!tools.contains(name), "{name}");
+        }
+        assert!(answer.0.notices.iter().any(|n| n.kind == "find_skill"
+            && n.data.as_ref().is_some_and(|data| data["query"] == "video" && data["items"].is_null())));
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
