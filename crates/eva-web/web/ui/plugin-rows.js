@@ -57,7 +57,13 @@ export function accountState(plugin, account) {
   if (account.key_state === "unknown") return { text: "Eva cannot open the key store. Unlock it, then test again.", tone: "warn", fix: "test" };
   if (account.signed_in && account.needs_key) return { text: "Its sign-in is missing", tone: "warn", fix: "sign" };
   if (account.needs_key || account.ready === false) return { text: "Something is missing, such as its key", tone: "warn", fix: "form" };
-  if (!account.enabled_harnesses?.length) return plugin.id === MY_CHROME ? { text: "Not shared", tone: "" } : { text: "On for nobody", tone: "warn", fix: "everyone" };
+  if (!account.enabled_harnesses?.length) {
+    // Opting out of a reader's narrow grant must not suggest sharing it with everyone.
+    if ([MY_CHROME, "slack", "imap"].includes(plugin.id) || plugin.id.endsWith("-read")) {
+      return { text: "Not shared", tone: "" };
+    }
+    return { text: "On for nobody", tone: "warn", fix: "everyone" };
+  }
   if (account.tested?.ok === false) {
     const { at, why, refused_key: refused } = account.tested;
     if (refused) return account.signed_in ? { text: "Its sign-in has ended", tone: "warn", fix: "sign" } : { text: "Key refused", tone: "warn", fix: "key", why };
@@ -71,8 +77,8 @@ export function accountState(plugin, account) {
 }
 
 export function usedBy(account, agents) {
-  const enabled = agents.filter(a => a.enabled);
-  return whoText(account.only_for, agents, account.enabled_harnesses?.length ? enabled.filter(a => a.policy_accounts?.includes(account.id)) : []);
+  if (!account.enabled_harnesses?.length) return "Nobody";
+  return whoText(account.only_for, agents, agents.filter(a => a.enabled && a.policy_accounts?.includes(account.id)));
 }
 
 /** What a person can do with an app. `below` shows the progress and what went wrong. */

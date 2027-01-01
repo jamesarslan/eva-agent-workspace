@@ -68,7 +68,7 @@ function onePage(id) {
   }
   async function changes() {
     await request("/api/local/plugins/accounts/" + encodeURIComponent(id), { method: "PUT", body: { read_only: false } });
-    announce(account.label + " can make changes now. It asks before each one.");
+    announce(account.label + " can make changes now. Its tool permissions still apply.");
     await options.changed();
     does.test();
   }

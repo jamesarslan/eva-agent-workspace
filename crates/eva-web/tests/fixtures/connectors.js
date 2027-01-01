@@ -18,7 +18,8 @@
       ? Response.json({error:"Offline"}, {status:503})
       : Response.json({plugins:[
         {id:"gmail-imap-read",accounts:[{id:"mail",label:"Inbox".repeat(12),enabled_harnesses:["eva"]}]},
-        {id:"slack",label:"Slack",category:"chat",accounts:[{id:"team",label:"Team",paused:true}]},
+        {id:"slack",label:"Slack",category:"chat",accounts:[{id:"team",label:"Team",only_for:{agents:["eva"]},enabled_harnesses:[]}]},
+        {id:"microsoft-365",label:"Office",category:"work",transport:"http",accounts:[]},
         {id:"notes",label:"Notes",category:"work",accounts:Array.from({length:5}, (_,i) =>
           ({id:"notes" + i,label:"Workspace " + i,paused:true}))},
       ]});
@@ -64,10 +65,14 @@
     const host = page().parentElement;
     const pluginsData = await (await fetch("/api/local/plugins")).json();
     const props = {pluginsData, canUseAccounts:true, canConnect:true, onRedraw:() => renderPlugins(host, props),
+      expandedPluginIds:new Set(), onTogglePlugin:id => props.expandedPluginIds.add(id),
+      onOpenAddAccount:() => props.onRedraw(),
       onSearchChange:value => {props.searchQuery=value; props.onRedraw();}};
     props.onRedraw();
     check(["Add iCloud Mail","Add Outlook"].every(label => q('[aria-label="' + label + '"]')), "missing available providers");
     check(q('a[href="#/plugins?app=mail"]') && q('[data-your-plugin="team"]'), "missing saved accounts");
+    const team = q('[data-your-plugin="team"]').textContent;
+    check(team.includes("Not shared") && !team.includes("all agents") && !team.includes("eva"), "reader offered a wider grant");
     check(!calls.length, "opening Connectors started account setup");
     check(page().scrollWidth <= page().clientWidth + 1, "connectors overflow");
     const find = value => {
@@ -92,11 +97,12 @@
     check(keep, "no removal confirmation");
     keep.click();
     check(!keep.isConnected && q('[data-your-plugin="mail"]'), "cancel lost the saved account");
-    find("Outlook");
+    find("outlook-read");
     q('[aria-label="Add Outlook"]').click();
     await wait(() => q("dialog[open]")?.innerText.includes("account-clients.json"), "Outlook setup");
     check(calls.join() === "list", "opened sign-in without consent");
-    q("dialog[open] [aria-label=Close]").click();
+    [...q("dialog[open]").querySelectorAll("button")].find(b => b.textContent === "Use Office setup").click();
+    check(!q("#plugins-search-input").value && q('[data-plugin-account-form="microsoft-365"]'), "search hid fallback setup");
     check(!q(".plugins-hub .connect-input"),"advanced server input on the catalog");
     q(".plugins-hub .page-head-actions [aria-haspopup=dialog]").click();
     check(q("dialog[open] .connect-input"),"missing MCP input");

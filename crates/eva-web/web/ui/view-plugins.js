@@ -239,7 +239,7 @@ function buildPluginAccountForm({
   const state = draft || defaultAccountForm(plugin, existingAccount, labels);
   const allowNative = !preview && !isEdit && !trialPage && plugin.transport !== "none" && plugin.id !== MY_CHROME && !needsLauncher;
   const offerFullAccess = allowNative && newAppFullAccess && !githubCli && !notionCli &&
-    plugin.id !== "slack" && !plugin.id.endsWith("-read");
+    !["slack", "imap"].includes(plugin.id) && !plugin.id.endsWith("-read");
   const catalogFields = !preview && Array.isArray(plugin.fields) ? plugin.fields : [];
   const steps = !preview && !plugin.setup && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
   const prefix = "plugin-form-" + (isEdit ? existingAccount.id : plugin.id);
@@ -1663,7 +1663,12 @@ function showPlugin(id) {
   const page = document.querySelector(".plugins-hub");
   page?.querySelector('[data-plugin-page="catalog"]')?.click();
   const filter = document.getElementById("plugins-filter");
-  if (filter?.value) { filter.value = ""; filter.dispatchEvent(new Event("change")); }
+  const search = document.getElementById("plugins-search-input");
+  if (search && (filter?.value || search.value)) {
+    if (filter) filter.value = "";
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  }
   const row = [...document.querySelectorAll("[data-plugin-id]")].find(node => node.dataset.pluginId === id);
   row?.querySelector("summary")?.focus({ preventScroll: true });
   row?.scrollIntoView({ block: "start", behavior: "smooth" });
