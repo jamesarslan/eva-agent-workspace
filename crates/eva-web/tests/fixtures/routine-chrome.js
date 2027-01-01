@@ -98,7 +98,7 @@
     // Chrome comes first, and the card says in plain words what a click agrees to.
     await says("Use my Chrome");
     check(card().querySelector('.browser-choice input[value="my_chrome"]').checked, "their Chrome is not proposed");
-    for (const part of ["mail.example.com in your own Chrome","only opens and reads","cannot click, type, send","your other tabs","goes to the model","Stop sharing in Plugins","Be signed in to mail.example.com"]) {
+    for (const part of ["mail.example.com in your own Chrome","only opens and reads","cannot click, type, send","your other tabs","goes to the model","Stop sharing in Connectors","Be signed in to mail.example.com"]) {
       check(card().innerText.includes(part), "the terms leave out: " + part);
     }
     pick(card(), "own");

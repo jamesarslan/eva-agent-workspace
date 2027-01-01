@@ -194,7 +194,7 @@
     await says("A browser window is open for Morning desk");
     press("I’ve signed in");
     await says("Signed in to mail.example.com");
-    check(card().querySelector('a[href="#/connections"]'), "no way to connect the app");
+    check(card().querySelector('a[href="#/connectors"]'), "no way to connect the app");
     press("Check again");
     await says("Calendar is connected");
     check(/is on\. Next run: .+ at /.test(card().innerText), "next run: " + card().innerText);
