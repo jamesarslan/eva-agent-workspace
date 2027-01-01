@@ -1,6 +1,5 @@
-//! An optional Cloudflare Access identity for Chat assistants or Work, Usage and agent notes. This is separate
-//! from desktop access, account setup, agent permissions and machine pairing.
-//! The bearer middleware still runs first. No sign-in tokens are stored.
+//! Independent Cloudflare Access grants for browser sign-in, Chat assistants
+//! and Work. Verify the signed assertion on each request. Only public keys are cached.
 use crate::config::EvaConfig;
 use axum::{extract::ConnectInfo, http::HeaderMap, Extension};
 use eva_worklevel::WorkLevel;
@@ -26,6 +25,8 @@ pub struct Owner {
 #[derive(Deserialize)]
 struct Identity {
     email: String,
+    sub: String,
+    exp: u64,
     #[serde(rename = "type")]
     kind: String,
 }
@@ -37,8 +38,10 @@ fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
 }
 
 impl Owner {
-    fn accepts(&self, headers: &HeaderMap, write: bool) -> bool {
+    fn accepts(&self, cfg: &EvaConfig, headers: &HeaderMap, write: bool) -> bool {
         self.browser(headers, write)
+            && (single(headers, "authorization").is_some_and(|s| s.starts_with("Bearer ") && s.len() > 7)
+                || self.browser_grant(cfg, headers))
             && !headers
                 .get_all("sec-ch-ua-mobile")
                 .iter()
@@ -71,12 +74,24 @@ impl Owner {
             })
             && single(headers, "cf-access-authenticated-user-email")
                 .is_some_and(|s| s.eq_ignore_ascii_case(&self.email))
-            && single(headers, "authorization")
-                .is_some_and(|s| s.starts_with("Bearer ") && s.len() > 7)
             && (!headers.contains_key("sec-fetch-site")
                 || single(headers, "sec-fetch-site") == Some("same-origin"))
             && crate::approvals_exec::client_via(headers) == "dashboard"
             && single(headers, "cf-access-jwt-assertion").is_some()
+    }
+
+    // A browser grant never extends another grant to a different person,
+    // app or hostname. Require Fetch Metadata and a non-simple request header
+    // even on reads. An explicit Authorization header always takes precedence.
+    fn browser_grant(&self, cfg: &EvaConfig, headers: &HeaderMap) -> bool {
+        let Some(grant) = &cfg.server.browser_access else { return false };
+        self.host == grant.host && self.team == grant.team && self.audience == grant.audience
+            && self.email.eq_ignore_ascii_case(&grant.email)
+            && !headers.contains_key("authorization")
+            && !headers.contains_key("upgrade")
+            && single(headers, "x-eva-browser") == Some("1")
+            && single(headers, "sec-fetch-site") == Some("same-origin")
+            && crate::check_cf_access(cfg, headers).is_ok()
     }
 
     fn confirms(&self, issuer: &str, jwt: &str, keys: &JwkSet) -> Option<()> {
@@ -92,7 +107,9 @@ impl Owner {
         policy.validate_nbf = true;
         policy.leeway = 0;
         let id = decode::<Identity>(jwt, &key, &policy).ok()?.claims;
-        (id.kind == "app" && id.email.eq_ignore_ascii_case(&self.email)).then_some(())
+        (id.kind == "app" && !id.sub.trim().is_empty()
+            && id.exp > jsonwebtoken::get_current_timestamp()
+            && id.email.eq_ignore_ascii_case(&self.email)).then_some(())
     }
 }
 
@@ -153,6 +170,22 @@ async fn public_keys(
     keys
 }
 
+/// The Access cookie is handled at the edge. Only accept its signed application
+/// assertion through a local tunnel. Never trust a forwarded peer address.
+pub(crate) async fn browser_session(
+    st: &crate::AppState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    write: bool,
+) -> bool {
+    let Some(owner) = &st.cfg.server.browser_access else { return false };
+    crate::normalize_bearer(st.api_bearer.as_deref()).is_some()
+        && peer.is_some_and(|p| p.ip().to_canonical().is_loopback())
+        && owner.browser_grant(&st.cfg, headers)
+        && owner.browser(headers, write)
+        && signed(owner, headers).await
+}
+
 pub(crate) async fn verified(
     cfg: &EvaConfig,
     level: WorkLevel,
@@ -165,7 +198,7 @@ pub(crate) async fn verified(
     };
     if level != WorkLevel::Turbo
         || !peer.is_some_and(|p| p.0 .0.ip().is_loopback())
-        || !owner.accepts(headers, write)
+        || !owner.accepts(cfg, headers, write)
     {
         return false;
     }
@@ -173,7 +206,7 @@ pub(crate) async fn verified(
 }
 
 /// This does not grant Native Work, desktop access or permission to turn off approvals.
-/// The API middleware checks the bearer. Require it to be configured even on loopback.
+/// Require Eva's own token to be configured even on loopback.
 pub(crate) async fn chat_owner(
     st: &crate::AppState,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -182,7 +215,8 @@ pub(crate) async fn chat_owner(
 ) -> bool {
     let Some(owner) = st.cfg.server.chat_access.as_ref() else { return false };
     crate::normalize_bearer(st.api_bearer.as_deref()).is_some()
-        && crate::check_bearer(st.api_bearer.as_deref(), headers).is_ok()
+        && (crate::check_bearer(st.api_bearer.as_deref(), headers).is_ok()
+            || owner.browser_grant(&st.cfg, headers))
         && peer.is_some_and(|p| p.0 .0.ip().is_loopback())
         && single(headers, "x-eva-agent") == Some("active")
         && owner.browser(headers, write)
@@ -242,10 +276,122 @@ mod tests {
         (owner, h)
     }
 
+    fn assertion(overrides: serde_json::Value) -> String {
+        let mut claims = json!({
+            "iss":"https://demo.cloudflareaccess.com", "aud":["demo-app"], "sub":"demo",
+            "type":"app", "email":"owner@example.com", "exp":chrono::Utc::now().timestamp()+300,
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            claims[key] = value.clone();
+        }
+        provider::sign_rs256(&json!({"alg":"RS256","kid":"demo"}), &claims, provider::KEY_DER)
+    }
+
+    fn browser() -> (Owner, HeaderMap) {
+        let (owner, mut h) = demo();
+        h.remove("authorization");
+        h.insert("x-eva-browser", "1".parse().unwrap());
+        h.insert("cf-access-jwt-assertion", assertion(json!({})).parse().unwrap());
+        (owner, h)
+    }
+
+    #[tokio::test]
+    async fn browser_access_requires_an_explicit_grant_and_a_verified_same_origin_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, mut h) = browser();
+        let peer = Some("127.0.0.1:4310".parse().unwrap());
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.server.work_access = Some(owner.clone());
+        cfg.server.chat_access = Some(owner.clone());
+        assert!(!browser_session(&st, peer, &h, true).await);
+        Arc::make_mut(&mut st.cfg).server.browser_access = Some(owner);
+        assert!(browser_session(&st, peer, &h, true).await);
+        assert!(!browser_session(&st, None, &h, true).await);
+        assert!(!browser_session(&st, Some("192.0.2.10:4310".parse().unwrap()), &h, true).await);
+        for key in ["origin","host","x-eva-browser","sec-fetch-site","cf-access-authenticated-user-email","cf-access-jwt-assertion"] {
+            let mut changed = h.clone();
+            changed.append(key, h[key].clone());
+            assert!(!browser_session(&st, peer, &changed, true).await, "{key}");
+            changed.remove(key);
+            assert!(!browser_session(&st, peer, &changed, true).await, "{key}");
+        }
+        for (key, value) in [
+            ("host","other.example.com"), ("origin","http://hub.example.com"),
+            ("origin","https://other.example.com"), ("sec-fetch-site","cross-site"),
+            ("cf-access-authenticated-user-email","other@example.com"),
+            ("cf-access-jwt-assertion","invalid"), ("authorization","Bearer wrong"),
+            ("upgrade","websocket"), ("x-eva-browser","0"),
+        ] {
+            let mut changed = h.clone();
+            changed.insert(key, value.parse().unwrap());
+            assert!(!browser_session(&st, peer, &changed, false).await, "{key}");
+        }
+        for bad in [
+            json!({"aud":["another-app"]}), json!({"iss":"https://other.cloudflareaccess.com"}),
+            json!({"email":"other@example.com"}), json!({"sub":""}), json!({"exp":1}),
+            json!({"type":"org"}), json!({"nbf":chrono::Utc::now().timestamp()+300}),
+        ] {
+            let mut changed = h.clone();
+            changed.insert("cf-access-jwt-assertion", assertion(bad).parse().unwrap());
+            assert!(!browser_session(&st, peer, &changed, false).await);
+        }
+        h.remove("origin");
+        assert!(browser_session(&st, peer, &h, false).await);
+        Arc::make_mut(&mut st.cfg).server.cf_access_allowed_emails.push("other@example.com".into());
+        assert!(!browser_session(&st, peer, &h, false).await);
+        Arc::make_mut(&mut st.cfg).server.cf_access_allowed_emails.clear();
+        st.api_bearer = None;
+        assert!(!browser_session(&st, peer, &h, false).await);
+    }
+
+    #[tokio::test]
+    async fn verified_browser_uses_the_dashboard_without_receiving_a_token_or_pairing_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, h) = browser();
+        Arc::make_mut(&mut st.cfg).server.browser_access = Some(owner);
+        let base = crate::asking_off::tests::serve(&st).await;
+        tokio::task::spawn_blocking(move || {
+            let ask = |method: &str, path: &str, headers: &HeaderMap| {
+                let mut req = ureq::request(method, &format!("{base}{path}"));
+                for (key, value) in headers {
+                    req = req.set(key.as_str(), value.to_str().unwrap());
+                }
+                let response = match req.call() {
+                    Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                    Err(_) => panic!("test server unavailable"),
+                };
+                let status = response.status();
+                if status == 200 {
+                    assert_eq!(response.header("cache-control"), Some("private, no-store"));
+                }
+                let body = response.into_string().unwrap();
+                assert!(!body.contains("test-bearer-value"));
+                assert!(!body.contains("owner@example.com"));
+                (status, serde_json::from_str::<serde_json::Value>(&body).unwrap())
+            };
+            let (status, health) = ask("GET", "/api/health", &h);
+            assert_eq!(status, 200);
+            assert_eq!(health["browser_session"], true);
+            assert_eq!(health["bearer_auth_enforced"], true);
+            assert_eq!(ask("GET", "/api/approvals", &h).0, 200);
+            assert_eq!(ask("POST", "/api/local/phone/pair", &h).0, 403);
+            let mut invalid = h.clone();
+            invalid.remove("cf-access-jwt-assertion");
+            assert!(ask("GET", "/api/health", &invalid).1.get("browser_session").is_none());
+            assert_eq!(ask("GET", "/api/approvals", &invalid).0, 401);
+            let mut invalid = h.clone();
+            invalid.remove("origin");
+            assert_eq!(ask("POST", "/api/local/phone/pair", &invalid).0, 401);
+        }).await.unwrap();
+    }
+
     #[test]
     fn hub_needs_one_desktop_origin_and_the_configured_identity() {
         let (owner, h) = demo();
-        assert!(owner.accepts(&h, true));
+        let cfg = EvaConfig::default();
+        assert!(owner.accepts(&cfg, &h, true));
         for key in [
             "host",
             "origin",
@@ -255,9 +401,9 @@ mod tests {
         ] {
             let mut changed = h.clone();
             changed.append(key, h[key].clone());
-            assert!(!owner.accepts(&changed, true), "{key}");
+            assert!(!owner.accepts(&cfg, &changed, true), "{key}");
             changed.remove(key);
-            assert!(!owner.accepts(&changed, true), "{key}");
+            assert!(!owner.accepts(&cfg, &changed, true), "{key}");
         }
         for (key, value) in [
             ("origin", "https://else.example.com"),
@@ -269,11 +415,11 @@ mod tests {
         ] {
             let mut changed = h.clone();
             changed.insert(key, value.parse().unwrap());
-            assert!(!owner.accepts(&changed, true), "{key}");
+            assert!(!owner.accepts(&cfg, &changed, true), "{key}");
         }
         let mut read = h;
         read.remove("origin");
-        assert!(owner.accepts(&read, false));
+        assert!(owner.accepts(&cfg, &read, false));
         assert!(owner
             .confirms("https://example.com", "invalid", &JwkSet { keys: vec![] })
             .is_none());
@@ -327,6 +473,72 @@ mod tests {
         assert!(!chat_owner(&st, peer.clone(), &h, true).await);
         st.api_bearer = None;
         assert!(!chat_owner(&st, peer, &h, false).await);
+    }
+
+    #[tokio::test]
+    async fn a_verified_phone_can_add_only_the_skill_and_targets_on_a_saved_chat_card() {
+        use crate::market;
+        use axum::{extract::State, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, mut h) = browser();
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.server.browser_access = Some(owner.clone());
+        cfg.server.chat_access = Some(owner);
+        h.insert("user-agent", "Mozilla/5.0 Mobile".parse().unwrap());
+        h.insert("sec-ch-ua-mobile", "?1".parse().unwrap());
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        let db = &st.db;
+        let folder = dir.path().canonicalize().unwrap();
+        db.open_conn().unwrap().execute(
+            "INSERT INTO projects(id,name,folder,created_at) VALUES ('p1','demo-repo',?1,'')",
+            [folder.to_str().unwrap()]).unwrap();
+        let thread = db.create_thread_in_project("eva", "Demo", Some("p1")).unwrap();
+        let item = market::find::written(db, "trim-video", "Use to cut a clip.", "Check the length.").unwrap().shown;
+        let other = market::find::written(db, "other-video", "Use to cut a clip.", "Read the clip.").unwrap().shown;
+        let notice = crate::db::MessageNotice::card(crate::find_skill::NOTICE, "Check this.", json!({
+            "query":"video", "items":[item], "project":{"id":"p1","name":"demo-repo"}
+        }));
+        let message = db.append_message_with_notices("eva", &thread.id, "assistant", "demo", "Review", &[notice]).unwrap();
+        h.insert("x-eva-skill-card", message.id.to_string().parse().unwrap());
+        let post = |headers:HeaderMap, body| market::act(State(st.clone()), peer, headers,
+            Ok(Json(serde_json::from_value(body).unwrap())));
+        let id = &item["id"];
+        let add = json!({"op":"add","id":id,"to":{"agent":"eva"}});
+        for key in ["origin","x-eva-agent","cf-access-jwt-assertion","x-eva-skill-card"] {
+            let mut missing = h.clone();
+            missing.remove(key);
+            assert_eq!(post(missing, add.clone()).await.status(), 403, "{key}");
+        }
+        assert_eq!(post(h.clone(), json!({"op":"health"})).await.status(), 403);
+        for bad in [
+            json!({"op":"find","query":"unrelated"}),
+            json!({"op":"found","id":other["id"]}),
+            json!({"op":"holders","ids":[other["id"]]}),
+            json!({"op":"add","id":other["id"],"to":{"agent":"eva"}}),
+            json!({"op":"add","id":id,"to":{"agent":"scout"}}),
+            json!({"op":"add","id":id,"to":{"project":"p2"}}),
+        ] {
+            assert_eq!(post(h.clone(), bad).await.status(), 400);
+        }
+        assert!(market::installed_for_test(db).is_empty());
+        assert_eq!(post(h.clone(), json!({"op":"found","id":id})).await.status(), 200);
+        assert_eq!(post(h.clone(), add.clone()).await.status(), 200);
+        assert_eq!(post(h.clone(), json!({"op":"holders","ids":[id]})).await.status(), 200);
+        assert_eq!(post(h.clone(), json!({"op":"take","id":id,"to":{"agent":"eva"}})).await.status(), 200);
+        let project = json!({"op":"add","id":id,"to":{"project":"p1"}});
+        assert_eq!(post(h.clone(), project.clone()).await.status(), 200);
+        let held = post(h.clone(), json!({"op":"holders","ids":[id]})).await;
+        let bytes = axum::body::to_bytes(held.into_body(), 4096).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["items"][id.as_str().unwrap()]["to"], json!(["project:p1"]));
+        for change in ["shown=0","shown=1,sandbox_enabled=1"] {
+            db.open_conn().unwrap().execute(&format!("UPDATE projects SET {change} WHERE id='p1'"), []).unwrap();
+            assert_eq!(post(h.clone(), project.clone()).await.status(), 400);
+        }
+        crate::projects::set_thread_project(db, &thread.id, None).unwrap();
+        assert_eq!(post(h, add).await.status(), 400);
     }
 
     #[tokio::test]

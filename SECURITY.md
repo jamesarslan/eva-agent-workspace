@@ -21,10 +21,10 @@ Things that are known and documented, and therefore not vulnerabilities on their
 Eva is built to be safe by default on a personal machine and to need explicit hardening before it is reachable from a network:
 
 1. **Loopback by default:** `eva setup` binds `eva-d` to `127.0.0.1` only. Keep it on loopback unless you intentionally expose it behind an authenticated reverse proxy or private tunnel.
-2. **Bearer token authentication:** All protected `/api/*` endpoints require `Authorization: Bearer <token>` (`EVA_API_BEARER_TOKEN` in environment or `secrets.env`). If no token is configured, protected routes refuse requests. Failed bearer authentication attempts are rate-limited per client to mitigate brute-force guessing.
+2. **API authentication** requires `Authorization: Bearer <token>` by default (`EVA_API_BEARER_TOKEN` in the environment or `secrets.env`). If no token is configured, protected routes refuse requests. Failed authentication attempts are rate-limited per client. An optional [Cloudflare Access browser sign-in](docs/hosting.md#sign-in-to-the-dashboard-with-cloudflare-access) accepts a signed identity for one owner on same-origin requests through a local tunnel. It cannot issue pairing codes.
 3. **VPS / remote TLS guidance:**
    - Never expose plain HTTP `eva-d` directly to the public internet.
    - Terminate TLS in front of `eva-d` using a reverse proxy (Caddy, nginx, or Cloudflare Tunnel) bound to loopback (`127.0.0.1:4310`), or access it over a private overlay network (Tailscale / WireGuard).
-   - When using Cloudflare Access, configure `cf_access_allowed_emails` in `eva.toml` so requests must pass both Zero Trust identity verification and bearer token authentication.
+   - When using Cloudflare Access, protect the whole site and set `cf_access_allowed_emails` in `eva.toml` to restrict the dashboard to expected addresses. The forwarded email alone cannot authenticate an API request.
    - Keep `EVA_HOME` and `secrets.env` owner-only (`0700` / `0600` on Unix).
 4. **Vendor sign-ins and cryptography:** Eva runs vendor CLIs unmodified so their sign-in tokens stay with the vendor's tool. The one sign-in of Eva's own is OpenAI's "Sign in with ChatGPT" for open-source apps; its token is in a private file (`<EVA_HOME>/chatgpt/`, `0600`) and goes to OpenAI alone. SSH relies on OpenSSH and TLS relies on `rustls`.

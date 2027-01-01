@@ -72,6 +72,9 @@ impl FindSkill {
             json!({"query": words, "items": rows.into_iter().map(|c| c.shown).collect::<Vec<_>>(), "problems": problems}),
         )?;
         if found == 0 {
+            if self.db.hub_skills {
+                return Ok(format!("No skill about {words} was found.{trouble} Offer to try different search words."));
+            }
             let write = if self.can_write { "call find_skill with a draft" } else { "use suggest_learning" };
             return Ok(format!("No skill about {words} was found.{trouble} Offer to write one. If the person agrees, look first at what the task needs, then {write}."));
         }

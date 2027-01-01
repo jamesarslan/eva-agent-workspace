@@ -9133,6 +9133,61 @@ fn js_function_reads_unix_and_windows_line_endings() {
 }
 
 #[test]
+fn access_browser_bootstrap_keeps_the_owner_token_out_of_the_page() {
+    let script = r#"
+import assert from "node:assert/strict";
+globalThis.location = new URL("https://hub.example.com/app/");
+let writes = 0;
+globalThis.localStorage = globalThis.sessionStorage = {
+  getItem: () => "", setItem: () => { writes++; }, removeItem: () => {},
+};
+let reply = { bearer_auth_enforced: true }, last;
+globalThis.fetch = async (path, opts) => {
+  last = opts;
+  return Response.json(reply);
+};
+const api = await import("./api.js");
+await api.fetchHealth({ bootstrap: true });
+assert.equal(api.hasToken(), false);
+assert.equal(last.headers["X-Eva-Browser"], "1");
+assert.equal(last.redirect, "error");
+reply.browser_session = true;
+await api.fetchHealth();
+assert.equal(api.hasToken(), false);
+await api.fetchHealth({ bootstrap: true });
+assert.equal(api.usesBrowserAccess(), true);
+assert.equal(api.hasToken(), true);
+assert.equal(api.getToken(), "");
+await api.fetchOverview();
+assert.equal(last.headers["X-Eva-Browser"], "1");
+assert.equal(last.headers.Authorization, undefined);
+assert.equal(last.credentials, "same-origin");
+assert.equal(writes, 0);
+const answer = globalThis.fetch;
+globalThis.fetch = async () => Response.json({}, {status: 401});
+await assert.rejects(api.fetchOverview(), /Cloudflare Access session ended/);
+globalThis.fetch = answer;
+api.clearToken();
+assert.equal(api.usesBrowserAccess(), false);
+assert.equal(api.hasToken(), false);
+globalThis.location = new URL("http://hub.example.com/app/");
+await api.fetchHealth({ bootstrap: true });
+assert.equal(api.hasToken(), false);
+assert.equal(last.headers["X-Eva-Browser"], undefined);
+"#;
+    let output = Command::new("node")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("web/ui"))
+        .args(["--input-type=module", "-e", script])
+        .output();
+    if matches!(&output, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        eprintln!("Skipping Access bootstrap check. Node is unavailable.");
+        return;
+    }
+    let output = output.expect("check browser sign-in");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
     let read = |path: &str| {
         std::str::from_utf8(eva_web::asset(path).unwrap_or_else(|| panic!("missing {path}")).bytes)

@@ -64,6 +64,7 @@ import {
   fetchModelOrder,
   updateWorkbenchFirstPick,
   hasToken,
+  usesBrowserAccess,
   onConnectionChange,
   onUnauthorized,
   pairCodeFromText,
@@ -1930,7 +1931,7 @@ function noteWorkLevelError(err) {
 
 // Older daemons do not list "phone_pairing" in /api/health; then the Phone panel stays hidden.
 function phonePairingSupported() {
-  return healthHasFeature("phone_pairing");
+  return !usesBrowserAccess() && healthHasFeature("phone_pairing");
 }
 
 function phonePairViewProps() {
@@ -12733,6 +12734,8 @@ function openPairLink() {
 }
 
 function performSignOut({ expired = false } = {}) {
+  const access = usesBrowserAccess();
+  if (access && !expired && !window.confirm("Sign out of Cloudflare Access? This also signs you out of other apps that use this Access session.")) return;
   voiceOff();
   if (!expired && state.route.name === "chat" && !isThere()) {
     history.replaceState(null, "", "#/");
@@ -12933,7 +12936,12 @@ function performSignOut({ expired = false } = {}) {
   forgetFind();
   clearLastChanges();
   clear($("main-content"));
-  showSignIn(expired ? "Your session token was not accepted. Sign in again." : "");
+  if (access && !expired) {
+    location.replace("/cdn-cgi/access/logout");
+    return;
+  }
+  showSignIn(access ? "Your Cloudflare Access session ended. Reload this page to sign in again."
+    : expired ? "Your session token was not accepted. Sign in again." : "");
 }
 
 function startPolling() {
@@ -13024,7 +13032,7 @@ async function boot() {
   }, 2000);
   const deadline = setTimeout(() => check.abort(), 8000);
   try {
-    const health = await fetchHealth({ signal: check.signal });
+    const health = await fetchHealth({ signal: check.signal, bootstrap: !openedPairLink });
     state.health = health;
     state.loadedVersion =
       health && typeof health.version === "string" ? health.version.trim() : "";
