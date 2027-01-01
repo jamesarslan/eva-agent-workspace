@@ -253,7 +253,8 @@ fn too_many_auth_attempts(retry_after: u64) -> Response {
         .into_response()
 }
 
-/// Router-level middleware for the protected `/api/*` routes (composes with `check_cf_access` in handlers).
+/// Check the client token or the separately enabled, signed browser identity.
+/// Both paths still pass through the caller check and each route's own permissions.
 async fn require_api_bearer(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let bearer_configured = normalize_bearer(st.api_bearer.as_deref()).is_some();
     let client_key = if bearer_configured {
@@ -270,7 +271,19 @@ async fn require_api_bearer(State(st): State<AppState>, req: Request, next: Next
     } else {
         None
     };
-    match check_bearer(st.api_bearer.as_deref(), req.headers()) {
+    let bearer = check_bearer(st.api_bearer.as_deref(), req.headers());
+    let browser = bearer.is_err() && work_access::browser_session(
+        &st,
+        req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|p| p.0),
+        req.headers(),
+        !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD),
+    ).await;
+    if browser && req.uri().path().starts_with("/api/local/phone/") {
+        // A pairing code can be redeemed for the long-lived Eva token.
+        phone_pair::drain_body(req.into_body()).await;
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"Use an Eva token to pair devices."}))).into_response();
+    }
+    match if browser { Ok(()) } else { bearer } {
         Ok(()) => {
             if let Some(key) = client_key.as_deref() {
                 st.auth_limiter.record_success(key);
@@ -279,7 +292,11 @@ async fn require_api_bearer(State(st): State<AppState>, req: Request, next: Next
                 waiting::page_in_front();
             }
             let door = caller::Door::new(Arc::clone(&st.terminal));
-            caller::keep_agents_out(State(door), req, next).await
+            let mut response = caller::keep_agents_out(State(door), req, next).await;
+            if browser {
+                response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, no-store"));
+            }
+            response
         }
         Err((code, Json(mut body))) => {
             // Read what the caller sent before refusing, so the refusal arrives instead of a
@@ -356,7 +373,11 @@ async fn app_redirect(State(st): State<AppState>, headers: HeaderMap) -> Respons
     ([(header::CACHE_CONTROL, "no-store")], Redirect::permanent("/app/")).into_response()
 }
 
-async fn api_health(State(st): State<AppState>) -> Json<Value> {
+async fn api_health(
+    State(st): State<AppState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let bearer_enforced = normalize_bearer(st.api_bearer.as_deref()).is_some();
     let mut body = json!({
         "service": "eva-d",
@@ -387,8 +408,11 @@ async fn api_health(State(st): State<AppState>) -> Json<Value> {
                 body["trial_file_id"] = json!(id);
             }
         }
+    } else if work_access::browser_session(&st, peer.map(|p| p.0 .0), &headers, false).await {
+        // This is a hint for the first page load, never proof for another request.
+        body["browser_session"] = json!(true);
     }
-    Json(body)
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(body))
 }
 
 fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
