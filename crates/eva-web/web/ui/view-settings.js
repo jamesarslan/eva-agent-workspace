@@ -130,12 +130,6 @@ const SETTINGS_MAP_GROUPS = [
         feature: "chat_defaults",
       },
       {
-        id: "plugins",
-        title: "Plugins",
-        desc: "Connected accounts and allowed tools.",
-        href: "#/plugins",
-      },
-      {
         id: "web-search",
         title: "Web search",
         desc: "Choose where agents search the web, or switch search off.",

@@ -5,7 +5,7 @@
   const check = (ok, issue) => { if (!ok) issues.push(issue); };
   const q = selector => document.querySelector(selector);
   const wait = boxKit.until;
-  const page = () => q('.connections-page[data-view="connectors"]');
+  const page = () => q('.plugins-hub #plugin-catalog')?.closest('.plugins-hub');
   const original = window.fetch;
   let unavailable = false;
   window.fetch = (url, opts = {}) => {
@@ -19,6 +19,8 @@
       : Response.json({plugins:[
         {id:"gmail-imap-read",accounts:[{id:"mail",label:"Inbox".repeat(12),enabled_harnesses:["eva"]}]},
         {id:"slack",label:"Slack",category:"chat",accounts:[{id:"team",label:"Team",paused:true}]},
+        {id:"notes",label:"Notes",category:"work",accounts:Array.from({length:5}, (_,i) =>
+          ({id:"notes" + i,label:"Workspace " + i,paused:true}))},
       ]});
     if (path === "/api/local/mcp-servers") return Response.json({servers:[]});
     return original(url, opts);
@@ -35,43 +37,69 @@
     open.click();
     await wait(page,"Connectors from Settings");
     check(page().querySelector("h1").textContent === "Connectors", "wrong title");
-    check(page().querySelector('a[href="#/plugins"]'), "no plugin link");
+    check(page().querySelector('[data-plugin-page="saved"]'), "no saved accounts tab");
     page().querySelector('a[href="#/connections"]').click();
     await wait(() => q('.connections-page .studio-mast a[href="#/connectors"]'),"All tools");
     q('.connections-page .studio-mast a[href="#/connectors"]').click();
     await wait(page,"Connectors from Tools");
     history.back();
-    await wait(() => q('.connections-page[data-view="connections"]'),"Back to Tools");
+    await wait(() => q('.connections-page'),"Back to Tools");
     history.forward();
     await wait(page,"Forward to Connectors");
     location.hash = "#/";
     await boxKit.pick("chat-plus","connectors");
     await wait(page,"Connectors from Chat");
     check(location.hash === "#/connectors", "wrong Chat destination");
-    const {renderConnections} = await import("/ui/view-connections.js");
-    const host = page().parentElement;
-    host.replaceChildren();
+    location.hash = "#/settings";
+    await wait(() => q("#settings-guide-open"), "Settings again");
     unavailable = true;
-    renderConnections(host, {connectors:true, canUseAccounts:true, canConnect:true});
-    const retry = () => [...page().querySelectorAll("button")].find(b => b.textContent === "Try again");
+    location.hash = "#/connectors";
+    const retry = () => [...document.querySelectorAll(".plugins-hub button")].find(b => b.textContent === "Try again");
     await wait(retry, "retry after an account list error");
     unavailable = false;
     retry().click();
-    await wait(() => q(".account-hub"), "account hub");
-    const hub = q(".account-hub");
-    check(["Add Gmail","Add iCloud Mail","Add Outlook","Add Slack","Saved accounts","enabled for Eva Native","paused"]
-      .every(label => hub.innerText.includes(label)), "missing provider or saved account state");
-    check(hub.querySelector('a[href="#/plugins?app=mail"]'), "no account management link");
+    await wait(page,"retry failed");
+    // The preview lacks account setup. Render the same catalog with that capability.
+    const {renderPlugins} = await import("/ui/view-plugins.js");
+    const host = page().parentElement;
+    const pluginsData = await (await fetch("/api/local/plugins")).json();
+    const props = {pluginsData, canUseAccounts:true, canConnect:true, onRedraw:() => renderPlugins(host, props),
+      onSearchChange:value => {props.searchQuery=value; props.onRedraw();}};
+    props.onRedraw();
+    check(["Add iCloud Mail","Add Outlook"].every(label => q('[aria-label="' + label + '"]')), "missing available providers");
+    check(q('a[href="#/plugins?app=mail"]') && q('[data-your-plugin="team"]'), "missing saved accounts");
     check(!calls.length, "opening Connectors started account setup");
     check(page().scrollWidth <= page().clientWidth + 1, "connectors overflow");
-    const find = page().querySelector("input[type=search]");
-    find.value = "Gmail";
-    find.dispatchEvent(new Event("input",{bubbles:true}));
-    check(document.querySelectorAll(".connection-entry").length === 1 &&
-      q('.connection-entry a[href="#/plugins?app=mail"]'), "Gmail search missed saved sign-in");
-    q(".connection-entry button").click();
-    await wait(() => q("dialog[open]")?.innerText.includes("account-clients.json"), "Gmail setup");
+    const find = value => {
+      const field = q("#plugins-search-input");
+      field.value = value;
+      field.dispatchEvent(new Event("input",{bubbles:true}));
+    };
+    const rows = () => document.querySelectorAll("[data-your-plugin]").length;
+    const all = q(".your-plugins .studio-heading button");
+    check(rows() === 3 && all?.textContent === "See all 7", "saved accounts crowd Browse");
+    all.click();
+    check(rows() === 7 && q('[data-plugin-page="saved"][aria-selected="true"]'), "missing saved accounts");
+    q('[data-plugin-page="catalog"]').click();
+    find("Notes");
+    check(rows() === 5, "search hid saved accounts");
+    find("Workspace 3");
+    check(rows() === 1 && q('[data-your-plugin="notes3"]'), "search returned unrelated accounts");
+    find("Gmail");
+    check(q('a[href="#/plugins?app=mail"]') && !q('[data-your-plugin="team"]'), "Gmail search missed saved sign-in");
+    q('[data-your-plugin="mail"] .remove-app').click();
+    const keep = [...q('[data-your-plugin="mail"]').querySelectorAll('button')].find(b=>b.textContent === "Keep it");
+    check(keep, "no removal confirmation");
+    keep.click();
+    check(!keep.isConnected && q('[data-your-plugin="mail"]'), "cancel lost the saved account");
+    find("Outlook");
+    q('[aria-label="Add Outlook"]').click();
+    await wait(() => q("dialog[open]")?.innerText.includes("account-clients.json"), "Outlook setup");
     check(calls.join() === "list", "opened sign-in without consent");
+    q("dialog[open] [aria-label=Close]").click();
+    check(!q(".plugins-hub .connect-input"),"advanced server input on the catalog");
+    q(".plugins-hub .page-head-actions [aria-haspopup=dialog]").click();
+    check(q("dialog[open] .connect-input"),"missing MCP input");
     q("dialog[open] [aria-label=Close]").click();
     return issues;
   } finally { window.fetch = original; }

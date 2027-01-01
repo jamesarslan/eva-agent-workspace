@@ -1641,7 +1641,7 @@ const PALETTE_ITEMS = [
   { id: "view-agents", group: "Page", label: "Agents", hint: "Skills, screens and workspaces", href: "#/agents", keywords: "profile personality permissions instructions agents full access archived" },
   { id: "view-usage", group: "Page", label: "Usage", hint: "Messages, tokens and skills", href: "#/usage", keywords: "activity history model usage charts" },
   { id: "view-connections", group: "Page", label: "Tools", hint: "Web search, browser, voice and your apps", href: "#/connections", keywords: "connections accounts login sign in mcp internet duckduckgo" },
-  { id: "view-connectors", group: "Page", label: "Connectors", hint: "Mail, Slack and other apps", href: "#/connectors", keywords: "gmail icloud outlook imap accounts plugins access google microsoft apple" },
+  { id: "view-connectors", group: "Page", label: "Connectors", hint: "Mail, Slack and other apps", href: "#/connectors", keywords: "gmail icloud outlook imap accounts plugins access google microsoft apple mcp tools extensions kits" },
   { id: "view-market", group: "Page", label: "Skills", hint: "Skills, plugins and hubs", href: "#/market", keywords: "market store marketplace undo" },
   { id: "view-library", group: "Page", label: "Library", hint: "Find chat messages and reuse answers", href: "#/library", keywords: "history search past agent skill" },
   { id: "view-first-steps", group: "Page", label: "First steps", hint: "Setup guide", href: "#/first-steps", keywords: "onboarding start setup" },
@@ -1652,7 +1652,6 @@ const PALETTE_ITEMS = [
   { id: "view-sessions", group: "Page", label: "Session history", hint: "Past coding sessions", href: "#/sessions", keywords: "coding terminal history sessions archived" },
   { id: "view-routines", group: "Page", label: "Routines", hint: "What Eva does every day or week", href: "#/routines", keywords: "schedules automation cron morning evening night weekly monday reminder timer repeat" },
   { id: "view-packs", group: "Page", label: "Packs", hint: "Optional extras for this computer", href: "#/packs", keywords: "bundles install" },
-  { id: "view-plugins", group: "Page", label: "Plugins", hint: "Apps and tools for your agents", href: "#/plugins", keywords: "tools mcp extensions kits" },
   { id: "view-machines", group: "Page", label: "Computers", hint: "Other computers Eva can use", href: "#/machines", keywords: "machines remote nodes ssh nickname nicknames rename" },
   { id: "view-computer", group: "Page", label: "This computer", hint: "Hardware, servers and health checks", href: "#/computer", keywords: "hardware doctor servers local" },
   { id: "view-terminal", group: "Page", label: "Terminal", hint: "A command window on " + (visiting || "this computer"), href: "#/terminal", keywords: "shell bash pty login freehand cli judge" },
@@ -3651,15 +3650,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     updatePageChrome("Usage", "Usage");
     renderUsage(host, { params:state.route.params });
   } else if (name === "connections") {
-    const connectors = params.section === "connectors";
-    updatePageChrome(connectors ? "Connectors" : "Tools", "Tools");
-    renderConnections(host, {
-      connectors,
-      openPlugin: openPluginSettings,
-      openMcp: () => openPluginSettings(""),
-      canConnect: healthHasFeature("plugin_connect"),
-      canUseAccounts: healthHasFeature("account_hub"),
-    });
+    updatePageChrome("Tools", "Tools");
+    renderConnections(host);
   } else if (name === "market") {
     updatePageChrome("Skills", "Skills");
     renderMarket(host, {
@@ -3769,7 +3761,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onRedraw: () => renderCurrentRoute(),
     });
   } else if (name === "plugins") {
-    updatePageChrome("Plugins", "Plugins");
+    updatePageChrome("Connectors", "Tools");
     renderPlugins(host, {
       app: params.app || "",
       fromSetup: params.from === "setup",
@@ -10203,6 +10195,7 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
       };
       // My Chrome is shared with a press of its own.
       if (Array.isArray(payload.enabled_harnesses)) body.enabled_harnesses = payload.enabled_harnesses;
+      if (payload.full_access === true && body.enabled_harnesses?.includes("eva")) body.full_access = true;
       if (payload.install_adapter === true) body.install_adapter = true;
       const saved = await createPluginAccount(body);
       if (!current()) return;
@@ -12321,7 +12314,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
     for (const draft of Object.values(state.pluginFormDrafts)) draft.secrets = {};
   }
   if (state.route.name === "plugins" && state.route.params.tab === "kits") state.pluginsTab = "kits";
-  else if (state.route.name === "plugins" && (state.route.params.app || previous.name === "connections")) {
+  else if (state.route.name === "plugins" && (state.route.params.app || state.route.params.section === "connectors" || previous.name === "connections")) {
     state.pluginsTab = "plugins";
     if (!state.route.params.from) state.pluginsSearch = "";
   }

@@ -54,9 +54,11 @@
     click("Save","dialog[open]");
     check(document.documentElement.dataset.trim==="violet" && q(".pet-home").title.includes("Copper"),"lost pet preferences");
     location.hash="#/connections";
-    await wait(()=>q(".connection-entry"),"connections");
-    input('[aria-label="Search connections"]',"Slack");
-    await wait(()=>q(".connections-page")?.textContent.includes("Slack"),"connection search");
+    await wait(()=>q('.connections-page a[href="#/connectors"]'),"connections");
+    q('.connections-page a[href="#/connectors"]').click();
+    await wait(()=>q("#plugins-search-input"),"app search");
+    input("#plugins-search-input","Slack");
+    await wait(()=>q("#plugin-catalog")?.textContent.includes("Slack"),"connection search");
     fit();
     location.hash="#/library";
     const answer=await wait(()=>q(".library-body"),"saved answer");

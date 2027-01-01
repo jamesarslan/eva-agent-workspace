@@ -7,7 +7,7 @@ import { menuFor, moreButton } from "./menu.js";
 import { action, failure, link, loading, note, row, sheet, stack, sub } from "./studio.js";
 import { appRules, slackAccess, letItLook, readRules, saveProgram, toolCount } from "./app-rules.js";
 import { chooseWho } from "./app-who.js";
-import { accountState, appActions, usedBy } from "./plugin-rows.js";
+import { accountState, appActions, appMark, usedBy } from "./plugin-rows.js";
 import { MY_CHROME } from "./plugin-my-chrome.js";
 
 // The page is drawn again with every change around it. What a person opened here stays.
@@ -24,7 +24,7 @@ export const leaveAppPage = () => { kept = null; };
 
 /** For an address of an app that was removed. */
 export const noSuchApp = () => el("section", { class: "studio app-page" }, back(), note("This app is not connected any more."));
-const back = () => el("a", { class: "app-back", href: "#/plugins" }, icon("chevron"), "Plugins");
+const back = () => el("a", { class: "app-back", href: "#/plugins" }, icon("chevron"), "Connectors");
 
 function onePage(id) {
   const node = el("section", { class: "studio app-page", attrs: { "data-app-page": id } });
@@ -84,7 +84,7 @@ function onePage(id) {
     const used = usedBy(account, options.agents), mine = plugin.id === MY_CHROME;
     const fix = does.fix();
     top.replaceChildren(
-      el("header", { class: "app-head" }, el("span", { class: "app-letter", text: account.label.charAt(0).toUpperCase(), attrs: { "aria-hidden": "true" } }),
+      el("header", { class: "app-head" }, appMark(plugin),
         el("div", { class: "app-name" }, el("h1", { class: "title", text: account.label, tabindex: -1 }), stateLine()),
         does.power(), mine ? null : moreButton("More for " + account.label)),
       fix ? row(fix) : "",

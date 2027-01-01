@@ -86,7 +86,7 @@
       if (githubLogins === 2) return Response.json({ ok: true, login: "reader" });
       return new Promise((resolve) => { finishGithubLogin = () => resolve(Response.json({ ok: true, login: "reviewer" })); });
     }
-    if (path === "/api/local/plugins") return Response.json({ plugins, agents });
+    if (path === "/api/local/plugins") return Response.json({ plugins, agents, new_app_full_access:true });
     if (path === "/api/local/plugins/accounts" && opts.method === "POST") {
       const body = JSON.parse(opts.body);
       installs.push(body);
@@ -155,6 +155,8 @@
       "duplicate or missing directory service: " + directory());
     page("catalog").focus();
     press("ArrowRight");
+    check(active("saved") && visible(connected()) && !directory().length, "saved account view");
+    press("ArrowRight");
     check(active("servers") && visible(query("#custom-mcp-servers-panel")) && !visible(query(".plugin-directory")),
       "custom server page");
     const http = () => query('[data-mcp-kind="http"]');
@@ -168,8 +170,9 @@
     press("Home");
     check(active("catalog") && document.activeElement === page("catalog") && fits(query(".plugin-pages")),
       "catalog focus");
-    value("#plugins-filter", "saved");
-    check(directory().sort().join() === "github,imap", "connected filter");
+    page("saved").click();
+    check(document.querySelectorAll("[data-your-plugin]").length === 2 && !directory().length, "connected filter");
+    page("catalog").click();
     value("#plugins-filter", "category:Browsers");
     check(directory().sort().join() === "chrome-devtools,playwright", "recommended service missing from category");
     value("#plugins-search-input", "Team A", "input");
@@ -213,6 +216,15 @@
     check(query('[data-plugin-id="chrome-devtools"] .plugin-guide').textContent.includes("npx.cmd"), "Windows launcher hint");
     const connect = () => query('[data-plugin-save-account="chrome-devtools"]');
     check(connect()?.textContent === "Install & connect" && !installs.length, "passive installation or hidden download");
+    const optIn = () => query('[data-plugin-account-form="chrome-devtools"] .native-access input');
+    check(optIn()?.checked, "new apps should offer Eva Native");
+    const full = () => query('[data-plugin-account-form="chrome-devtools"] .native-access:last-of-type input');
+    check(full()?.checked && full() !== optIn() && full().parentNode.textContent.includes("deleting"), "missing full access choice or warning");
+    full().click();
+    check(!full().checked && optIn().checked, "full access could not be disabled independently");
+    full().click();
+    optIn().click();
+    check(!full().checked && full().disabled, "unshared app offers full access");
     connect().click();
     check(connect().disabled && connect().textContent.includes("Installing"), "duplicate install possible");
     connect().click();
@@ -220,11 +232,14 @@
       "recoverable install error");
     check(query("#plugins-filter").value === "new", "failed install lost its filter");
     check(installs.length === 1 && installs[0].install_adapter === true && installs[0].service === chrome.id &&
-      Object.keys(installs[0]).sort().join() === "fields,install_adapter,label,secrets,service", "unexpected choices during install: " + Object.keys(installs[0]));
+      !optIn().checked && JSON.stringify(installs[0].enabled_harnesses) === "[]" && Object.keys(installs[0]).sort().join() === "enabled_harnesses,fields,install_adapter,label,secrets,service", "unexpected choices during install: " + Object.keys(installs[0]));
+    optIn().click();
     connect().click();
     // The app is asked for its tools once, and its page shows what is left to do.
     const manage = () => query('[data-plugin-install="chrome-devtools"]');
     await wait(() => location.hash === "#/plugins?app=" + browserId && manage()?.textContent === "Install adapter" && !manage().disabled, "the page of the new app");
+    check(installs[1].full_access === true, "full app access missing");
+    check(JSON.stringify(installs[1].enabled_harnesses) === '["eva"]', "granted access beyond Eva Native");
     check(asked[0] === browserId + " check" && !maintenance.length && visible(manage()), "a new app was not asked once: " + asked);
     manage().click();
     await wait(() => maintenance.length && !query('[data-plugin-install]'), "adapter installed");
@@ -261,19 +276,20 @@
     query('[data-plugin-account-form="github"] button.quiet').click();
     for (const term of ["list_issues", "Team A", "GitHub"]) {
       value("#plugins-search-input", term, "input");
-      check(directory().includes("github"), "missing search match " + term);
+      check(directory().includes("github") || visible(connected()), "missing search match " + term);
     }
     value("#plugins-search-input", "unsearchable.example.com", "input");
     check(!directory().includes("github"), "searched account settings");
     value("#plugins-search-input", "github-cli", "input");
     query('[data-plugin-setup="github-cli"]').click();
     const github = () => query('[data-plugin-account-form="github-cli"]');
+    check(!github()?.textContent.includes("Full app access"), "read-only CLI offered full access");
     await wait(github, "GitHub CLI form");
     const login = () => query("[data-check-github-login]");
     const name = () => query("#plugin-form-github-cli-f-login");
     const repo = () => query("#plugin-form-github-cli-f-repository");
     check(!githubLogins && !github().querySelector('[type="password"]') &&
-      !github().querySelector("input:checked"), "GitHub prefetched identity, requested a key or granted access");
+      github().querySelector(".native-access input:checked") && !github().querySelector("input:checked:not(.native-access input)"), "GitHub prefetched identity, requested a key or granted access");
     login().click();
     await wait(() => github().textContent.includes("gh auth login") && !login().disabled, "failed GitHub check");
     login().click();
@@ -289,7 +305,7 @@
     transfer.setData("text/plain", "https://github.com/example/gallery.git");
     repo().dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));
     check(repo().value === "example/gallery", "did not recognize a clean GitHub repository link");
-    check(!github().querySelector("input:checked") && githubLogins === 3, "login check changed access");
+    check(github().querySelector(".native-access input:checked") && !github().querySelector("input:checked:not(.native-access input)") && githubLogins === 3, "login check changed access");
     query('[data-plugin-alternative="github"]').click();
     await wait(() => query('[data-plugin-id="github"] .plugin-account-link'), "alternate GitHub route");
     value("#plugins-search-input", "notion-cli", "input");
@@ -299,7 +315,7 @@
     const ncheck = () => query("[data-check-notion-login]");
     const ninput = key => query("#plugin-form-notion-cli-f-" + key + "_id");
     check(!notionChecks.length && !notion().querySelector('[type="password"]') &&
-      !notion().querySelector("input:checked"), "Notion checked or shared without a request");
+      notion().querySelector(".native-access input:checked") && !notion().querySelector("input:checked:not(.native-access input)"), "Notion checked or shared without a request");
     ncheck().click();
     await wait(() => notion().textContent.includes("ntn login") && !ncheck().disabled, "failed Notion check");
     ncheck().click();
@@ -324,7 +340,7 @@
     check(!ninput("page").value, "accepted an unrelated origin");
     pasteNotion("https://example.notion.site/Plan-" + pageId + "?pvs=48#callout");
     check(ninput("page").value === pageId && ninput("page").validity.valid &&
-      !notion().querySelector("input:checked") && notionChecks.length === 3, "wrong page or access");
+      notion().querySelector(".native-access input:checked") && !notion().querySelector("input:checked:not(.native-access input)") && notionChecks.length === 3, "wrong page or access");
     query('[data-plugin-alternative="notion"]').click();
     await wait(() => query('[data-plugin-id="notion"] [data-plugin-alternative="notion-cli"]'), "alternate Notion route");
     value("#plugins-search-input", "firecrawl-free", "input");

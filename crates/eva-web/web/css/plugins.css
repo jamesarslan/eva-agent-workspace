@@ -1,5 +1,30 @@
 /* One entry per service. The access view uses the same search and accounts. */
-.plugins-hub .page-head { align-items: center; }
+.plugins-hub .page-head { align-items: center; margin-bottom: var(--space-6); }
+.plugins-hub .page-head-main { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-5); }
+.plugins-hub .all-tools { font-size: var(--text-sm); }
+.app-search { position: relative; min-width: 0; }
+.app-search .icon { position: absolute; left: 14px; top: 50%; transform: translateY(-50%); color: var(--text-muted); pointer-events: none; }
+.app-search .plugins-search-input { padding-inline-start: 42px; width: 100%; }
+.plugins-hub .plugins-search-bar :is(input, select) { height: 44px; font-size: var(--text-base); }
+.plugins-hub[data-plugin-panel="saved"] .connector-extras,
+.plugins-hub[data-plugin-panel="servers"] .connector-extras { display: none; }
+.connector-extras { margin-block-start: var(--space-7); }
+.app-mark {
+  display: grid; place-items: center; flex: none; height: 38px; width: 38px; border-radius: 11px;
+  color: var(--accent); background: var(--accent-soft);
+}
+.app-mark[data-kind="browser"], .app-mark[data-kind="cloud"] { background:var(--info-soft, var(--surface-control)); color:var(--link); }
+.app-mark[data-kind="search"], .app-mark[data-kind="3d"] { background:var(--warn-soft); color:var(--warn-text); }
+.app-mark.branded { background: #fff; box-shadow: inset 0 0 0 1px #172a3d18; }
+.app-mark svg { width: 25px; height: 25px; }
+.app-mark .icon { width: 20px; height: 20px; }
+.native-access { display:flex; align-items:flex-start; gap:var(--space-4); cursor:pointer; }
+.native-access input { width:18px; height:18px; margin:2px 0; accent-color:var(--accent); flex:none; }
+.native-access small { display:block; font-size:var(--text-sm); color:var(--text-muted); }
+.plugins-hub .plugin-pages .tab-btn { min-height: 40px; }
+.plugins-hub .your-plugins { margin-bottom: 0; }
+.plugins-hub .your-plugins .studio-heading { margin-block: 0 var(--space-4); }
+.plugins-hub .your-plugins .remove-app:hover { color:var(--danger-text); background:var(--danger-soft); }
 .plugin-nav, .plugins-hub .page-head-actions {
   display: flex;
   align-items: center;
@@ -21,12 +46,9 @@
 .plugins-hub[data-plugin-panel="access"] .plugins-search-bar { grid-template-columns: minmax(0, 1fr); }
 .plugins-hub .plugins-search-bar select { min-width: 0; width: 100%; }
 .plugin-catalog {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
+  display: grid; gap: var(--space-8); grid-template-columns: minmax(0, 1fr);
 }
-.plugin-group { padding: var(--space-7) var(--space-7) var(--space-5); }
-.plugin-group + .plugin-group { border-top: 1px solid var(--border); }
+.plugin-group { min-width: 0; }
 .plugin-list-heading, .plugins-hub .panel-title {
   color: var(--text);
   font-size: var(--text-lg);
@@ -41,9 +63,23 @@
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
 }
-.plugin-group .rows { display: block; }
-.plugin-group .disclosure-row { scroll-margin-block-start: var(--space-2); }
-.plugin-group .disclosure-summary { padding-block: var(--space-5); gap: var(--space-5); }
+.plugin-group .rows, .app-cards {
+  display: grid; gap: var(--space-4); grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+}
+.plugin-group .rows > .disclosure-row, .app-choice {
+  scroll-margin-block-start: var(--space-2); width: 100%; min-width: 0; overflow-wrap: anywhere;
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface);
+}
+.plugin-group .disclosure-row[open] { grid-column: 1 / -1; }
+.plugin-group .disclosure-summary.is-no-mark, .app-choice {
+  display: grid; text-align: left; align-items: center; grid-template-columns: auto minmax(0, 1fr) auto;
+  padding: var(--space-5); gap: var(--space-5); cursor: pointer; min-height: 92px; color: var(--text); font: inherit;
+}
+.plugin-group .disclosure-row:not([open]) .disclosure-summary { height: 100%; }
+.app-choice:hover, .plugin-group .disclosure-summary:hover { background:var(--surface-hover); }
+.plugin-group .disclosure-summary.is-no-mark::after { display:none; }
+.plugin-group .disclosure-row[open] .disclosure-summary::after { display:block; }
+.plugin-group .disclosure-row[open] .plugin-row-state:empty { display:none; }
 .plugin-group .disclosure-summary::after,
 #plugin-kits .disclosure-summary::after {
   /* A fixed chevron stays inside its column while rotating, including
@@ -60,17 +96,12 @@
 #plugin-kits .disclosure-row[open] > .disclosure-summary::after {
   transform: rotate(135deg);
 }
-.plugin-group .row-main {
-  display: grid;
-  grid-template-columns: 15rem minmax(0, 1fr);
-  align-items: center;
-  gap: var(--space-6);
-}
-.plugin-group .row-title { font-size: var(--text-base); }
+.plugin-group .row-main { display: grid; gap: var(--space-2); }
+.plugin-group .row-title, .app-choice strong { font-size:var(--text-base); font-weight:var(--weight-strong); }
 .plugin-group .plugin-row-action {
-  font-size: var(--text-sm);
-  color: var(--link);
-  font-weight: var(--weight-medium);
+  display:inline-flex; align-items:center; justify-content:center; font-size:var(--text-sm); min-width: 52px;
+  font-weight:var(--weight-medium); color:var(--accent-soft-text); background: var(--accent-soft);
+  padding: 6px 12px; border-radius: var(--radius-md);
 }
 #plugin-kits .disclosure-summary { padding-block: var(--space-4); gap: var(--space-3); }
 #plugin-kits .disclosure-row:not([open]) .row-meta {
@@ -80,8 +111,9 @@
   overflow: hidden;
 }
 .plugin-group .disclosure-row:not([open]) .row-meta {
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
 }
 .plugin-group .disclosure-row[open] > summary {
@@ -89,7 +121,7 @@
 }
 .plugin-group .disclosure-row[open] .row-title { font-weight: var(--weight-strong); }
 .plugin-group .disclosure-body {
-  padding: var(--space-6) var(--space-3) var(--space-7);
+  padding: var(--space-6);
   overflow-wrap: anywhere;
 }
 .plugin-group .disclosure-body > * + * { margin-block-start: var(--space-6); }
@@ -149,8 +181,10 @@
 #plugin-first-setup .plugin-start-option:not(:has(:checked)) { background: none; }
 #plugin-first-setup .plugin-start-option:not(:has(:checked, :disabled)):hover { background: var(--surface-hover); }
 #plugin-first-setup .plugin-start-option:has(:checked) { background: var(--accent-soft); }
-@media (max-width: 900px) {
-  .plugin-group .row-main { display: block; }
+@media (max-width: 500px) {
+  .plugins-hub .plugin-directory .plugins-search-bar { grid-template-columns:minmax(0,1fr); }
+  .plugins-hub .page-head { gap:var(--space-3); }
+  .plugins-hub .plugin-pages { grid-template-columns:1.2fr 1.1fr 1fr .9fr; }
 }
 @media (max-width: 720px) {
   .plugins-hub .plugin-wide { display: none; }
@@ -164,7 +198,18 @@
     grid-template-columns: minmax(0, 1fr) min(51%, 12rem);
   }
   .plugins-hub .plugins-search-bar select { padding-inline: var(--space-3); }
-  .plugin-group { padding: var(--space-4) var(--space-3) var(--space-2); }
+  .plugin-group .disclosure-summary.is-no-mark, .app-choice { padding:var(--space-4); gap:var(--space-3); }
+  .plugins-hub .page-head-actions .btn, .plugins-hub .plugin-pages .tab-btn, .plugins-hub .your-plugin .studio-action { min-height:44px; }
+  .plugins-hub .plugins-search-bar :is(input,select) { font-size:16px; }
+  .plugins-hub .your-plugin-name { flex-basis: calc(100% - 55px); }
+  .plugins-hub .your-plugin-line { gap: var(--space-3); }
+  .plugins-hub .app-mark { width: 34px; height:34px; }
+  .plugins-hub .your-plugin-line .studio-chip { max-width: calc(100% - 60px); overflow-wrap:anywhere; }
+  .plugins-hub .your-plugin-switch { margin-inline-start:auto; }
+  .plugins-hub .page-head-main { gap: var(--space-4); flex-basis:100%; justify-content:space-between; }
+  .plugins-hub .page-head-actions { width:100%; }
+  .plugins-hub .page-head-actions > .btn { flex:1 1 auto; }
+  .plugin-group .disclosure-row:not([open]) .row-meta { -webkit-line-clamp: 3; }
   .plugin-list-heading { margin-inline-start: var(--space-2); }
   .plugin-list-heading, .plugins-hub .panel-title { font-size: var(--text-base); }
   .plugin-group .disclosure-summary { padding-inline: var(--space-2); gap: var(--space-2); }
