@@ -10934,6 +10934,21 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
     }
     noOverflow("after deciding");
 
+    sent.length = 0;
+    card = await askForRun();
+    if (card) {
+      choose(card.querySelector("select.approval-run-folder"), "new:");
+      const name = card.querySelector(".approval-run-choices input");
+      if (!name || name.disabled || labelled(name) !== "New folder name") issues.push("missing name input");
+      name.value = "Demo job";
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+      if (!card.querySelector(".approval-run-where").textContent.includes("/home/user/eva-scratch/Demo job")) issues.push("wrong destination");
+      noOverflow("new folder");
+      Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Allow once")?.click();
+      await waitForState(() => sent.length && !live(), "approved new folder");
+      if (sent[0]?.body.overrides?.repo !== "new:Demo job") issues.push("name lost on approval");
+    }
+
     // 4. A scratch folder that does not exist yet is asked for by name (the server makes it); a
     //    route without folders (an older Eva) gives no choices; agy-only offers Antigravity only.
     const chat = await import("/ui/view-chat.js");

@@ -7569,6 +7569,18 @@ const PREVIEW_RUN_FOLDERS: [(&str, &str, &str); 4] = [
     ("project", "/home/user/web-app", "web-app"),
 ];
 
+fn preview_run_folder(asked: &str) -> String {
+    if asked.eq_ignore_ascii_case("scratch") {
+        return "/home/user/eva-scratch".to_string();
+    }
+    if let Some(name) = asked.strip_prefix("new:").map(str::trim) {
+        if !name.is_empty() && name.len() <= 80 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')) {
+            return format!("/home/user/eva-scratch/{name}");
+        }
+    }
+    asked.trim_end_matches('/').to_string()
+}
+
 /// Checks the `overrides` of an approval in the preview the way Eva does: only a waiting
 /// `start_workbench_run` card, only `repo` and `profile`, a run folder and an installed agent the
 /// run route allows. Returns the final (repo, profile) or (status, code, sentence).
@@ -7592,7 +7604,7 @@ fn preview_run_changes(st: &PreviewState, card: &Value, overrides: &Value) -> Re
     let mut repo = run["repo"].as_str().unwrap_or("").to_string();
     let mut profile = run["profile"].as_str().unwrap_or("").to_string();
     if let Some(asked) = field("repo") {
-        let folder = if asked.eq_ignore_ascii_case("scratch") { "/home/user/eva-scratch".to_string() } else { asked.trim_end_matches('/').to_string() };
+        let folder = preview_run_folder(asked.as_ref());
         let inside = PREVIEW_RUN_FOLDERS.iter().any(|(_, root, _)| folder == *root || folder.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')));
         if !inside || folder.split('/').any(|part| part == "..") {
             return Err((
@@ -7680,7 +7692,7 @@ fn launch_preview_run(fixture: &FixtureData, st: &mut PreviewState, body: &[u8])
     if asked.is_empty() {
         return Err(refusal("422 Unprocessable Entity", "folder_missing", "Name the folder the run should start in.".into()));
     }
-    let folder = if asked.eq_ignore_ascii_case("scratch") { "/home/user/eva-scratch".to_string() } else { asked.trim_end_matches('/').to_string() };
+    let folder = preview_run_folder(asked.as_ref());
     let inside = PREVIEW_RUN_FOLDERS
         .iter()
         .any(|(_, root, _)| folder == *root || folder.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')));
@@ -7927,6 +7939,7 @@ fn workbench_route_json(st: &PreviewState) -> Value {
         },
         "default_profile": st.route_first_pick.as_deref().unwrap_or(PREVIEW_FILE_PROFILE),
         "run_profile": if policy == "agy-only" { "agy-cli" } else { st.route_first_pick.as_deref().unwrap_or(PREVIEW_FILE_PROFILE) },
+        "allow_new_folder": true,
         "run_folders": PREVIEW_RUN_FOLDERS
             .iter()
             .map(|(kind, path, name)| json!({ "kind": kind, "path": path, "name": name, "exists": true, "inside": true }))
