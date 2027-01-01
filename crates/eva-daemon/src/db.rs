@@ -308,9 +308,13 @@ struct RecordedTurn {
 
 #[derive(Clone)]
 pub struct EvaDb {
+    #[cfg(unix)]
+    pub(crate) whatsapp: crate::channels::linked::device::Device,
     path: PathBuf,
     /// Only true for a reviewed, same-origin stream from this desktop.
     pub(crate) direct_chat: bool,
+    /// An owner writing a reviewed message in hosted Chat, including attachments.
+    pub(crate) hub_chat: bool,
     /// A signed Chat owner may ask for a skill card, with no desktop privileges.
     pub(crate) hub_skills: bool,
     /// A signed hub turn may request a draft after it ends. No desktop privileges.
@@ -395,7 +399,10 @@ impl EvaDb {
         let db = Self {
             path,
             turn: None,
+            #[cfg(unix)]
+            whatsapp: Default::default(),
             direct_chat: false,
+            hub_chat: false,
             hub_skills: false,
             hub_dream: false,
             from_afar: false,

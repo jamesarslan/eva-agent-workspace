@@ -1,0 +1,490 @@
+//! The owner supplies names and numbers, never executable paths. Only the
+//! bridge handles the provider session. QR images are returned to the
+//! initiating browser on an authenticated POST and never put in a report.
+use super::*;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+#[derive(Clone, Default)]
+pub(crate) struct Device(Arc<Mutex<Option<LiveDevice>>>);
+struct LiveDevice {
+    config: Config,
+    revision: String,
+    phase: &'static str,
+    scan: String,
+    qr: Option<String>,
+    active: Option<Arc<Bridge>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    peers: Vec<Arc<Session>>,
+}
+impl Drop for LiveDevice {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort()
+        }
+        for s in &self.peers {
+            s.close();
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Contact {
+    name: String,
+    number: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    session: String,
+    number: String,
+    contacts: Vec<Contact>,
+}
+impl Config {
+    fn validate(&self) -> Result<()> {
+        if self.session != "session" && !valid_id(&self.session)
+            || !api::digits(&self.number, 7, 15)
+            || !(1..=CAPACITY).contains(&self.contacts.len())
+        {
+            return Err(INVALID);
+        }
+        for (i, c) in self.contacts.iter().enumerate() {
+            if !(1..=24).contains(&c.name.len())
+                || !c
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                || !c.name.as_bytes()[0].is_ascii_alphabetic()
+                || !api::digits(&c.number, 7, 15)
+                || c.number == self.number
+                || self.contacts[..i]
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(&c.name) || a.number == c.number)
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    }
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn fresh() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+fn path(db: &EvaDb) -> PathBuf {
+    db.data_dir().join("whatsapp-device.json")
+}
+fn save(db: &EvaDb, cfg: &Config) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(db.data_dir()).map_err(|_| NO_STORAGE)?;
+    serde_json::to_writer(&mut file, cfg).map_err(|_| NO_STORAGE)?;
+    file.as_file().sync_all().map_err(|_| NO_STORAGE)?;
+    file.persist(path(db)).map_err(|_| NO_STORAGE)?;
+    Ok(())
+}
+struct Runtime {
+    node: PathBuf,
+    script: PathBuf,
+    root: PathBuf,
+}
+impl Runtime {
+    fn find() -> Option<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        if !home.is_absolute() {
+            return None;
+        }
+        let root = home.join(".local/share/eva-whatsapp");
+        let node = [
+            home.join(".local/bin/node"),
+            "/opt/homebrew/bin/node".into(),
+            "/usr/local/bin/node".into(),
+            "/usr/bin/node".into(),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())?;
+        let script = [
+            root.join("bridge/bridge.js"),
+            home.join(".hermes/hermes-agent/scripts/whatsapp-bridge/bridge.js"),
+        ]
+        .into_iter()
+        .find(|p| {
+            p.is_file()
+                && p.with_file_name("node_modules").is_dir()
+                && p.with_file_name("bridge_auth.js").is_file()
+        })?;
+        Some(Self { node, script, root })
+    }
+}
+trait Start: Send + Sync {
+    fn launch(&self, cfg: &Config, bridge: &Bridge) -> Result<tokio::process::Child>;
+}
+impl Start for Runtime {
+    fn launch(&self, cfg: &Config, bridge: &Bridge) -> Result<tokio::process::Child> {
+        let dir = self.root.join(&cfg.session);
+        for p in [&self.root, &dir] {
+            if p.is_symlink() {
+                return Err(INVALID);
+            }
+            crate::sent_files::private_folder(p).map_err(|_| NO_STORAGE)?;
+        }
+        Command::new(&self.node)
+            .env_clear()
+            .current_dir(&dir)
+            .arg(&self.script)
+            .args([
+                "--mode",
+                "bot",
+                "--pair-json",
+                "--port",
+                &bridge.port.to_string(),
+                "--session",
+            ])
+            .arg(&dir)
+            .env("HOME", &dir)
+            .env("WHATSAPP_GROUP_POLICY", "disabled")
+            .env("WHATSAPP_DM_POLICY", "allowlist")
+            .env("WHATSAPP_ALLOWED_USERS", bridge.allowed.join(","))
+            .env("HERMES_WHATSAPP_BRIDGE_TOKEN", &bridge.token)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| OFFLINE)
+    }
+}
+
+pub(in crate::channels) fn restore(host: &Hub) {
+    let file = path(&host.st.db);
+    if !file.exists() {
+        return;
+    }
+    let result = (|| {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.symlink_metadata().map_err(|_| INVALID)?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > 8192 || info.mode() & 0o077 != 0 {
+            return Err(INVALID);
+        }
+        let cfg: Config = serde_json::from_slice(&std::fs::read(file).map_err(|_| INVALID)?)
+            .map_err(|_| INVALID)?;
+        cfg.validate()?;
+        host.st
+            .db
+            .whatsapp
+            .begin(host, cfg, String::new(), Runtime::find().ok_or(OFFLINE)?)
+    })();
+    if result.is_err() {
+        *host.linked.lock().unwrap_or_else(|e| e.into_inner()) = Some(INVALID)
+    }
+}
+
+impl Device {
+    fn lock(&self) -> MutexGuard<'_, Option<LiveDevice>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(in crate::channels) fn report(&self) -> Value {
+        if std::env::var_os("EVA_LINKED_WHATSAPP").is_some() {
+            return Value::Null;
+        }
+        let lock = self.lock();
+        match lock.as_ref() {
+            Some(d) => {
+                json!({"state":d.phase,"id":d.revision,"number":d.config.number,"contacts":d.config.contacts})
+            }
+            None if Runtime::find().is_some() => json!({"state":"available"}),
+            None => json!({"state":"missing"}),
+        }
+    }
+
+    pub(in crate::channels) fn edit(&self, host: &Hub, input: &Value) -> Result<()> {
+        if std::env::var_os("EVA_LINKED_WHATSAPP").is_some() || input["confirm"] != true {
+            return Err(INVALID);
+        }
+        let action = input["action"].as_str().ok_or(INVALID)?;
+        let mut lock = self.lock();
+        let mut cfg = if action == "link_phone" {
+            if lock.is_some() || path(&host.st.db).exists() {
+                return Err(INVALID);
+            }
+            Config {
+                session: fresh(),
+                number: input["number"].as_str().ok_or(INVALID)?.into(),
+                contacts: vec![],
+            }
+        } else {
+            let d = lock
+                .as_ref()
+                .filter(|d| input["id"] == d.revision)
+                .ok_or(INVALID)?;
+            if action == "unlink_phone" {
+                match std::fs::remove_file(path(&host.st.db)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(NO_STORAGE),
+                    _ => {}
+                }
+                *lock = None;
+                *host.linked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Ok(());
+            }
+            if action != "phone_senders" || !path(&host.st.db).is_file() {
+                return Err(INVALID);
+            }
+            d.config.clone()
+        };
+        let key = input["scan"].as_str().unwrap_or_default();
+        if action == "link_phone" && !valid_id(key) {
+            return Err(INVALID);
+        }
+        cfg.contacts = serde_json::from_value(input["contacts"].clone()).map_err(|_| INVALID)?;
+        cfg.validate()?;
+        let runtime = Runtime::find().ok_or(OFFLINE)?;
+        if action == "phone_senders" {
+            save(&host.st.db, &cfg)?;
+        }
+        *lock = None;
+        drop(lock);
+        self.begin(host, cfg, key.to_owned(), runtime)
+    }
+    pub(in crate::channels) fn code(&self, input: &Value) -> Option<String> {
+        let lock = self.lock();
+        let d = lock.as_ref()?;
+        let scan = input["scan"].as_str()?;
+        if d.phase != "pairing"
+            || !valid_id(scan)
+            || !crate::ct_eq(scan.as_bytes(), d.scan.as_bytes())
+        {
+            return None;
+        }
+        d.qr.clone()
+    }
+    fn begin(
+        &self,
+        host: &Hub,
+        cfg: Config,
+        scan: String,
+        runtime: impl Start + 'static,
+    ) -> Result<()> {
+        let mut lock = self.lock();
+        let bridge = Arc::new(Bridge {
+            number: cfg.number.clone(),
+            allowed: cfg.contacts.iter().map(|c| c.number.clone()).collect(),
+            token: format!("{}{}", fresh(), fresh()),
+            port: std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map_err(|_| OFFLINE)?
+                .port(),
+        });
+        let peers = bridge.sessions();
+        let hub = Hub::new(host.st.clone(), bridge.clone(), 0);
+        let status = host.linked.clone();
+        let revision = fresh();
+        let id = revision.clone();
+        let sessions = peers.values().cloned().collect();
+        let pairing = !scan.is_empty();
+        let config = cfg.clone();
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(WAIT);
+        let task = tokio::spawn(async move {
+            let device = hub.st.db.whatsapp.clone();
+            let result = device
+                .drive(
+                    &id,
+                    &config,
+                    &runtime,
+                    hub,
+                    bridge,
+                    peers,
+                    status.clone(),
+                    pairing,
+                )
+                .await;
+            let mut lock = device.lock();
+            if let Some(d) = lock.as_mut().filter(|d| d.revision == id) {
+                d.active = None;
+                d.qr = None;
+                d.scan.clear();
+                d.phase = "stopped";
+                for s in &d.peers {
+                    s.close()
+                }
+                *status.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(result.err().unwrap_or(OFFLINE));
+            }
+        });
+        *lock = Some(LiveDevice {
+            config: cfg,
+            revision,
+            phase: if pairing { "pairing" } else { "starting" },
+            scan,
+            qr: None,
+            active: None,
+            task: Some(task),
+            peers: sessions,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive(
+        &self,
+        id: &str,
+        cfg: &Config,
+        runtime: &dyn Start,
+        hub: Hub,
+        bridge: Arc<Bridge>,
+        peers: BTreeMap<String, Arc<Session>>,
+        status: Status,
+        pairing: bool,
+    ) -> Result<()> {
+        let mut child = runtime.launch(cfg, &bridge)?;
+        let mut lines = BufReader::new(child.stdout.take().ok_or(OFFLINE)?).lines();
+        let timeout = tokio::time::sleep(Duration::from_secs(180));
+        tokio::pin!(timeout);
+        let mut connected = false;
+        let mut reader = Box::pin(poll(hub.clone(), bridge.clone(), peers, status.clone()));
+        loop {
+            tokio::select! {
+                _=&mut timeout,if !connected=>return Err("Pairing timed out. Remove the connection and try again."),
+                _=&mut reader,if connected=>return Err(OFFLINE),
+                line=lines.next_line()=>{
+                    let line=line.map_err(|_|OFFLINE)?.ok_or(OFFLINE)?;
+                    let Ok(event)=serde_json::from_str::<Value>(&line) else {continue};
+                    match event["event"].as_str(){
+                        Some("qr") if pairing&&!connected=>{
+                            let qr=event["qr"].as_str().filter(|s|!s.is_empty()&&s.len()<2048).ok_or(INVALID)?;
+                            let mut lock=self.lock();
+                            let d=lock.as_mut().filter(|d|d.revision==id).ok_or(INVALID)?;
+                            d.qr=Some(qr.into());
+                        }
+                        Some("connected")=>{
+                            let who=event["user"]["id"].as_str().and_then(|s|s.strip_suffix("@s.whatsapp.net")).and_then(|s|s.split(':').next());
+                            if who!=Some(cfg.number.as_str()){return Err("The phone does not match. Unlink it in WhatsApp and try again.")}
+                            let mut lock=self.lock();
+                            let d=lock.as_mut().filter(|d|d.revision==id).ok_or(INVALID)?;
+                            if pairing&&!connected{save(&hub.st.db,cfg)?;}
+                            d.qr=None;d.scan.clear();d.phase="paired";d.active=Some(bridge.clone());
+                            connected=true;
+                        }
+                        Some("error"|"qr")=>return Err(OFFLINE),
+                        _=>{}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A single, immutable selection. Never substitute new numbers for an old
+/// approval, even when the owner kept a contact's name.
+pub(crate) struct Delivery {
+    device: Device,
+    revision: String,
+    contacts: Vec<Contact>,
+}
+impl Device {
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.lock()
+            .as_ref()
+            .filter(|d| d.active.is_some())
+            .map(|d| d.config.contacts.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default()
+    }
+    pub(crate) fn select(&self, names: &[String]) -> Result<Delivery> {
+        let lock = self.lock();
+        let d = lock
+            .as_ref()
+            .filter(|d| d.active.is_some())
+            .ok_or(OFFLINE)?;
+        let contacts: Vec<_> = d
+            .config
+            .contacts
+            .iter()
+            .filter(|c| names.contains(&c.name))
+            .cloned()
+            .collect();
+        if contacts.is_empty() || contacts.len() != names.len() {
+            return Err("Choose each saved WhatsApp recipient by name once.");
+        }
+        Ok(Delivery {
+            device: self.clone(),
+            revision: d.revision.clone(),
+            contacts,
+        })
+    }
+}
+impl Delivery {
+    pub(crate) fn summary(&self) -> String {
+        self.contacts
+            .iter()
+            .map(|c| format!("{} (…{})", c.name, &c.number[c.number.len() - 4..]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    pub(crate) fn send(self, name: &str, bytes: &[u8], caption: Option<&str>) -> Result<String> {
+        let mut file = tempfile::Builder::new()
+            .suffix(".pdf")
+            .tempfile()
+            .map_err(|_| NO_STORAGE)?;
+        file.write_all(bytes).map_err(|_| NO_STORAGE)?;
+        let mut accepted = Vec::new();
+        for c in self.contacts {
+            let bridge = self
+                .device
+                .lock()
+                .as_ref()
+                .filter(|d| d.revision == self.revision)
+                .and_then(|d| d.active.clone());
+            let data = json!({"chatId":format!("{}@s.whatsapp.net",c.number),"mediaType":"document","filePath":file.path(),"fileName":name,"caption":caption});
+            let receipt = bridge.and_then(|b| b.request("send-media", Some(data)).ok());
+            if !receipt.is_some_and(|v| {
+                v["success"] == true && v["messageId"].as_str().is_some_and(|s| !s.is_empty())
+            }) {
+                return Err("Stopped. Delivery is uncertain or the sender list changed. Check WhatsApp before trying again. Do not retry automatically.");
+            }
+            accepted.push(c.name);
+        }
+        Ok(accepted.join(", "))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_delivery(bridge: Arc<Bridge>) {
+    let device = Device::default();
+    let config = Config {
+        number: bridge.number.clone(),
+        session: fresh(),
+        contacts: bridge
+            .allowed
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Contact {
+                name: format!("Peer{i}"),
+                number: n.clone(),
+            })
+            .collect(),
+    };
+    config.validate().unwrap();
+    *device.lock() = Some(LiveDevice {
+        config,
+        revision: fresh(),
+        phase: "paired",
+        scan: String::new(),
+        qr: None,
+        active: Some(bridge),
+        task: None,
+        peers: vec![],
+    });
+    assert!(device.select(&["Unknown".into()]).is_err());
+    assert!(device.select(&["Peer1".into(), "Peer1".into()]).is_err());
+    let saved = device.select(&device.names()).unwrap();
+    let again = device.select(&device.names()).unwrap();
+    assert_eq!(
+        saved.send("demo.pdf", b"%PDF-1.7", None).unwrap(),
+        "Peer0, Peer1"
+    );
+    device.lock().as_mut().unwrap().revision = fresh();
+    assert!(again.send("demo.pdf", b"%PDF-1.7", None).is_err());
+}

@@ -46,6 +46,8 @@ pub(crate) mod tasks;
 mod took_over;
 mod watching;
 mod which_browser;
+#[cfg(unix)]
+mod whatsapp;
 
 use crate::agent::eva_actions::{
     self, DelegateForgeParams, BACKUP_MODEL_HANDOFF_BLOCKED_NOTE,
@@ -2875,11 +2877,11 @@ impl Tool for SendFileTool {
     }
 
     fn description(&self) -> &str {
-        "Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a finished job in this chat (give run_id and the path from check_runs, and label any unverified result), a file in your workspace (give path), or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
+        "Use chat_only=true for an inline download without messaging anyone. For an explicit WhatsApp PDF request supply whatsapp with all requested saved recipient names in one call. Never substitute Telegram. Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a finished job in this chat (give run_id and the path from check_runs, and label any unverified result), a file in your workspace (give path), or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
     }
 
     fn parameters_schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
@@ -2891,13 +2893,23 @@ impl Tool for SendFileTool {
                     "type": "string",
                     "description": "Optional run id of a job you started (for example run-20261206-101500-abcd); its folder is where path is looked up."
                 },
+                "chat_only": {"type":"boolean","description":"Show only in this chat. Do not send through a messenger."},
                 "caption": {
                     "type": "string",
                     "description": "Optional short caption shown with the file (at most 200 characters)."
                 }
             },
             "required": ["path"]
-        })
+        });
+        #[cfg(unix)]
+        {
+            let names = self.whatsapp_names();
+            if !names.is_empty() {
+                schema["properties"]["whatsapp"] = json!({"type":"array","minItems":1,"uniqueItems":true,
+                    "items":{"type":"string","enum":names},"description":"For a PDF only. List saved recipients together for one owner approval. Do not retry a send."});
+            }
+        }
+        schema
     }
 
     fn kind(&self) -> ToolKind {
@@ -2916,7 +2928,7 @@ impl Tool for SendFileTool {
     }
 
     fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
-        let map = match require_object(&args, &["path", "run_id", "caption"]) {
+        let map = match require_object(&args, &["path", "run_id", "caption", "chat_only", "whatsapp"]) {
             Ok(m) => m,
             Err(msg) => return ToolOutput::err(msg),
         };
@@ -2951,6 +2963,17 @@ impl Tool for SendFileTool {
 
         // Resolve the target file either via an absolute path inside allowed artifact roots (no run_id)
         // or via job_files::check_sendable (run folder or chat workspace).
+        let chat_only = match map.get("chat_only") {
+            None => false,
+            Some(Value::Bool(v)) => *v,
+            _ => return ToolOutput::err("Use true or false for chat_only."),
+        };
+        let whatsapp = map.contains_key("whatsapp");
+        if whatsapp && (chat_only || !cfg!(unix)) {
+            return ToolOutput::err("Choose a linked WhatsApp device or chat delivery separately.");
+        }
+        #[cfg(unix)]
+        let mut pdf = None;
         let mut job = None;
         let mut unverified = false;
         let (real_path, file_name, file_bytes, is_photo, content_type, place, pre_validated) =
@@ -2965,6 +2988,8 @@ impl Tool for SendFileTool {
                 };
                 match std::fs::read(&valid.canonical_path) {
                     Ok(b) => {
+                        #[cfg(unix)]
+                        if whatsapp { pdf = Some(b.clone()); }
                         if crate::job_files::text_holds_secret(&b) {
                             return ToolOutput::err(
                                 "That file holds a secret, so nothing was sent.",
@@ -3015,6 +3040,8 @@ impl Tool for SendFileTool {
                         let place = file.place(&folder_name);
                         let is_photo = file.is_photo();
                         let content_type = file.content_type();
+                        #[cfg(unix)]
+                        if whatsapp { pdf = Some(file.data.clone()); }
                         if run_id.is_some() {
                             job = Some((base, folder_name, file.data));
                         }
@@ -3052,6 +3079,8 @@ impl Tool for SendFileTool {
                         };
                         match std::fs::read(&valid.canonical_path) {
                             Ok(b) => {
+                                #[cfg(unix)]
+                                if whatsapp { pdf = Some(b.clone()); }
                                 if crate::job_files::text_holds_secret(&b) {
                                     return ToolOutput::err(
                                         "That file holds a secret, so nothing was sent.",
@@ -3096,7 +3125,15 @@ impl Tool for SendFileTool {
             caption
         };
 
-        let Some((tg, chat_id)) = self.telegram() else {
+        #[cfg(unix)]
+        if whatsapp {
+            if unverified { return ToolOutput::err("Check the job output before sending it on WhatsApp."); }
+            let Some(bytes) = pdf.filter(|b| b.len() as u64 == file_bytes) else {
+                return ToolOutput::err("The file changed. Check it before sharing.");
+            };
+            return self.whatsapp_pdf(&args, &file_name, &place, bytes, caption.as_deref());
+        }
+        let Some((tg, chat_id)) = self.telegram().filter(|_| !chat_only) else {
             if let Some(valid) = web_validated() {
                 let delivered =
                     crate::artifacts_api::delivered_from_validated(&valid, caption.as_deref());
@@ -3118,6 +3155,7 @@ impl Tool for SendFileTool {
                     format!("Delivered {} in Web Chat", valid.file_name),
                 );
             }
+            if chat_only { return ToolOutput::err("That file could not be attached here. No external message was sent."); }
             return self.not_sent(
                 format!("Telegram is not set up on this server and {place} ({size}) is not in an allowed Web Chat artifact folder or file type, so the file was not sent."),
                 format!("Not sent: {file_name}"),
@@ -3762,7 +3800,7 @@ fn say_job_tools(words: &mut Words, policy: EvaToolPolicy) {
     }
     if policy.send_file {
         let start = if policy.check_runs { " " } else { "\n" };
-        words.about("send_file", &format!("{start}{SEND_FILE_INSTRUCTION} {RENDERED_IMAGE_DELIVERY_INSTRUCTION}"));
+        words.about("send_file", &format!("{start}{SEND_FILE_INSTRUCTION} {RENDERED_IMAGE_DELIVERY_INSTRUCTION} For ordinary downloads pass chat_only=true. Only send externally when asked. For WhatsApp use the whatsapp list of saved names in one PDF call, never Telegram instead. If the list is unavailable, explain how to open Settings → Messaging. For PDF creation, reuse an existing renderer first. Combine read-only tool and font checks into one request if needed. Render and verify related PDFs together. Do not rerun an approved step unless its inputs changed or it failed."));
         words.say_or("", "\nMessages to anyone else go through drafts and approval.");
     }
 }

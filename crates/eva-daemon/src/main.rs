@@ -1270,9 +1270,10 @@ async fn api_chat_dot_stream(
     db.direct_chat = routed.is_some() && desktop.is_none() && query.is_none()
         && headers.get("x-eva-agent").is_some_and(|s|s=="active")
         && local::plugin_desktop::same_computer(peer.map(|p|p.0.0),&headers);
-    db.hub_skills = !db.direct_chat && routed.is_some() && desktop.is_none() && query.is_none()
-        && db.reviewed_agent_revision.is_some() && db.files.is_empty() && !body.thread_id.is_empty()
+    db.hub_chat = !db.direct_chat && routed.is_some() && desktop.is_none() && query.is_none()
+        && db.reviewed_agent_revision.is_some() && !body.thread_id.is_empty()
         && work_access::chat_owner(&st, peer.clone(), &headers, true).await;
+    db.hub_skills = db.hub_chat && db.files.is_empty();
     db.hub_dream = db.hub_skills
         && agent_spaces::load(&st.db, &dot_id).ok().flatten().is_some_and(|p| p.options.hosted_dream);
     db.project_access = {

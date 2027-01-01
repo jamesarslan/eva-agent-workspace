@@ -330,6 +330,74 @@ function accountRow(account, status, editable, currentAccount, act, openProjects
   return entry;
 }
 
+function phoneForm(device, cancel, save) {
+  const edit = Boolean(device.id);
+  const number = el("input", { type: "tel", required: true, autocomplete: "off", placeholder: "+1 555 012 0000" });
+  const field = (title, input) => el("label", { class: "field" }, el("span", { text: title }), input);
+  const rows = box("body");
+  const add = button("Add person", () => append({}));
+  const update = () => {
+    add.disabled = rows.childElementCount >= 8;
+    for (const btn of rows.querySelectorAll("button")) btn.disabled = rows.childElementCount <= 1;
+  };
+  function append(c) {
+    if (rows.childElementCount >= 8) return;
+    const name = el("input", { required: true, autocomplete: "off", value: c.name || "", placeholder: "Family",
+      attrs: { maxlength: 24, pattern: "[A-Za-z][A-Za-z0-9_\\-]{0,23}", title: "Use a short name starting with a letter, without spaces." } });
+    const phone = el("input", { type: "tel", required: true, autocomplete: "off", value: c.number ? "+" + c.number : "" });
+    const row = box("fields", field("Name in chat", name), field("Allowed number", phone),
+      button("Remove person", () => { row.remove(); update(); }, "quiet"));
+    rows.append(row);
+    update();
+  }
+  for (const person of edit ? device.contacts : [{name:"Me"}]) append(person);
+  const agree = el("input", { type:"checkbox", required:true });
+  const error = box("status");
+  error.setAttribute("role","alert");
+  const form = el("form", { class:"msg-setup", autocomplete:"off", method:"post" },
+    box("bar", el("h3", { text: edit ? "Allowed people" : "Link WhatsApp" }), button("Cancel", cancel)),
+    edit ? hint("Saving restarts the linked connection. Only listed people can chat or receive approved PDFs.") :
+      box("fields", field("Eva’s dedicated WhatsApp number", number)),
+    hint("Include country codes. Each person has separate chats. The dashboard owner can see them. Models see names and message text."),
+    rows, box("bar", add), error,
+    el("label", { class:"msg-agree" }, agree, el("span", { text:"I control this dedicated number. These people can chat with Eva and use model credits." })),
+    box("bar", el("button", { class:"btn primary", type:"submit", text:edit ? "Save people" : "Show QR code" })));
+  const digits = s => s.replace(/[ ()-]/g,"").replace(/^\+/,"");
+  form.addEventListener("submit", e => {
+    e.preventDefault();
+    if (!form.reportValidity() || !agree.checked) return;
+    const contacts = [...rows.children].map(row => {
+      const [name, phone] = row.querySelectorAll("input");
+      return { name:name.value.trim(), number:digits(phone.value) };
+    });
+    const own = edit ? device.number : digits(number.value);
+    const numbers = [own, ...contacts.map(c => c.number)];
+    if (!numbers.every(n => /^[1-9]\d{6,14}$/.test(n)) || new Set(numbers).size !== numbers.length ||
+      new Set(contacts.map(c => c.name.toLowerCase())).size !== contacts.length) {
+      error.textContent = "Use different names and phone numbers with 7 to 15 digits, including country codes.";
+      return;
+    }
+    save(edit ? {action:"phone_senders",id:device.id,contacts,confirm:true} :
+      {action:"link_phone",number:own,contacts,confirm:true});
+  });
+  return form;
+}
+
+function drawCode(canvas, grid) {
+  if (!Array.isArray(grid) || grid.length < 21 || grid.length > 177 ||
+    !grid.every(row => typeof row === "string" && row.length === grid.length && /^[01]+$/.test(row))) return;
+  const scale = 5;
+  canvas.width = canvas.height = (grid.length + 8) * scale;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle = "#000";
+  grid.forEach((row,y) => [...row].forEach((v,x) => {
+    if (v === "1") ctx.fillRect((x+4)*scale,(y+4)*scale,scale,scale);
+  }));
+  canvas.hidden = false;
+}
+
 // Retain the actual form through routine Settings redraws. Nothing is copied
 // to application state. Leaving Messaging, signing out or changing owner
 // clears all fields and cancels outstanding reads.
@@ -350,6 +418,7 @@ export function messagingPanel(root, { preview, signedIn }) {
   notice.setAttribute("role", "status");
   const area = box("body");
   view.body.append(notice, area);
+  let scan = "";
   let active = false, writing = false, mode = "", snapshot = null, timer, pending;
   const connected = () => active && page.isConnected && revision === currentSessionRevision();
   const authenticated = () => signedIn && hasToken();
@@ -370,6 +439,7 @@ export function messagingPanel(root, { preview, signedIn }) {
     pending = null;
   }
   function stop() {
+    scan = "";
     active = writing = false;
     reset();
     wipe();
@@ -405,17 +475,24 @@ export function messagingPanel(root, { preview, signedIn }) {
     load();
   }
   function visible() {
-    if (document.hidden) clearTimeout(timer);
-    else if (connected() && !mode && !writing && (pairing(true) ||
+    if (document.hidden) {
+      clearTimeout(timer);
+      area.querySelector(".msg-qr")?.remove();
+    }
+    else if (connected() && !mode && !writing && (watchPhone() || pairing(true) ||
       items(snapshot?.accounts).some(a => a.state === "checking"))) load();
   }
   function pairing(includeExpired = false) {
     return editable() && telegramAllowed() && items(snapshot.accounts).some(a =>
       a.kind === "telegram" && ["pairing", "confirm"].includes(a.state) && (includeExpired || !expired(a)));
   }
+  function watchPhone() {
+    return ["pairing","starting"].includes(snapshot?.device?.state) ||
+      (snapshot?.device?.state === "paired" && !text(snapshot.linked_whatsapp).startsWith("Connected."));
+  }
   function schedule() {
     clearTimeout(timer);
-    if (!mode && !document.hidden && pairing()) timer = setTimeout(load, 3000);
+    if (!mode && !document.hidden && (watchPhone() || pairing())) timer = setTimeout(load, 3000);
     else if (!mode && !document.hidden && editable() &&
         items(snapshot?.accounts).some(a => a.kind === "whatsapp" && a.state === "checking")) {
       timer = setTimeout(load, 10000);
@@ -429,6 +506,15 @@ export function messagingPanel(root, { preview, signedIn }) {
     wipe();
     const exit = () => switchTo("");
     if (next === "practice") area.append(walkthrough(exit));
+    else if (next === "phone" && editable() && snapshot.device) {
+      area.append(phoneForm(snapshot.device, exit, body => {
+        if (body.action === "link_phone") {
+          scan = crypto.randomUUID().replaceAll("-","");
+          body.scan = scan;
+        }
+        change(body);
+      }));
+    }
     else if (next === "projects" && editable() && snapshot.accounts.includes(account)) {
       area.append(editProjects(account, items(snapshot.projects), change, exit));
     } else if (next === "existing" && existingAvailable()) {
@@ -463,7 +549,55 @@ export function messagingPanel(root, { preview, signedIn }) {
         el("a", { class: "link", href: "#/models", text: "Check model accounts" }));
     }
     if (!snapshot) return;
-    if (canRead && !sample && snapshot.linked_whatsapp) {
+    const device = snapshot.device;
+    if (editable() && device) {
+      const title = el("h3", { text:"WhatsApp · Linked device" });
+      const actions = box("bar", title);
+      const section = box("provider", actions);
+      if (device.state === "missing") {
+        section.append(hint("To pair by QR code, install the Hermes WhatsApp bridge on this computer first."),
+          el("a", {class:"link",text:"Bridge setup",href:"https://github.com/NousResearch/hermes-agent/tree/main/scripts/whatsapp-bridge",target:"_blank",rel:"noreferrer"}));
+      } else if (device.state === "available") {
+        actions.append(button("Link WhatsApp", () => switchTo("phone"), "primary"));
+        section.append(hint("Use a dedicated number. Choose who can chat, then scan a QR code with that phone."));
+      } else {
+        const pairing = device.state === "pairing";
+        const status = text(snapshot.linked_whatsapp);
+        const people = items(device.contacts).map(c => text(c.name) + " · …" + text(c.number).slice(-4));
+        section.append(el("strong", {text:"Eva · …" + text(device.number).slice(-4)}),
+          hint("Allowed people · " + people.join(", ")));
+        if (pairing) {
+          section.append(hint(scan ? "On Eva’s phone open WhatsApp → Linked devices → Link a device. Scan the code here. Keep this page private." :
+            "Pairing is in progress. Use the tab that started pairing or cancel and try again."));
+          if (scan) {
+            const canvas = el("canvas",{class:"msg-qr",hidden:true,attrs:{"aria-label":"Private WhatsApp pairing code"}});
+            const progress = hint("Waiting for a new code…");
+            section.append(canvas, progress);
+            request(endpoint,{headers:{"X-Eva-Agent":"active"},method:"POST",body:{action:"phone_code",scan},redirect:"error"}).then(data => {
+              if (connected() && canvas.isConnected && !document.hidden && snapshot?.device?.id === device.id) {
+                drawCode(canvas,data.grid);
+                progress.hidden = !canvas.hidden;
+              }
+            }).catch(() => { progress.textContent = "Checking the connection again…"; });
+          }
+        } else {
+          scan = "";
+          section.append(hint(status || "Checking the linked phone…"));
+          if (device.state === "paired") {
+            actions.append(button("Edit people", () => switchTo("phone")));
+            section.append(hint("Message /where from an allowed phone. In Eva chat, ask to send a PDF on WhatsApp using the names above. Review the recipients before sending."));
+          }
+        }
+        const controls = box("bar");
+        controls.append(button(pairing ? "Cancel pairing" : "Disconnect phone", () => {
+          controls.replaceChildren(hint("Stop replies and remove access in Eva? Also unlink this device on the phone."),
+            button("Keep", list),button("Stop and remove", () => change({action:"unlink_phone",id:device.id,confirm:true}),"danger"));
+          clearTimeout(timer);
+        }, "quiet"));
+        section.append(controls);
+      }
+      area.append(section);
+    } else if (canRead && !sample && snapshot.linked_whatsapp) {
       area.append(box("provider", el("h3", { text: "WhatsApp · Linked device" }),
         hint(text(snapshot.linked_whatsapp)), hint("Managed on this computer. Each sender has a separate chat. Refresh to check the connection.")));
     }
@@ -498,11 +632,11 @@ export function messagingPanel(root, { preview, signedIn }) {
     if (refresh) refresh.disabled = true;
     if (!snapshot) notice.textContent = "Checking connections…";
     try {
-      const data = await request(endpoint, { signal: read.signal, redirect: "error" });
+      const data = await request(endpoint, { headers:{"X-Eva-Agent":"active"}, signal: read.signal, redirect: "error" });
       if (!connected() || read.signal.aborted) return;
       if (!Array.isArray(data?.accounts) || (preview && data.preview !== true)) throw new Error();
       notice.textContent = "";
-      if (JSON.stringify(data) !== JSON.stringify(snapshot) || items(data.accounts).some(expired)) {
+      if (data.device?.state === "pairing" || JSON.stringify(data) !== JSON.stringify(snapshot) || items(data.accounts).some(expired)) {
         snapshot = data;
         list();
       }
@@ -529,7 +663,7 @@ export function messagingPanel(root, { preview, signedIn }) {
     for (const control of enabled) control.disabled = true;
     notice.textContent = "Saving…";
     try {
-      const data = await request(endpoint, { method: "POST", body, signal: write.signal, redirect: "error" });
+      const data = await request(endpoint, { headers:{"X-Eva-Agent":"active"}, method: "POST", body, signal: write.signal, redirect: "error" });
       if (!connected() || write.signal.aborted) return;
       if (data?.preview !== false || !Array.isArray(data.accounts)) throw new Error();
       snapshot = data;

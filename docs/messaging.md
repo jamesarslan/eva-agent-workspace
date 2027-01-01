@@ -65,6 +65,19 @@ With a shared bot, use `/chat` before each question. Send `/chat /help` for the 
 
 On a Unix host you can use a dedicated WhatsApp number with a separate [Hermes WhatsApp bridge](https://github.com/NousResearch/hermes-agent/tree/main/scripts/whatsapp-bridge). This is an optional third-party linked device. It uses a QR code and needs no public webhook. Eva does not install the bridge or read the phone’s session files.
 
+### Pair in Settings
+
+Install the upstream bridge with its dependencies in the usual Hermes checkout under ~/.hermes/hermes-agent/scripts/whatsapp-bridge or in ~/.local/share/eva-whatsapp/bridge. The host needs Node and a bridge version with JSON pairing events and authenticated local requests. Leave EVA_LINKED_WHATSAPP unset. Use the local desktop or the signed-in [hosted Chat owner](hosting.md).
+
+1. Open **Settings → Messaging → Link WhatsApp**. Enter the dedicated number and one to eight people with country codes. Give each a different short name.
+2. Select **Show QR code**. On the dedicated phone open **Linked devices → Link a device**. Scan the private code in the original tab. If you linked a different phone, unlink it there before retrying.
+3. Send /where from an allowed number. Use **Edit people** or run **eva messaging senders** in a terminal on the host. Saving restarts the connection. Each person has a separate chat. The dashboard owner can see these chats. Models see their text.
+4. In an Eva Native chat with file delivery, ask to send an existing PDF over WhatsApp. Name everyone in one request. Review the file, caption and people on one approval card. A provider receipt means accepted for sending. It does not confirm delivery. If interrupted, check the phone before trying again.
+
+To stop, choose **Disconnect phone** and unlink the device on the phone. The bridge keeps its own session directory.
+
+### Use an independently managed bridge for text only
+
 1. Use a separate, private session folder. Run the bridge’s pairing command with `--pair-only --mode bot --session` followed by that folder. Scan the code from **Linked devices** on the dedicated phone. Keep the QR code, session folder and credentials private.
 2. Run the same bridge with `--mode bot --session` and that folder, plus `--port` and an unused loopback port above 1023. Set `WHATSAPP_GROUP_POLICY=disabled`, `WHATSAPP_DM_POLICY=allowlist` and `WHATSAPP_ALLOWED_USERS` to a comma-separated list of sender numbers. Generate a fresh random `HERMES_WHATSAPP_BRIDGE_TOKEN` of at least 32 characters. Keep it in a private service configuration. Use a version that supports authenticated health, message and send requests with an authentication proof. Only Eva should poll this session.
 3. Save a private JSON file outside projects and shared backups. Set permissions to `0600`. Use the same port and token, the dedicated number and one to eight distinct senders. Use digits with country codes, without plus signs. Replace all examples.

@@ -1,6 +1,7 @@
-//! Optional, operator-managed WhatsApp linked device. The external bridge
+//! Optional WhatsApp linked device. The external bridge
 //! owns pairing. No provider session material or public callback enters Eva.
 use super::*;
+pub(crate) mod device;
 use ring::hmac;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -172,7 +173,7 @@ impl Clients for Bridge {
 type Status = Arc<Mutex<Option<&'static str>>>;
 
 pub(super) fn start(host: &Hub) {
-    let Some(path) = std::env::var_os("EVA_LINKED_WHATSAPP") else {
+    let Some(path) = std::env::var_os("EVA_LINKED_WHATSAPP") else { device::restore(host);
         return;
     };
     let status = host.linked.clone();
@@ -272,7 +273,15 @@ mod tests {
             item["messageId"] = json!(field);
             events.push(item);
         }
+        let pdf = Arc::new(Mutex::new(Vec::new()));
+        let received = pdf.clone();
         let app=Router::new()
+            .route("/send-media",post(move |Json(v):Json<Value>|async move{
+                assert_eq!(v["mediaType"], "document");
+                assert_eq!(std::fs::read(v["filePath"].as_str().unwrap()).unwrap(), b"%PDF-1.7");
+                received.lock().unwrap().push(v["chatId"].as_str().unwrap().to_string());
+                Json(json!({"success":true,"messageId":"accepted"}))
+            }))
             .route("/auth-proof",get(|h:HeaderMap|async move{
                 assert!(h.get("authorization").is_none());
                 let key=hmac::Key::new(hmac::HMAC_SHA256,&[b'x';32]);
@@ -332,6 +341,8 @@ mod tests {
             replies,
             ["15550120001@s.whatsapp.net", "15550120002@s.whatsapp.net"]
         );
+        tokio::task::spawn_blocking(move || device::check_delivery(bridge)).await.unwrap();
+        assert_eq!(*pdf.lock().unwrap(), replies);
         server.abort();
     }
 }

@@ -289,3 +289,29 @@ fn a_project_change_pins_the_old_access_and_a_disconnect_needs_consent() {
         json!({"action":"disconnect","id":ID})
     );
 }
+
+#[test]
+fn linked_phone_edits_use_current_revision_and_hide_numbers() {
+    let mut old = none();
+    old["device"] =
+        json!({"state":"paired","id":ID,"contacts":[{"name":"Home","number":"15550120000"}]});
+    let report: Report = serde_json::from_value(old.clone()).unwrap();
+    assert!(!report.summary(true).contains("15550120000"));
+    let mut saved = old.clone();
+    saved["device"]["contacts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Other","number":"15550120001"}));
+    let api = Fake::new(vec![old, saved]);
+    let mut user = User::with(&[
+        (false, "add"),
+        (false, "Other"),
+        (true, "+15550120001"),
+        (false, "yes"),
+    ]);
+    execute(&api, &mut user, Action::Senders, true, false).unwrap();
+    let writes = api.writes.borrow();
+    assert_eq!(writes[0]["id"], ID);
+    assert_eq!(writes[0]["contacts"].as_array().unwrap().len(), 2);
+    assert!(!user.lines.join(" ").contains("1555012"));
+}

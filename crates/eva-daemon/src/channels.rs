@@ -9,7 +9,7 @@ mod transport;
 pub(crate) use text::text_turn;
 mod whatsapp;
 #[cfg(unix)]
-mod linked;
+pub(crate) mod linked;
 
 #[cfg(test)]
 mod tests;
