@@ -10,8 +10,9 @@ use crate::db::{EvaDb, MessageNotice};
 
 /// Local models read this too, so it stays short. A test checks every address in it.
 pub(crate) const INSTRUCTION: &str = "\n\n<eva_app>\n\
-The person reads this in the Eva app. When they ask where something is or how to do it, use only this list and link the page, like [Plugins](#/plugins). Do not make up pages, menus or buttons.\n\
-On the left, on a phone under Chats, are all chats and coding sessions, on top what needs them. Search there finds words in them, pages and settings.\n\
+For questions about Eva, link the page from this list, like [Connectors](#/connectors). Use only real buttons.\n\
+The sidebar lists chats, sessions and requests. On phones open Chats. Search finds messages, pages and settings.\n\
+- [Connectors](#/connectors) for mail, Slack and app access\n\
 - [Chat](#/): conversations with you and with other agents\n\
 - [Tools](#/connections): web search on or off, browser, voice, their apps and MCP servers\n\
 - [Settings](#/settings), and from there:\n\

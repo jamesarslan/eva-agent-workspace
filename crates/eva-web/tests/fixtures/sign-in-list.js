@@ -125,10 +125,16 @@
           elsewhere: "Open this page in a browser on the computer where Eva runs. From another computer, first run there: ssh -L 1455:127.0.0.1:1455 and the name of Eva's computer.",
         });
       }
-      cgWaiting = { id: "wait-ok", done: true };
+      cgWaiting = { id: "wait-ok", done: cgNext !== "paste" };
       return Response.json({
-        id: "wait-ok", open: "https://auth.openai.com/oauth/authorize?demo=1", port: 1455, minutes: 10, elsewhere: null,
+        id: "wait-ok", open: "https://auth.openai.com/oauth/authorize?demo=1", port: 1455, minutes: 10,
+        paste_return: true, elsewhere: cgNext === "paste" ? "Remote" : null,
       });
+    }
+    if (path === "/api/local/chatgpt/sign-in/wait-ok/return" && opts.method === "POST") {
+      check(JSON.parse(opts.body).link === "http://127.0.0.1:1455/auth/callback?code=example", "wrong address submitted");
+      cgWaiting.done = true;
+      return Response.json({ waiting: true });
     }
     if (path.startsWith("/api/local/chatgpt/sign-in/") && opts.method === "DELETE") {
       cgDeletes.push(path.slice("/api/local/chatgpt/sign-in/".length));
@@ -551,13 +557,21 @@
     dialog().close();
     await wait(() => !dialog() && cgDeletes.includes("wait-ssh"), "closing sheet did not stop and DELETE pending sign-in");
 
-    cgNext = "ok";
+    cgNext = "paste";
     at("chatgpt").click();
     await wait(() => dialog() && button("Sign in with your browser"), "ChatGPT sheet did not reopen");
     button("Sign in with your browser").click();
     await wait(() => dialog()?.querySelector('a[href="https://auth.openai.com/oauth/authorize?demo=1"]'), "OpenAI sign-in link missing");
     const authLink = dialog().querySelector('a[href="https://auth.openai.com/oauth/authorize?demo=1"]');
     check(authLink.target === "_blank" && authLink.rel === "noopener noreferrer", "OpenAI link missing safe target/rel");
+    const pasted = dialog().querySelector("#chatgpt-return");
+    check(pasted?.type === "password" && !dialog().innerText.includes("/oauth/authorize"), "private return box missing");
+    for (const address of ["https://example.com/", "http://127.0.0.1:1455/auth/callback?code=example"]) {
+      pasted.value = address;
+      pasted.dispatchEvent(new Event("input", { bubbles: true }));
+      button("Finish sign-in").click();
+      check(!pasted.value && !dialog().innerText.includes(address), "address left on screen");
+    }
     await wait(() => dialog()?.querySelector("#sign-in-model"), "ChatGPT model picker did not appear after sign-in");
     check(dialog().innerText.includes("Using ChatGPT plan"), "missing Using ChatGPT plan sentence");
     check(dialog().innerText.includes("counts towards your plan"), "missing OpenAI welcome sentence");

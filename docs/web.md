@@ -2,6 +2,8 @@
 
 Eva serves one web interface. Opening `/` takes you to `/app/`. Bookmarks such as `/#/work` open the same view at `/app/#/work`. Older chat links select the requested assistant and thread when available. The old Inbox opens Chat and the connection page opens Settings. If you last used the retired dashboard, you may need to sign in once.
 
+Open **Settings → Connections & Phone → Open connectors** or **+ → Connectors** in chat to [connect mail and Slack](plugins.md#add-mail-and-slack-accounts). Bookmark `/app/#/connectors` to return directly. For model accounts, see [signing in from another device](agent-sign-ins.md#finish-sign-in-from-another-device).
+
 **Tools** shows what works at once and what needs one more step, and leads to apps, skills and packs. To create a specialist, search for **Agents**, or say it in a chat. In Chat, **Overview** opens a second pane with the selected agent's screen, project files, terminal and a review of recorded actions. See [Agent workspaces](agent-workspaces.md) for permissions and limitations.
 
 ![Sample agent workspace in Chat](images/chat-dark.png)

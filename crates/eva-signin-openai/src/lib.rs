@@ -21,7 +21,7 @@ pub use accounts::{ready, Account, Accounts, SignedOut};
 pub use files::{Files, Folder, Held};
 pub use models::PlanModel;
 pub use place::Place;
-pub use sign_in::{Signed, Waiting};
+pub use sign_in::{ReturnLink, Signed, Waiting};
 pub use trouble::Trouble;
 pub use web::{Clock, Said, SystemClock, Web, Wire};
 

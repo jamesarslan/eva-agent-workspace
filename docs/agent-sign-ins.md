@@ -61,6 +61,26 @@ Eva Native can also use your ChatGPT plan without Codex and without a running `e
 - **Your plan pays:** Chat, Work, routines and helpers count towards your plan. See and limit usage at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage). When a limit is reached, Eva says so and never switches silently to a paid API key.
 - **Permissions and limits:** if you said no to using the plan, `eva chatgpt sign-in --turn-on --account <NAME>` (or `/login chatgpt`) asks again. OpenAI decides which plans, workspaces and countries can use this sign-in. Each computer signs in for itself.
 
+## Finish sign-in from another device
+
+Open Eva over HTTPS and choose **Models**. Keep the sign-in dialog open on
+the device you are using. The account will be available on the computer
+running Eva.
+
+- **ChatGPT** — choose **Continue with ChatGPT**. If the last tab cannot reach
+  `127.0.0.1`, copy the complete address from that tab. In Eva, paste it into
+  **Return address** and choose **Finish sign-in**. Expand **Signing in from
+  another device?** if needed. Eva checks the pending sign-in and sends the
+  code to OpenAI. It never visits the pasted address.
+- **Claude Code** — for a separate profile on a supported host, open the
+  sign-in link on this device. Paste the one-time code from the provider into
+  the dialog and choose **Submit code**. The running Claude Code program
+  handles the code. A profile that uses the host's existing sign-in still
+  uses the vendor's terminal login.
+
+Only use the tab you just opened. Keep codes and addresses out of chat
+and support tickets. After cancelling or timing out, start a new sign-in.
+
 ## Over SSH
 
 No browser opens over SSH, or on Linux without a desktop.

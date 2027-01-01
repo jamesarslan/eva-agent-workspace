@@ -1640,6 +1640,7 @@ const PALETTE_ITEMS = [
   { id: "view-agents", group: "Page", label: "Agents", hint: "Skills, screens and workspaces", href: "#/agents", keywords: "profile personality permissions instructions agents full access archived" },
   { id: "view-usage", group: "Page", label: "Usage", hint: "Messages, tokens and skills", href: "#/usage", keywords: "activity history model usage charts" },
   { id: "view-connections", group: "Page", label: "Tools", hint: "Web search, browser, voice and your apps", href: "#/connections", keywords: "connections accounts login sign in mcp internet duckduckgo" },
+  { id: "view-connectors", group: "Page", label: "Connectors", hint: "Mail, Slack and other apps", href: "#/connectors", keywords: "gmail icloud outlook imap accounts plugins access google microsoft apple" },
   { id: "view-market", group: "Page", label: "Skills", hint: "Skills, plugins and hubs", href: "#/market", keywords: "market store marketplace undo" },
   { id: "view-library", group: "Page", label: "Library", hint: "Find chat messages and reuse answers", href: "#/library", keywords: "history search past agent skill" },
   { id: "view-first-steps", group: "Page", label: "First steps", hint: "Setup guide", href: "#/first-steps", keywords: "onboarding start setup" },
@@ -3629,8 +3630,10 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     updatePageChrome("Usage", "Usage");
     renderUsage(host, { params:state.route.params });
   } else if (name === "connections") {
-    updatePageChrome("Tools", "Tools");
+    const connectors = params.section === "connectors";
+    updatePageChrome(connectors ? "Connectors" : "Tools", "Tools");
     renderConnections(host, {
+      connectors,
       openPlugin: openPluginSettings,
       openMcp: () => openPluginSettings(""),
       canConnect: healthHasFeature("plugin_connect"),
@@ -12297,6 +12300,10 @@ function handleRouteChange({ moveFocus = true } = {}) {
     for (const draft of Object.values(state.pluginFormDrafts)) draft.secrets = {};
   }
   if (state.route.name === "plugins" && state.route.params.tab === "kits") state.pluginsTab = "kits";
+  else if (state.route.name === "plugins" && (state.route.params.app || previous.name === "connections")) {
+    state.pluginsTab = "plugins";
+    if (!state.route.params.from) state.pluginsSearch = "";
+  }
   if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
   if (state.route.name !== "settings") stopPhonePairTimers();
   if (previous.name === "chat" && state.route.name !== "chat" && state.route.name !== "work") void refreshLastChange(null);

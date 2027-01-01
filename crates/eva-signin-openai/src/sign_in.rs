@@ -28,6 +28,37 @@ pub struct Waiting {
     known: Option<(String, Record)>,
 }
 
+/// One return from an owner's browser on another device. Only the original
+/// Waiting instance holds the verifier and can exchange the answer.
+pub struct ReturnLink {
+    back: String,
+    state: String,
+    issuer: String,
+    client: Option<String>,
+    send: Option<std::sync::mpsc::SyncSender<Page>>,
+}
+
+impl ReturnLink {
+    /// A bad paste can be corrected without losing the pending sign-in.
+    pub fn submit(&mut self, link: &str) -> bool {
+        let Some(page) = Page::pasted(link, &self.back) else { return false };
+        if page.get("state") != Some(self.state.as_str())
+            || page.get("iss").is_some_and(|iss| iss != self.issuer)
+            || page.get("code").is_none_or(|code| code.trim().is_empty())
+            || page.get("error").is_some()
+            || ["access_token", "refresh_token", "id_token"].iter().any(|key| page.get(key).is_some())
+        {
+            return false;
+        }
+        match (self.client.as_deref(), page.get("client_id")) {
+            (Some(known), given) if given.is_none_or(|id| id == known) => {}
+            (None, Some(id)) if !id.trim().is_empty() && id != NEW => {}
+            _ => return false,
+        }
+        self.send.take().is_some_and(|sender| sender.try_send(page).is_ok())
+    }
+}
+
 /// A finished sign-in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
@@ -62,6 +93,17 @@ impl Accounts {
 }
 
 impl Waiting {
+    /// Allow a single pasted return alongside the usual local browser callback.
+    pub fn return_link(&mut self) -> ReturnLink {
+        ReturnLink {
+            back: self.back.clone(),
+            state: self.state.clone(),
+            issuer: self.accounts.place.issuer.clone(),
+            client: self.known.as_ref().map(|(_, record)| record.client_id.clone()),
+            send: Some(self.door.manual()),
+        }
+    }
+
     /// The page for the person's browser. It holds no token.
     pub fn address(&self) -> &str {
         &self.address
@@ -75,12 +117,15 @@ impl Waiting {
     /// Waits for the person, checks who it was and saves the account.
     pub fn finish(self, longest: Duration, stop: &AtomicBool) -> Result<Signed, Trouble> {
         let mut page = self.door.wait(&self.state, longest, stop)?;
-        let signed = self.signed(&page);
+        let signed = self.signed(&page, stop);
         page.answer(signed.as_ref().map(|_| ()));
         signed
     }
 
-    fn signed(&self, page: &Page) -> Result<Signed, Trouble> {
+    fn signed(&self, page: &Page, stop: &AtomicBool) -> Result<Signed, Trouble> {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Trouble::Stopped);
+        }
         let place = &self.accounts.place;
         if page.get("iss").is_some_and(|issuer| issuer != place.issuer) {
             return Err(Trouble::NotProven("the answer in the browser does not come from OpenAI"));
@@ -120,6 +165,9 @@ impl Waiting {
         }
         let id = id_of(&place.issuer, &client);
         let _held = self.accounts.hold(&id)?;
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Trouble::Stopped);
+        }
         // As it is now: somebody may have signed out while the browser was open.
         let before = self.accounts.current(&id).ok();
         if before.as_ref().is_some_and(|record| !record.is(&person)) {

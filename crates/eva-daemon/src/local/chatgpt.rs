@@ -1,8 +1,8 @@
 //! Eva's own sign-in to ChatGPT for the page and the terminal: the accounts, signing in and out,
 //! and the models of the plan. No answer here holds a token.
 //!
-//! The browser that signs in must run on this computer, because OpenAI sends it back to an address
-//! of this computer. A page on another computer is told how it gets there.
+//! A remote browser can return its one-time address through the owner's open sign-in.
+//! The address is parsed in memory, never requested, saved, logged or echoed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -26,6 +26,7 @@ struct Waits {
     id: String,
     actor: String,
     stop: Arc<AtomicBool>,
+    manual: Option<eva_signin_openai::ReturnLink>,
     result: Option<Value>,
 }
 
@@ -51,6 +52,8 @@ pub(super) fn routes() -> Router<LocalState> {
         .route("/api/local/chatgpt/sign-in/{id}", get(look).delete(stop))
         .route("/api/local/chatgpt/sign-out", post(sign_out))
         .layer(axum::extract::DefaultBodyLimit::max(1024))
+        .route("/api/local/chatgpt/sign-in/{id}/return", post(complete)
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)))
         .layer(Extension(Now::default()))
 }
 
@@ -140,10 +143,11 @@ async fn start(
     answer(state, headers, move |db, actor| {
         let dir = db.data_dir();
         let account = what.account.as_deref().map(own_id).transpose()?;
-        let waiting = plan::accounts(&dir).begin(account, what.turn_on).map_err(said)?;
+        let mut waiting = plan::accounts(&dir).begin(account, what.turn_on).map_err(said)?;
         let (open, port) = (waiting.address().to_string(), waiting.port());
         let (id, end) = (uuid::Uuid::new_v4().simple().to_string(), Arc::new(AtomicBool::new(false)));
-        now.set(Some(Waits { id: id.clone(), actor: actor.into(), stop: Arc::clone(&end), result: None }));
+        let manual = Some(waiting.return_link());
+        now.set(Some(Waits { id: id.clone(), actor: actor.into(), stop: Arc::clone(&end), manual, result: None }));
         let (db, actor, mine) = (db.clone(), actor.to_string(), id.clone());
         std::thread::spawn(move || {
             let result = match waiting.finish(LONGEST, &end) {
@@ -157,9 +161,41 @@ async fn start(
                 }
                 Err(trouble) => json!({"ok": false, "problem": trouble.to_string()}),
             };
-            now.with(&mine, &actor, |waits| waits.result = Some(result));
+            now.with(&mine, &actor, |waits| {
+                waits.manual = None;
+                waits.result = Some(result);
+            });
         });
-        Ok(json!({"id": id, "open": open, "port": port, "minutes": LONGEST.as_secs() / 60, "elsewhere": (!here).then(|| elsewhere(port))}))
+        Ok(json!({"id": id, "open": open, "port": port, "minutes": LONGEST.as_secs() / 60, "paste_return": true, "elsewhere": (!here).then(|| elsewhere(port))}))
+    }).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserReturn {
+    link: String,
+}
+
+async fn complete(
+    State(state): State<LocalState>, headers: HeaderMap, Extension(now): Extension<Now>, AxumPath(id): AxumPath<String>,
+    data: Result<Json<BrowserReturn>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    // Never return a decoder error containing a pasted value.
+    answer(state, headers, move |_, actor| {
+        let invalid = || LocalError::BadRequest("That address does not match this sign-in. Copy the full return address from the latest tab.".into());
+        let Json(input) = data.map_err(|_| invalid())?;
+        let accepted = now.with(&id, actor, |w| {
+            if w.manual.as_mut().is_some_and(|link| link.submit(&input.link)) {
+                w.manual = None;
+                true
+            } else {
+                false
+            }
+        });
+        if accepted != Some(true) {
+            return Err(invalid());
+        }
+        Ok(json!({"waiting": true}))
     }).await
 }
 
@@ -181,8 +217,11 @@ async fn look(State(state): State<LocalState>, headers: HeaderMap, Extension(now
 
 async fn stop(State(state): State<LocalState>, headers: HeaderMap, Extension(now): Extension<Now>, AxumPath(id): AxumPath<String>) -> Response {
     answer(state, headers, move |_, actor| {
-        if now.with(&id, actor, |_| ()).is_some() {
-            now.set(None);
+        let mut active = now.0.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|w| w.id == id && w.actor == actor) {
+            if let Some(old) = active.take() {
+                old.stop.store(true, Ordering::Release);
+            }
         }
         Ok(json!({"ok": true}))
     }).await

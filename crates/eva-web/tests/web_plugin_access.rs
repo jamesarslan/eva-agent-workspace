@@ -39,6 +39,11 @@ fn tools_adds_only_visible_eligible_native_connections_after_a_press() {
 }
 
 #[test]
+fn settings_tools_and_chat_open_the_same_connectors() {
+    check_plugins(include_str!("fixtures/connectors.js"), PreviewScenario::Default);
+}
+
+#[test]
 fn accounts_explain_registration_and_check_only_after_selection() {
     check_plugins(include_str!("fixtures/account-hub.js"), PreviewScenario::NothingSetUp);
 }

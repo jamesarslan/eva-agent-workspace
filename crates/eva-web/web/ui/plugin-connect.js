@@ -1,7 +1,7 @@
 // One box that connects any app or tool server: paste a link, a command or JSON, or type a name.
 // Eva reads the text on the server, shows what it understood and starts nothing before Connect.
 import { el, announce } from "./dom.js";
-import { request } from "./api.js";
+import { currentSessionRevision, request } from "./api.js";
 import { action, chip, failure, field, link, loading, note, row, sheet, stack, sub } from "./studio.js";
 import { appRules, count, inShort, letItLook, toolCount } from "./app-rules.js";
 import { chooseWho, saveWho } from "./app-who.js";
@@ -26,19 +26,79 @@ function whatItDoes(server) {
 
 const here = () => !elsewhere && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 
+// Eva registers a fresh loopback address and state for each app sign-in. Never visit a pasted
+// address. Send only the fields that the waiting listener checks, to its original address.
+function appReturn(open) {
+  if (!window.isSecureContext) return null;
+  const page = new URL(open);
+  const one = (params, name) => params.getAll(name).length === 1 ? params.get(name) : "";
+  const back = one(page.searchParams, "redirect_uri");
+  const state = one(page.searchParams, "state");
+  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{3,4})\/callback$/.exec(back)?.[1];
+  if (page.protocol !== "https:" || !port || +port < 1024 || +port > 65535 || !state) return null;
+  return raw => {
+    if (raw.length > 4096 || !raw.startsWith(back + "?") || /[^!-~]|[#\\]|%(?![\da-f]{2})/i.test(raw)) return "";
+    const reply = new URLSearchParams(raw.slice(back.length));
+    const code = one(reply, "code");
+    const issuer = one(reply, "iss");
+    if (!/^[!-~]+$/.test(code) || one(reply, "state") !== state || reply.has("error") ||
+        (reply.has("iss") && !issuer)) return "";
+    const query = new URLSearchParams({ code, state });
+    if (issuer) query.set("iss", issuer);
+    const url = back + "?" + query;
+    return url.length <= 4096 ? url : "";
+  };
+}
+
+function returnField(check, signal, status) {
+  const input = el("input", { class: "studio-input", type: "password", autocomplete: "off",
+    attrs: { spellcheck: "false", autocapitalize: "none", autocorrect: "off" } });
+  const clear = () => { input.value = ""; };
+  window.addEventListener("hashchange", clear, { signal });
+  window.addEventListener("pagehide", clear, { signal });
+  signal.addEventListener("abort", clear);
+  const submit = action("Finish sign-in", async () => {
+    if (submit.disabled || signal.aborted || !input.isConnected) return;
+    const url = check(input.value);
+    clear();
+    if (!url) {
+      status.replaceChildren(note("Copy the full return address from this sign-in and try again.", "error"));
+      return input.focus();
+    }
+    submit.disabled = input.disabled = true;
+    status.replaceChildren(loading("Checking the sign-in…"));
+    try {
+      // Only the normal status check below can confirm that the app accepted the sign-in.
+      const result = await request("/api/local/oauth/relay-callback", { method: "POST", redirect: "error", signal, body: { url } });
+      if (!result?.ok || result.status !== 303) throw Error();
+    } catch {
+      if (signal.aborted) return;
+      status.replaceChildren(note("Eva could not deliver the link. Try again or start a new sign-in.", "error"));
+      submit.disabled = input.disabled = false;
+    }
+  });
+  return el("details", { class: "connect-how", open: !here() },
+    el("summary", { text: "Signing in from another computer?" }),
+    stack(sub("If the page at 127.0.0.1 won’t open after you approve, copy the full address from that tab and paste it here."),
+      field("Return address", input), row(submit)));
+}
+
 // A sign-in in the browser. The person presses a normal link, so no browser blocks the page.
 // A failure stays here with its reason and a new start. `stopped` hears of a cancel, and of a
 // sign-in that could not begin at all.
 export function signInBox(what, { done, stopped }) {
   const box = stack();
-  let id = "", turn = 0;
+  const revision = currentSessionRevision();
+  let id = "", turn = 0, attempt;
   const drop = made => { if (made) request("/api/local/plugins/sign-in/" + made, { method: "DELETE" }).catch(() => {}); };
   const cancel = () => {
     turn += 1;
+    attempt?.abort();
     drop(id);
     stopped("");
   };
   function ended(problem) {
+    attempt?.abort();
     const again = action("Start again", run, "primary");
     box.replaceChildren(note(problem, "error"), row(again, action("Cancel", cancel, "quiet")));
     announce(problem);
@@ -46,6 +106,7 @@ export function signInBox(what, { done, stopped }) {
   }
   async function run() {
     const mine = ++turn;
+    attempt?.abort();
     drop(id);
     id = "";
     box.replaceChildren(loading("Preparing the sign-in…"));
@@ -54,16 +115,25 @@ export function signInBox(what, { done, stopped }) {
     catch (e) { return mine === turn && stopped(failure(e)); }
     if (mine !== turn) return drop(made.id);
     id = made.id;
+    const check = appReturn(made.open);
+    const expires = Date.now() + 600_000;
+    attempt = new AbortController();
+    const active = () => revision === currentSessionRevision() && Date.now() < expires;
+    const status = stack(loading("Waiting for you to sign in…"));
     const link = el("a", { class: "studio-action primary", href: made.open, target: "_blank", rel: "noopener noreferrer", text: "Open the sign-in page" });
     box.replaceChildren(
-      sub("You sign in at " + made.site + ". Eva does not see your password. " + (here() ? "Come back here afterwards." : "Open the page on the computer running Eva, because the answer goes to that computer.")),
-      row(link, action("Cancel", cancel, "quiet")), loading("Waiting for you to sign in…"),
-      row(sub("This page is good for about ten minutes."), action("Start again", run, "quiet")));
+      sub("You sign in at " + made.site + ". Eva does not see your password. Come back here afterwards."),
+      row(link, action("Cancel", cancel, "quiet")));
+    if (check) box.append(returnField(raw => active() && check(raw), attempt.signal, status));
+    else if (!here()) box.append(sub(window.isSecureContext ? "Open this link on Eva’s computer." :
+      "Open Eva over HTTPS to sign in remotely, or use the browser on Eva’s computer."));
+    box.append(status, row(sub("This page is good for about ten minutes."), action("Start again", run, "quiet")));
     announce("Open the sign-in page.");
     link.focus();
     for (let missed = 0; mine === turn;) {
       await new Promise(next => setTimeout(next, 1500));
       if (mine !== turn) return;
+      if (!active()) return ended("Eva stopped waiting for this sign-in. Start again.");
       let now;
       try {
         now = await request("/api/local/plugins/sign-in/" + id);
@@ -75,6 +145,7 @@ export function signInBox(what, { done, stopped }) {
       }
       if (mine !== turn || !now.result) continue;
       turn += 1;
+      attempt.abort();
       return now.result.ok ? done(now.result) : ended(now.result.problem);
     }
   }

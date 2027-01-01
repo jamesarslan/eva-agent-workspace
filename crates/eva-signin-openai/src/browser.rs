@@ -20,11 +20,12 @@ const MOST: usize = 16;
 pub(crate) struct Door {
     listener: TcpListener,
     port: u16,
+    manual: Option<mpsc::Receiver<Page>>,
 }
 
 /// What the browser brought, and the browser, which still waits for a page.
 pub(crate) struct Page {
-    browser: TcpStream,
+    browser: Option<TcpStream>,
     fields: BTreeMap<String, String>,
 }
 
@@ -32,13 +33,19 @@ impl Door {
     pub(crate) fn open() -> Result<Self, Trouble> {
         let opened = TcpListener::bind(("127.0.0.1", 0)).and_then(|listener| {
             listener.set_nonblocking(true)?;
-            Ok(Self { port: listener.local_addr()?.port(), listener })
+            Ok(Self { port: listener.local_addr()?.port(), listener, manual: None })
         });
         opened.map_err(|error| Trouble::Computer(format!("Eva could not open a port on this computer for the browser: {error}.")))
     }
 
     pub(crate) fn port(&self) -> u16 {
         self.port
+    }
+
+    pub(crate) fn manual(&mut self) -> mpsc::SyncSender<Page> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.manual = Some(receive);
+        send
     }
 
     /// The answer that belongs to `state`. Any other one changes nothing.
@@ -52,6 +59,11 @@ impl Door {
             }
             if Instant::now() >= end {
                 return Err(Trouble::TooLate);
+            }
+            if let Some(page) = self.manual.as_ref().and_then(|inbox| inbox.try_recv().ok()) {
+                if page.get("state") == Some(state) {
+                    return Ok(page);
+                }
             }
             while let Ok(mut page) = pages.try_recv() {
                 if page.get("state") == Some(state) {
@@ -80,6 +92,26 @@ impl Door {
 }
 
 impl Page {
+    /// Parse only data. Never make a connection to an address from the page.
+    pub(crate) fn pasted(link: &str, back: &str) -> Option<Self> {
+        let link = link.trim();
+        if link.len() > LONGEST_HEAD || link.contains('#') || link.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        let (destination, _) = link.split_once('?')?;
+        if destination != back {
+            return None;
+        }
+        let mut page = Self { browser: None, fields: BTreeMap::new() };
+        page.parse(&Url::parse(link).ok()?).then_some(page)
+    }
+
+    fn parse(&mut self, asked: &Url) -> bool {
+        asked.query_pairs().all(|(name, value)| {
+            !value.chars().any(char::is_control) && self.fields.insert(name.into_owned(), value.into_owned()).is_none()
+        })
+    }
+
     fn read(mut browser: TcpStream) -> Option<Self> {
         browser.set_nonblocking(false).ok()?;
         browser.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -95,17 +127,14 @@ impl Page {
         let line = std::str::from_utf8(&head).ok()?.lines().next()?;
         let asked = line.strip_prefix("GET ").and_then(|rest| rest.split(' ').next()).filter(|asked| asked.starts_with('/'));
         let asked = asked.and_then(|asked| Url::parse(&format!("http://127.0.0.1{asked}")).ok());
-        let mut page = Self { browser, fields: BTreeMap::new() };
+        let mut page = Self { browser: Some(browser), fields: BTreeMap::new() };
         let Some(asked) = asked.filter(|asked| asked.path() == BACK) else {
             page.show("404 Not Found", "Nothing is here", "Go back to Eva.");
             return None;
         };
-        for (name, value) in asked.query_pairs() {
-            // The same field twice is no answer of OpenAI.
-            if page.fields.insert(name.into_owned(), value.into_owned()).is_some() {
-                page.show("400 Bad Request", "Eva could not read this answer", "Go back to Eva and begin again.");
-                return None;
-            }
+        if !page.parse(&asked) {
+            page.show("400 Bad Request", "Eva could not read this answer", "Go back to Eva and begin again.");
+            return None;
         }
         Some(page)
     }
@@ -123,17 +152,18 @@ impl Page {
     }
 
     fn show(&mut self, status: &str, title: &str, text: &str) {
+        let Some(browser) = self.browser.as_mut() else { return };
         let html = format!(
             "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Eva</title>\
              <style>body{{font:17px/1.5 system-ui,sans-serif;max-width:32rem;margin:20vh auto;padding:0 1.5rem;color-scheme:light dark}}</style>\
              <h1>{title}</h1><p>{text}</p></html>"
         );
         let _ = write!(
-            self.browser,
+            browser,
             "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
              Referrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n{html}",
             html.len()
         );
-        let _ = self.browser.flush();
+        let _ = browser.flush();
     }
 }
