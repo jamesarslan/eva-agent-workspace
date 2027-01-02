@@ -678,6 +678,13 @@ fn read_licence_files(pkg: &ThirdPartyPackage) -> Result<Vec<(String, String)>, 
         }
     }
 
+    // The font embedded in charts and PDFs has a separate notice inside
+    // the package. The root licences cover the Rust wrapper.
+    if pkg.name == "damascene-fonts-roboto" {
+        let name = "fonts/LICENSE-Roboto.txt";
+        candidates.push((name.to_string(), pkg.source_dir.join(name)));
+    }
+
     if let Some(value) = &pkg.license_file {
         let direct = pkg.source_dir.join(value);
         let path = if direct.is_file() {

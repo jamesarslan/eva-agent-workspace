@@ -52,6 +52,7 @@ eva-templates = { path = "../eva-templates" }
 eva-terminal = { path = "../eva-terminal" }
 eva-turns = { path = "../eva-turns" }
 eva-video = { path = "../eva-video" }
+eva-visuals = { path = "../eva-visuals" }
 eva-voice = { path = "../eva-voice" }
 eva-web = { path = "../eva-web" }
 eva-webtools = { path = "../eva-webtools" }

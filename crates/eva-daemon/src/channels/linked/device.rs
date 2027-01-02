@@ -3,7 +3,6 @@
 //! initiating browser on an authenticated POST and never put in a report.
 use super::*;
 mod ready;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -297,6 +296,7 @@ impl Device {
     ) -> Result<()> {
         let mut lock = self.lock();
         let bridge = Arc::new(Bridge {
+            source: None,
             number: cfg.number.clone(),
             allowed: cfg.contacts.iter().map(|c| c.number.clone()).collect(),
             token: format!("{}{}", fresh(), fresh()),
@@ -458,11 +458,25 @@ impl Delivery {
             .join(", ")
     }
     pub(crate) fn send(self, name: &str, bytes: &[u8], caption: Option<&str>) -> Result<String> {
-        let mut file = tempfile::Builder::new()
-            .suffix(".pdf")
-            .tempfile()
-            .map_err(|_| NO_STORAGE)?;
-        file.write_all(bytes).map_err(|_| NO_STORAGE)?;
+        self.deliver(name, Media::new("application/pdf", bytes)?, caption)
+    }
+    pub(crate) fn send_png(
+        self,
+        name: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+    ) -> Result<String> {
+        if !name.to_ascii_lowercase().ends_with(".png")
+            || name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+            || caption.is_some_and(|s| s.encode_utf16().count() > visual::MAX_CAPTION)
+        {
+            return Err("Choose a PNG file and a caption up to 1,024 characters.");
+        }
+        self.deliver(name, Media::new("image/png", bytes)?, caption)
+    }
+    fn deliver(self, name: &str, media: Media, caption: Option<&str>) -> Result<String> {
         let mut accepted = Vec::new();
         for c in self.contacts {
             let bridge = self
@@ -471,10 +485,15 @@ impl Delivery {
                 .as_ref()
                 .filter(|d| d.revision == self.revision)
                 .and_then(|d| d.active.clone());
-            let data = json!({"chatId":format!("{}@s.whatsapp.net",c.number),"mediaType":"document","filePath":file.path(),"fileName":name,"caption":caption});
-            let receipt = bridge.and_then(|b| b.request("send-media", Some(data)).ok());
-            if !receipt.is_some_and(|v| {
-                v["success"] == true && v["messageId"].as_str().is_some_and(|s| !s.is_empty())
+            if bridge.is_none_or(|b| {
+                media
+                    .send(&b, &c.number, name, caption, &|| {
+                        self.device
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|d| d.revision == self.revision && d.active.is_some())
+                    })
+                    .is_err()
             }) {
                 return Err("Stopped. Delivery is uncertain or the sender list changed. Check WhatsApp before trying again. Do not retry automatically.");
             }
@@ -485,35 +504,56 @@ impl Delivery {
 }
 
 #[cfg(test)]
+impl Device {
+    pub(crate) fn fake_contact_for_test(&self) {
+        self.fake_contacts(Arc::new(Bridge {
+            source: None,
+            number: "15550120000".into(),
+            allowed: vec!["15550120001".into()],
+            port: 1,
+            token: "x".repeat(32),
+        }));
+    }
+
+    fn fake_contacts(&self, bridge: Arc<Bridge>) {
+        let config = Config {
+            number: bridge.number.clone(),
+            session: fresh(),
+            contacts: bridge
+                .allowed
+                .iter()
+                .enumerate()
+                .map(|(i, n)| Contact {
+                    name: if bridge.allowed.len() == 1 {
+                        "Peer".into()
+                    } else {
+                        format!("Peer{i}")
+                    },
+                    can_send: i == 0,
+                    can_choose_bots: false,
+                    number: n.clone(),
+                })
+                .collect(),
+        };
+        config.validate().unwrap();
+        *self.lock() = Some(LiveDevice {
+            config,
+            revision: fresh(),
+            phase: "paired",
+            scan: String::new(),
+            qr: None,
+            active: Some(bridge),
+            task: None,
+            peers: vec![],
+        });
+    }
+}
+
+#[cfg(test)]
 pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
     let peers = bridge.sessions();
     let device = Device::default();
-    let config = Config {
-        number: bridge.number.clone(),
-        session: fresh(),
-        contacts: bridge
-            .allowed
-            .iter()
-            .enumerate()
-            .map(|(i, n)| Contact {
-                name: format!("Peer{i}"),
-                can_send: i == 0,
-                can_choose_bots: false,
-                number: n.clone(),
-            })
-            .collect(),
-    };
-    config.validate().unwrap();
-    *device.lock() = Some(LiveDevice {
-        config,
-        revision: fresh(),
-        phase: "paired",
-        scan: String::new(),
-        qr: None,
-        active: Some(bridge),
-        task: None,
-        peers: vec![],
-    });
+    device.fake_contacts(bridge);
     assert!(device.select(&["Unknown".into()]).is_err());
     assert!(device.select(&["Peer1".into(), "Peer1".into()]).is_err());
     let owner = peers["15550120001"].lock().link.clone();
@@ -524,6 +564,15 @@ pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
         .save(b"%PDF-1.7")
         .unwrap();
     assert!(device.command(&db, &guest, "/pdfs").is_err());
+    assert!(device
+        .ready_request(&db, &guest, "Send travel guide to me")
+        .is_none());
+    assert!(device
+        .ready_request(&db, &owner, "Send travel guide to me")
+        .is_some());
+    assert!(device
+        .ready_request(&db, &owner, "Send a new PDF to me")
+        .is_none());
     assert!(device
         .command(&db, &guest, "Send travel guide to Peer0")
         .is_err());
@@ -546,6 +595,13 @@ pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
     assert_eq!(
         saved.send("demo.pdf", b"%PDF-1.7", None).unwrap(),
         "Peer0, Peer1"
+    );
+    let image = device.select(&["Peer1".into()]).unwrap();
+    assert_eq!(
+        image
+            .send_png("plan.png", b"\x89PNG\r\n\x1a\n", Some("Plan"))
+            .unwrap(),
+        "Peer1"
     );
     device.lock().as_mut().unwrap().revision = fresh();
     assert!(again.send("demo.pdf", b"%PDF-1.7", None).is_err());

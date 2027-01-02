@@ -2056,6 +2056,7 @@ eva plugins remove <SERVICE> <ACCOUNT>
 eva plugins tools <ACCOUNT>
 eva plugins test <ACCOUNT>
 eva plugins enable-native
+eva plugins omp-folders <ACCOUNT> on|off
 eva plugins enable <ACCOUNT> <HARNESS>
 eva plugins disable <ACCOUNT> <HARNESS>
 eva plugins allow <ACCOUNT> [WHAT...]
@@ -2096,6 +2097,11 @@ eva freehand callback <LOOPBACK_CALLBACK_URL>
 - `callback`: relays a strictly validated local loopback OAuth callback URL (`http://127.0.0.1:<port>/auth/callback?...`) to the running `freehand login --no-browser` listener on the server without logging or storing query parameters.
 
 ### `eva mcp`
+
+For charts, tables, drawings and PDFs alone, use `eva mcp visuals`. It offers
+`eva_create_visual` without access to files, programs or connections. The same
+tool is built into `eva mcp serve`. See [visual replies](batteries.md#make-a-chart-picture-or-pdf)
+and [automatic OMP discovery](plugins.md#automatic-discovery-in-the-terminal).
 
 For plan drafts alone, use `eva mcp planner` over standard input and output.
 It exposes only `eva_work_plan`. Run `eva mcp planner --skill` to print the

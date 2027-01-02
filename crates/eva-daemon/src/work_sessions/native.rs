@@ -8,7 +8,7 @@ use super::{projects, LiveWorkSession, PendingApproval, QueuedMessage, TrustMode
 use crate::{
     config::EvaConfig,
     db::now_iso,
-    harness_chat::{AppCall, WorkPlugins, PLUGIN_CALL},
+    harness_chat::{visuals, AppCall, WorkPlugins, PLUGIN_CALL},
     modes,
     other_evas::tools as there,
     prompt_words::{Waits, Words},
@@ -631,6 +631,7 @@ const WAITING: &[Waits] = &[
     (&["connect_app", "find_skill"], "an app, MCP server, browser or skill that is missing"),
     (&["manage_skill"], "keep a way of working as a skill"),
     (&["watch_video"], "what a video file shows and says"),
+    (&[visuals::NAME], visuals::PURPOSE),
     (&["search_chats", "read_chat"], "earlier chats"),
     (&["look_on_computer", "work_on_computer"], "their other computers"),
 ];
@@ -705,6 +706,7 @@ fn turn(
     words.say(SYSTEM);
     words.say("For a bot or agent request, settle the outcome first. If unclear, ask before writing files whether the person wants an Eva agent in Agents, a standalone program, or both. Files alone never register an Eva agent. Guide them to Create agent in Work when available, or Agents. Only claim creation after verifying the saved agent. For ‘what now’ give one next action and how to tell it worked.");
     words.about("task", HELPERS);
+    words.about(visuals::NAME, visuals::PROMPT);
     words.say(&format!(
         "{}\n\n{}{}",
         if cfg.web.enabled && online { web_sources::INSTRUCTION } else { "" },
@@ -890,6 +892,7 @@ fn turn(
         let said = move || if own.mode() == eva_approvals::Mode::Smart { own.db.said_in_work(&own.id) } else { Vec::new() };
         last_check = Some(crate::second_look::last_check(&cfg, &live.db, &live.id, last_check, said));
     }
+    let attachments = Arc::new(Mutex::new(Vec::new()));
     let request = TurnRequest {
         lanes: &lanes,
         purpose,
@@ -924,6 +927,7 @@ fn turn(
             .chain(computers::tools(&live, &cfg, dot, agent.as_ref(), limit, &cancel_flag))
             .chain(cards.tools(&live, if not_own { &theirs } else { &asked }, plugins.as_ref().map(|plugins| plugins.ready()).unwrap_or_default()))
             .chain(video::tool(&live, &cfg, &now, meter.of_others(), !crate::agent_spaces::may_ask_others(agent.as_ref()), limit, &cancel_flag))
+            .chain([visuals::tool(&live.db, &attachments, &lessons.lane_read_only, false)])
             .chain(keep)
             .chain(save_attached)
             .chain(tasks::tools(&live, &ledger))
@@ -1112,7 +1116,10 @@ fn turn(
         return Err(CANCELLED.into());
     }
     crate::agent_usage::answered(lessons.db(), dot, &response.model_used);
-    let (text, next) = crate::next_steps::split(&response.turn.answer);
+    let (mut text, next) = crate::next_steps::split(&response.turn.answer);
+    if let Some(suffix) = crate::artifacts_api::format_artifacts_suffix(&attachments.lock().unwrap_or_else(|e| e.into_inner())) {
+        text.push_str(&suffix);
+    }
     if !text.trim().is_empty() {
         show(writes.end(Some(&text), clean), Some(&response.model_used));
     }

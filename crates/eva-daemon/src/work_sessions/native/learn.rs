@@ -17,7 +17,7 @@ pub(super) struct Lessons {
     /// The one person who writes here. `None` when somebody else could teach something.
     person: Option<String>,
     learning: Learning,
-    lane_read_only: Arc<AtomicBool>,
+    pub(super) lane_read_only: Arc<AtomicBool>,
 }
 
 impl Lessons {

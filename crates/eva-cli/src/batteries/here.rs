@@ -382,6 +382,7 @@ impl Computer for Here {
                 Ok(None) => (State::Missing, eva_webtools::SEARCH_OFF.into(), None, None),
             },
             "reading" => ready("Any public page as text."),
+            "visuals" => ready("Make charts, tables, drawings and PDFs locally. Built in, also available through eva mcp visuals."),
             "documents" => by_package(machine.program("pdftotext").is_some(), "PDF, Word, Excel, PowerPoint, OpenDocument and notebooks.", "Office files and notebooks can be read. The text of a PDF needs pdftotext.", &PDF),
             "pictures" => by_package(["sips", "magick", "ffmpeg"].iter().any(|name| machine.program(name).is_some()), "Models that see get your pictures, made smaller where they are too large.", "Pictures work, but Eva cannot make a large one smaller.", &FFMPEG),
             "video" => by_package(Kit::find(Arc::new(machine)).is_some(), "Eva watches a video in pictures, and cuts it.", "A video can only be sent as it is.", &FFMPEG),
@@ -471,6 +472,15 @@ impl Computer for Here {
                 tries.into_iter().reduce(|one, other| one.or(other)).unwrap_or_else(|| Err("Nothing was read.".into()))
             }
             "documents" => self.try_documents(),
+            "visuals" => {
+                let chart = eva_visuals::render(&json!({"kind":"chart","title":"Hours","labels":["Mon","Tue"],"values":[1,2]}))?;
+                let pdf = eva_visuals::render(&json!({"kind":"pdf","title":"Hours","text":"Three hours."}))?;
+                if chart.bytes.starts_with(b"\x89PNG") && pdf.bytes.starts_with(b"%PDF-") {
+                    Ok("made a PNG chart and a PDF locally".into())
+                } else {
+                    Err("Eva could not verify the chart and PDF.".into())
+                }
+            }
             "pictures" => self.try_picture(),
             "video" => self.try_video(),
             "code-search" => self.try_code_search(),

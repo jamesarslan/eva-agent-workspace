@@ -441,6 +441,12 @@ pub(crate) fn configure_harness(
     }
 
     if !args.sandbox_commands {
+        harness.register_tool(Box::new(crate::mcp_cmd::visuals::Terminal(eva_data_dir())));
+        if args.system_prompt.is_none() {
+            harness = harness.with_standing_note(
+                "Use eva_create_visual for PDF documents, PNG charts, tables and drawings. It returns a local attachment path. Include it in your answer.",
+            );
+        }
         for dir in eva_harness::project_skill_dirs(harness.workspace().root()) {
             harness.add_skill_dir_if_new(dir);
         }

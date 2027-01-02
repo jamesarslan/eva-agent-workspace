@@ -44,6 +44,7 @@ mod skill_change;
 pub(crate) mod sources;
 pub(crate) mod tasks;
 mod took_over;
+pub(crate) mod visuals;
 mod watching;
 mod which_browser;
 #[cfg(unix)]
@@ -87,7 +88,7 @@ pub const SEND_FILE_INSTRUCTION: &str =
     "You can send the owner a file on Telegram with send_file (a file a finished job made, or one in your workspace); the owner is asked to approve while the tool runs, so when send_file answers that the file was sent it has already arrived. Never say you cannot send files on Telegram. Messages to anyone else still go through drafts and approval.";
 /// Added alongside `SEND_FILE_INSTRUCTION` so rendered images/outputs are delivered inline in Web Chat.
 pub const RENDERED_IMAGE_DELIVERY_INSTRUCTION: &str =
-    "When a tool or job produces a rendered image or artifact (such as a .png render from Blender), call send_file on that file and include the returned Markdown (`![caption](/api/files/artifact?path=...)` or download link) verbatim in your reply so the user sees it inline in Web Chat.";
+    "When a tool or job produces an image or file without attaching it (such as a .png render from Blender), call send_file on that file and include the returned Markdown (`![caption](/api/files/artifact?path=...)` or download link) verbatim in your reply so the user sees it inline in Web Chat.";
 /// Directive appended to MCP/plugin tool errors so Eva recovers decisively instead of stalling.
 pub const PLUGIN_RECOVERY_DIRECTIVE: &str =
     "Do not stall with plain-text bullets — either use another available tool/command to complete the request directly, or call ask_user with concrete one-click options.";
@@ -2893,7 +2894,7 @@ impl Tool for SendFileTool {
     }
 
     fn description(&self) -> &str {
-        "Use chat_only=true for an inline download without messaging anyone. For an explicit WhatsApp PDF request supply whatsapp with all requested saved recipient names in one call. Never substitute Telegram. Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a finished job in this chat (give run_id and the path from check_runs, and label any unverified result), a file in your workspace (give path), or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
+        "Use chat_only=true for an inline download without messaging anyone. For an explicit WhatsApp PDF or PNG request supply whatsapp with all requested saved recipient names in one call. Never substitute Telegram. Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a finished job in this chat (give run_id and the path from check_runs, and label any unverified result), a file in your workspace (give path), the path returned by eva_create_visual, or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -2923,7 +2924,7 @@ impl Tool for SendFileTool {
             if !names.is_empty() {
                 schema["properties"]["whatsapp_ready"] = json!({"type":"string","description":"When asked to prepare an existing PDF for later sending from WhatsApp, give a short, memorable title without extension. Stores a private copy after review. Do not combine with whatsapp or chat_only."});
                 schema["properties"]["whatsapp"] = json!({"type":"array","minItems":1,"uniqueItems":true,
-                    "items":{"type":"string","enum":names},"description":"For a PDF only. List saved recipients together for one owner approval. Do not retry a send."});
+                    "items":{"type":"string","enum":names},"description":"For a PDF or PNG. List saved recipients together for one owner approval. Do not retry a send."});
             }
         }
         schema
@@ -2993,7 +2994,7 @@ impl Tool for SendFileTool {
             return ToolOutput::err("Choose a linked WhatsApp device or chat delivery separately.");
         }
         #[cfg(unix)]
-        let mut pdf = None;
+        let mut media = None;
         let mut job = None;
         let mut unverified = false;
         let (real_path, file_name, file_bytes, is_photo, content_type, place, pre_validated) =
@@ -3009,7 +3010,7 @@ impl Tool for SendFileTool {
                 match std::fs::read(&valid.canonical_path) {
                     Ok(b) => {
                         #[cfg(unix)]
-                        if whatsapp { pdf = Some(b.clone()); }
+                        if whatsapp { media = Some(b.clone()); }
                         if crate::job_files::text_holds_secret(&b) {
                             return ToolOutput::err(
                                 "That file holds a secret, so nothing was sent.",
@@ -3061,7 +3062,7 @@ impl Tool for SendFileTool {
                         let is_photo = file.is_photo();
                         let content_type = file.content_type();
                         #[cfg(unix)]
-                        if whatsapp { pdf = Some(file.data.clone()); }
+                        if whatsapp { media = Some(file.data.clone()); }
                         if run_id.is_some() {
                             job = Some((base, folder_name, file.data));
                         }
@@ -3100,7 +3101,7 @@ impl Tool for SendFileTool {
                         match std::fs::read(&valid.canonical_path) {
                             Ok(b) => {
                                 #[cfg(unix)]
-                                if whatsapp { pdf = Some(b.clone()); }
+                                if whatsapp { media = Some(b.clone()); }
                                 if crate::job_files::text_holds_secret(&b) {
                                     return ToolOutput::err(
                                         "That file holds a secret, so nothing was sent.",
@@ -3148,10 +3149,10 @@ impl Tool for SendFileTool {
         #[cfg(unix)]
         if whatsapp {
             if unverified { return ToolOutput::err("Check the job output before sending it on WhatsApp."); }
-            let Some(bytes) = pdf.filter(|b| b.len() as u64 == file_bytes) else {
+            let Some(bytes) = media.filter(|b| b.len() as u64 == file_bytes) else {
                 return ToolOutput::err("The file changed. Check it before sharing.");
             };
-            return self.whatsapp_pdf(&args, &file_name, &place, bytes, caption.as_deref());
+            return self.whatsapp_media(&args, &file_name, &place, bytes, caption.as_deref());
         }
         let Some((tg, chat_id)) = self.telegram().filter(|_| !chat_only) else {
             if let Some(valid) = web_validated() {
@@ -3820,7 +3821,7 @@ fn say_job_tools(words: &mut Words, policy: EvaToolPolicy) {
     }
     if policy.send_file {
         let start = if policy.check_runs { " " } else { "\n" };
-        words.about("send_file", &format!("{start}{SEND_FILE_INSTRUCTION} {RENDERED_IMAGE_DELIVERY_INSTRUCTION} For ordinary downloads pass chat_only=true. Only send externally when asked. For WhatsApp use the whatsapp list of saved names in one PDF call, never Telegram instead. If the list is unavailable, explain how to open Settings → Messaging. For PDF creation, reuse an existing renderer first. Combine read-only tool and font checks into one request if needed. Render and verify related PDFs together. Do not rerun an approved step unless its inputs changed or it failed."));
+        words.about("send_file", &format!("{start}{SEND_FILE_INSTRUCTION} {RENDERED_IMAGE_DELIVERY_INSTRUCTION} For ordinary downloads pass chat_only=true. Only send externally when asked. For WhatsApp use the whatsapp list of saved names in one PDF or PNG call, never Telegram instead. If the list is unavailable, explain how to open Settings → Messaging. Do not rerun an approved step unless its inputs changed or it failed."));
         words.say_or("", "\nMessages to anyone else go through drafts and approval.");
     }
 }
@@ -3839,6 +3840,7 @@ const WAITING: &[Waits] = &[
     (&["connect_app", "find_skill"], "an app, MCP server or skill that is missing"),
     (&["look_at_browser"], "what their browser shows, \"this page\", or to use a browser"),
     (&["send_file"], "give the person a file or picture"),
+    (&[visuals::NAME], visuals::PURPOSE),
     (&["watch_video"], "what a video file shows and says"),
     (&["start_workbench_run", "check_runs", "plan_work", "plan_remote_work", "remote_sessions"], "jobs of Claude Code, Codex and other agents, and what came of them"),
     (&["look_on_computer", "work_on_computer"], "their other computers"),
@@ -3931,7 +3933,7 @@ pub(crate) fn build_available_agents_prompt_block(cfg: &EvaConfig, bin_env: &Bin
 /// user-edited instructions stored in SQLite.
 pub(crate) fn specialist_prompt_block(dot_id: &str) -> &'static str {
     match dot_id.trim().to_ascii_lowercase().as_str() {
-        "eva" => "\n\n<specialist role=\"eva\">\nChief of Staff & Main Orchestrator: route work decisively across connected agents, plugins, and Workbench. Deliver rendered images or files inline via send_file. Use the current project tools for work here.\n</specialist>",
+        "eva" => "\n\n<specialist role=\"eva\">\nChief of Staff & Main Orchestrator: route work decisively across connected agents, plugins, and Workbench. Deliver files that are not already attached inline via send_file. Use the current project tools for work here.\n</specialist>",
         "forge" => "\n\n<specialist role=\"forge\">\nSWE Factory Lead: prioritize engineering rigor, concrete implementation plans, and real verification (tests/builds/lints). Select the right Workbench workflow (`explain-loop` to plan & review first, `sdlc` for full build & verify, `direct` for fast single-pass runs) when launching runs, and finish with concise diff and verification summaries.\n</specialist>",
         "dispatch" => "\n\n<specialist role=\"dispatch\">\nMail & Slack Triage Specialist: group messages by priority and urgency, extract clear action items and owners, and always keep external outreach draft-first (queue drafts for explicit approval before sending any message to other people).\n</specialist>",
         "scout" => "\n\n<specialist role=\"scout\">\nResearch & Architecture Intelligence: lead with evidence, concrete file paths, and concise synthesis. When comparing architectural approaches or tradeoffs, present concrete options via ask_user (marking the recommended option) and back every claim with observed sources or paths.\n</specialist>",
@@ -3968,7 +3970,7 @@ macro_rules! when_to_ask {
 /// Interactive mode + orchestration prompt block included in ALL interactive modes (`chat`, `freeform`, `plan`, `build`).
 pub(crate) fn interactive_mode_prompt_block(active_mode: &str) -> &'static str {
     match active_mode {
-        "freeform" => concat!("\n\n<mode name=\"freeform\">\nYou are in lightweight autonomous Freeform mode with all available batteries enabled (`use_plugin_tool`, `send_file`, `start_workbench_run`, `ask_user`, `update_todo`, workspace tools). Explore and execute decisively end-to-end toward a verified conclusion without unnecessary back-and-forth. Track live steps with update_todo, and deliver any rendered images or output files inline with send_file (including its returned Markdown verbatim). ", when_to_ask!(), "\n</mode>"),
+        "freeform" => concat!("\n\n<mode name=\"freeform\">\nYou are in lightweight autonomous Freeform mode with all available batteries enabled (`use_plugin_tool`, `send_file`, `start_workbench_run`, `ask_user`, `update_todo`, workspace tools). Explore and execute decisively end-to-end toward a verified conclusion without unnecessary back-and-forth. Track live steps with update_todo, and deliver any files that are not already attached inline with send_file (including its returned Markdown verbatim). ", when_to_ask!(), "\n</mode>"),
         "plan" => concat!("\n\n<mode name=\"plan\">\nYou are in read-only Planning mode. Inspect files and context without editing files or running mutating commands. ", when_to_ask!(), " Put all questions in one batch. Track planning steps with update_todo and conclude with a clear step-by-step plan.\n</mode>"),
         "build" => concat!("\n\n<mode name=\"build\">\nYou are in Build mode. Prefer concrete implementation, verification checks, or handing off multi-file coding work cleanly to Workbench via start_workbench_run when appropriate. ", when_to_ask!(), " Track steps with update_todo.\n</mode>"),
         _ => concat!("\n\n<mode name=\"chat\">\nAnswer or act in this turn: a first useful answer is better than a question. When a word can mean several things, take the likely meaning. ", when_to_ask!(), " Track work of more than a few steps with update_todo.\n</mode>"),
@@ -4775,6 +4777,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     if !reference {
         say_job_tools(&mut words, eva_tool_policy);
     }
+    let visual_reply = !planning && !desktop && !reference && crate::memory::memory_owner(cfg, actor);
+    if visual_reply {
+        words.about(visuals::NAME, visuals::PROMPT);
+    }
     words.say(&format!("\n\n{core_memory_yaml}{recall_block}"));
     if crate::agent::nothing_runs(&workbench_block) {
         words.about("check_runs", &workbench_block);
@@ -5115,6 +5121,9 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         }));
     }
     let watching_lane = crate::video::NowLane::default();
+    if visual_reply {
+        extra_tools.push(visuals::tool(db, &delivered_artifacts, &lane_read_only, eva_tool_policy.send_file));
+    }
     if !desktop && !reference {
         extra_tools.extend(watching::tool(cfg, db, &approval_ctx, &watching_lane, meter.of_others(), &delivered_artifacts));
     }
@@ -5727,7 +5736,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         return Err(STOPPED_ERR.into());
     }
 
-    if !was_cancelled && final_text.trim().is_empty() {
+    let explicit_delivered = delivered_artifacts.lock().map(|g| g.clone()).unwrap_or_default();
+    // A reply may consist solely of an attachment. Do not lose the result
+    // or repeat its creation with a fallback model for lack of a caption.
+    if !was_cancelled && final_text.trim().is_empty() && explicit_delivered.is_empty() {
         let cause = if let Some(reason) = outcome.turn.empty_reason {
             EmptyAnswerCause::from(reason)
         } else if outcome.turn.stop_reason == StopReason::LengthLimit {
@@ -5786,10 +5798,6 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         notices.push(MessageNotice::new("empty_answer", cause.notice_text()));
     }
     if !was_cancelled {
-        let explicit_delivered = delivered_artifacts
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
         let plugin_outputs = plugin_tool_outputs
             .lock()
             .map(|g| g.clone())
@@ -6675,6 +6683,7 @@ pub(crate) mod tests {
     mod workers;
     mod shared_settings;
     mod small_window;
+    mod visual_replies;
 
     #[test]
     fn resumed_native_chat_refreshes_notes_without_rewriting_history_or_summary() {

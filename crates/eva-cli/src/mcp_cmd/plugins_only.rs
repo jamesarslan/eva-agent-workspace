@@ -85,7 +85,10 @@ impl SharedPlugin {
             .ok_or(REFUSED)?;
         // A new grant between planning a turn and the helper's first read
         // must not change its exposed tools, even without a read-only filter.
-        let project = args.chat_project.clone();
+        let project = args.chat_project.clone().or_else(|| args.omp_folder.clone());
+        if args.omp_folder.as_deref().is_some_and(|p| !account.automatic_omp(p)) {
+            return Err(REFUSED);
+        }
         if engine.scoped()
             && (args.chat_tools.as_ref() != Some(&engine.tools(&account).join(","))
                 || !account.allows_chat_project(project.as_deref()))
@@ -95,7 +98,7 @@ impl SharedPlugin {
         Ok(Self {
             engine,
             store,
-            read_only: args.read_only || (engine.scoped() && account.read_only),
+            read_only: args.read_only || ((engine.scoped() || args.omp_folder.is_some()) && account.read_only),
             project,
             account,
             upstream: OnceLock::new(),
@@ -168,7 +171,12 @@ impl SharedPlugin {
     // immediately. Additional tools need a fresh connection.
     fn unchanged(&self) -> bool {
         let account = self.upstream.get().and_then(|up| up.as_ref().ok()).map_or(&self.account, |up| &up.account);
-        (!self.engine.scoped() || account.allows_chat_project(self.project.as_deref())) && self.saved().as_ref() == Some(account)
+        let allowed = match self.engine {
+            Engine::Omp => self.project.as_deref().is_none_or(|p| account.automatic_omp(p)),
+            Engine::Pi => true,
+            Engine::Codex | Engine::Claude => account.allows_chat_project(self.project.as_deref()),
+        };
+        allowed && self.saved().as_ref() == Some(account)
     }
 
     fn saved(&self) -> Option<AccountRecord> {

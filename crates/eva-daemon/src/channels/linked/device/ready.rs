@@ -137,6 +137,41 @@ impl Ready {
     }
 }
 impl Device {
+    /// “Send me a chart to compare …” belongs to the conversation. Treat
+    /// “Send … to me” as a delivery command only for an existing ready title
+    /// and an authorized sender. The explicit /send command is unambiguous.
+    pub(in crate::channels) fn ready_request(
+        &self,
+        db: &EvaDb,
+        link: &Link,
+        text: &str,
+    ) -> Option<Result<String>> {
+        let lower = text.to_lowercase();
+        if lower.starts_with("send me ") {
+            return None;
+        }
+        if let Some(title) = lower
+            .strip_prefix("send ")
+            .and_then(|s| s.trim_end_matches('.').strip_suffix(" to me"))
+        {
+            let session = self
+                .lock()
+                .as_ref()
+                .filter(|d| {
+                    d.config.number == link.remote_id
+                        && d.config
+                            .contacts
+                            .iter()
+                            .any(|c| c.can_send && c.number == link.peer)
+                })
+                .map(|d| d.config.session.clone())?;
+            if !titles(&root(db, &session)).contains(&words(title.trim_end_matches(".pdf"))) {
+                return None;
+            }
+        }
+        Some(self.command(db, link, text))
+    }
+
     pub(crate) fn prepare(&self, db: &EvaDb, title: &str) -> Result<Ready> {
         if !title_ok(title)
             || !title_ok(&words(title))

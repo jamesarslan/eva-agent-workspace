@@ -12,12 +12,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Eva can [make charts, schedule pictures, simple drawings and PDFs](docs/batteries.md#make-a-chart-picture-or-pdf) as part of a reply. The built-in `visuals` battery works locally in Native Chat, Native Work and the terminal. Connected command-line agents can also return attachments in Chat. Other agents can use `eva_create_visual` over MCP.
+- [Linked WhatsApp chats](docs/messaging.md#get-a-chart-picture-or-pdf-in-a-reply) can receive a new picture or PDF directly in a reply. Sending a PNG or PDF from Native Chat to saved people still needs a separate review.
 - Linked WhatsApp users can ask about a photo and save personal notes across chats. Each starts with Eva only. Allow other bots separately in **Edit people**.
 
 - A trusted person can send a prepared PDF from linked WhatsApp. Enable sending in **Settings → Messaging → Edit people**, then use **/pdfs** and **Send travel guide to Family**.
 
 - Verified hub owners can opt in to **Allow everything** for one Native chat. Open the shield to start Work, or choose **+ → Include another chat** for context.
-- On Unix, [connect a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device) through a local Hermes bridge. Each permitted sender gets a separate text chat. Pair in Settings → Messaging, edit allowed people there or with **eva messaging senders**, and approve sending a PDF from Native Chat to one or more saved people.
+- On Unix, [connect a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device) through a local Hermes bridge. Each permitted sender gets a separate chat. Pair in **Settings → Messaging** and edit allowed people there or with `eva messaging senders`.
 
 ## [0.31.0] - 2027-01-01
 

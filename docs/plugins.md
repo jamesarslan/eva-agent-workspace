@@ -396,6 +396,16 @@ Eva starts a separate `eva mcp serve --plugins-only <ACCOUNT_ID>` process for ea
 
 To open OMP itself with the same shared tools, run `wb launch --repo <FOLDER> --profile omp --plugin <NAME>`. The name is the account's ID, its name or its service. Eva refuses the launch if no such account shares a tool with OMP Chat. OMP's own permission settings decide which calls ask you there.
 
+### Automatic discovery in the terminal
+
+Install `eva` beside `wb`. In a trusted folder run `wb launch --repo . --profile omp --dry-run` to see which servers OMP will receive. Leave out `--dry-run` to start the session. Workbench supplies the chart, picture and PDF tool even in an empty project.
+
+- A connected project gets the tools shared with OMP when both **OMP** and **OMP, in connected projects** are on. Disconnecting the last project leaves automatic discovery off.
+- To use an account across trusted folders, turn on **OMP** and run `eva plugins omp-folders <ACCOUNT> on` once. This works only for an account with no project limits that all agents may use. Use `off` to revoke it. Connecting a project, narrowing the agent list or turning OMP off also removes this grant.
+- An explicit `--plugin` list replaces automatic account selection. Named presets keep their own setup. Eva checks current permissions again before each call. Rules set to **Ask** or **Off** stay out of automatic calls.
+
+Starting `omp` directly uses OMP’s own settings. If it already has `eva mcp serve` registered, use `eva_plugins_list` to discover connections shared with external programs and `eva_plugin_load` to inspect one. These come from Eva’s account store on this computer. Eva does not run other projects’ MCP files or copy another program’s sign-in. For just the renderer, register `eva mcp visuals`.
+
 ### Using selected tools in OMP Work
 
 Each new [Work session](work.md) starts with no plugin tools selected. Install matching `eva` and `eva-d` binaries together on the host. Choose a saved project and either a ready OMP model or a shared API or local model account.

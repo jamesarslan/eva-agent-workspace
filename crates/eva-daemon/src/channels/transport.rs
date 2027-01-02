@@ -7,6 +7,15 @@ pub(super) trait Clients: Send + Sync {
     fn check(&self, link: &mut Link, keys: &Keys) -> Result<()>;
     fn updates(&self, keys: &Keys, offset: i64) -> Result<Value>;
     fn send(&self, link: &Link, keys: &Keys, body: &str) -> Result<()>;
+    fn send_visual(
+        &self,
+        _link: &Link,
+        _file: &eva_visuals::Rendered,
+        _caption: &str,
+        _current: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        Err("Only a linked WhatsApp chat can receive this attachment.")
+    }
     fn commands(&self, _link: &Link, _keys: &Keys) -> Result<()> {
         Ok(())
     }
@@ -245,6 +254,16 @@ fn bound(text: &str, linked: bool) -> String {
 }
 
 pub(super) async fn reply(hub: Hub, session: Arc<Session>, link: Link, answer: String) {
+    self::answer(hub, session, link, answer, None).await;
+}
+
+pub(super) async fn answer(
+    hub: Hub,
+    session: Arc<Session>,
+    link: Link,
+    answer: String,
+    attachment: Option<visual::Attachment>,
+) {
     if session.closed() {
         return;
     }
@@ -257,11 +276,47 @@ pub(super) async fn reply(hub: Hub, session: Arc<Session>, link: Link, answer: S
         if s.closed() || s.lock().link.scope_revision != link.scope_revision {
             return None;
         }
-        let result = s
-            .keys
-            .get()
-            .ok_or(NO_VAULT)
-            .and_then(|keys| hub.clients.send(&link, keys, &text));
+        let result = if let Some(attachment) = attachment {
+            // The inbound receipt was committed before this turn started.
+            // Never resend an uncertain attachment or follow it with a text
+            // fallback. The bridge may already have handed both to the phone.
+            let current = || {
+                let live = s.lock();
+                !s.closed()
+                    && link.kind == Kind::Whatsapp
+                    && link.id.starts_with("linked-")
+                    && live.link.id == link.id
+                    && live.link.peer == link.peer
+                    && live.link.remote_id == link.remote_id
+                    && live.link.scope_revision == link.scope_revision
+                    && live.active.as_ref().is_some_and(|task| !task.is_stopped())
+            };
+            if !current() {
+                return None;
+            }
+            let sent = hub
+                .clients
+                .send_visual(&link, &attachment.file, &text, &current);
+            let status = if sent.is_ok() {
+                "The WhatsApp bridge accepted this attachment."
+            } else {
+                "Attachment delivery is uncertain. Check WhatsApp before trying again."
+            };
+            let db = &hub.st.db;
+            let _ = db.open_conn().and_then(|c| {
+                db.add_notice(
+                    &c,
+                    attachment.message,
+                    crate::db::MessageNotice::new("phone_delivery", status),
+                )
+            });
+            sent
+        } else {
+            s.keys
+                .get()
+                .ok_or(NO_VAULT)
+                .and_then(|keys| hub.clients.send(&link, keys, &text))
+        };
         Some((link.scope_revision, result.is_ok()))
     })
     .await;
@@ -372,15 +427,18 @@ pub(super) async fn receive_with_photo(
             // Neither the model nor a quoted chat can invoke this route.
             let db = hub.st.db.clone();
             let sender = link.clone();
-            let answer =
-                tokio::task::spawn_blocking(move || db.whatsapp.command(&db, &sender, &text))
-                    .await
-                    .unwrap_or(Err("Check WhatsApp before trying again."))
-                    .unwrap_or_else(String::from);
-            if let Some(permit) = pending {
-                permit.send((hub.clone(), link, answer));
+            let request = text.clone();
+            let answer = tokio::task::spawn_blocking(move || {
+                db.whatsapp.ready_request(&db, &sender, &request)
+            })
+            .await
+            .unwrap_or(Some(Err("Check WhatsApp before trying again.")));
+            if let Some(answer) = answer {
+                if let Some(permit) = pending {
+                    permit.send((hub.clone(), link, answer.unwrap_or_else(String::from)));
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         match photo {
             Some(Err(why)) => Some(why.into()),

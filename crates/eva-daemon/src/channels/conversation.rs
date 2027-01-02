@@ -257,7 +257,7 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
         } else {
             ""
         };
-        return Ok(Action::Answer(format!("Ask me a question or send a photo with an optional caption. /remember followed by a note saves it for this number. Use /memory to review or /forget 1 to remove a note.\n/new, /chats, /switch 1, /where, /stop.{more}\nPhotos and chat messages go to the model. The dashboard owner can see conversations. Use /pdfs if sending is enabled.")));
+        return Ok(Action::Answer(format!("Ask me a question or send a photo with an optional caption. I can reply here with a chart, picture or PDF. /remember followed by a note saves it for this number. Use /memory to review or /forget 1 to remove a note.\n/new, /chats, /switch 1, /where, /stop.{more}\nPhotos and chat messages go to the model. The dashboard owner can see conversations. Use /pdfs if sending is enabled.")));
     }
     let answer = |text: String| Ok(Action::Answer(text));
     let mut chat = Chat::current(&st.db, &link.id)?.unwrap_or_else(|| Chat {
@@ -511,12 +511,12 @@ pub(super) fn dispatch(
     tokio::spawn(async move {
         let out = ask(&hub.st, &chat, &link, question, cancel.clone(), photo).await;
         if !session.closed() {
-            let answer = if cancel.is_stopped() {
-                STOPPED.into()
+            let (answer, attachment) = if cancel.is_stopped() {
+                (STOPPED.into(), None)
             } else {
-                out.unwrap_or_else(|e| e.into())
+                out.unwrap_or_else(|e| (e.into(), None))
             };
-            transport::reply(hub, session.clone(), link, answer).await;
+            transport::answer(hub, session.clone(), link, answer, attachment).await;
         }
         session.lock().active = None;
     });
@@ -554,7 +554,7 @@ async fn ask(
     input: String,
     cancel: eva_harness::Cancel,
     photo: Option<Photo>,
-) -> Result<String> {
+) -> Result<(String, Option<visual::Attachment>)> {
     let (dot, _) = chat.context(st, link)?;
     let engine = match st.cfg.chat_engine_for(&dot.id) {
         ChatEngine::Classic => ChatEngine::Harness,
@@ -577,7 +577,9 @@ async fn ask(
         .await
         .map_err(|_| NO_ROUTE)?;
     let picture = photo.is_some();
-    route.phone_photo = photo;
+    let phone = (link.kind == Kind::Whatsapp && link.id.starts_with("linked-"))
+        .then(|| PhoneTurn::new(photo));
+    route.phone = phone.clone();
     let cfg = st.cfg.clone();
     let db = st.db.clone();
     let thread = chat.thread.clone();
@@ -627,7 +629,7 @@ async fn ask(
         if m.turn_outcome.as_deref() != Some("done") || m.content.trim().is_empty() {
             return Err("No answer was produced. Check the chat in Eva before trying again.");
         }
-        Ok(m.content)
+        Ok((m.content, phone.and_then(|turn| turn.take(m.id))))
     })
     .await
     .map_err(|_| NO_ROUTE)??;

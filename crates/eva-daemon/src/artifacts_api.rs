@@ -298,6 +298,17 @@ pub fn validate_artifact_path(
 /// Publish only the already checked bytes, never the hidden worktree or its parent.
 /// A separate private folder keeps identical filenames from different runs independent.
 pub(crate) fn stage_job_artifact(db: &EvaDb, name: &str, bytes: &[u8]) -> Option<ValidatedArtifact> {
+    stage_artifact(db, "job-", name, bytes)
+}
+
+const VISUAL_PREFIX: &str = "visual-";
+
+/// A native renderer writes only to a new private folder, never into a project.
+pub(crate) fn stage_visual(db: &EvaDb, file: &eva_visuals::Rendered) -> Option<ValidatedArtifact> {
+    stage_artifact(db, VISUAL_PREFIX, file.filename, &file.bytes)
+}
+
+fn stage_artifact(db: &EvaDb, prefix: &str, name: &str, bytes: &[u8]) -> Option<ValidatedArtifact> {
     use cap_fs_ext::DirExt;
     use cap_std::fs::{Dir, DirBuilder, OpenOptions};
     use std::io::Write;
@@ -325,7 +336,7 @@ pub(crate) fn stage_job_artifact(db: &EvaDb, name: &str, bytes: &[u8]) -> Option
         }
     }
     let root = data.open_dir_nofollow("artifacts").ok()?;
-    let id = format!("job-{}", uuid::Uuid::new_v4().simple());
+    let id = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
     root.create_dir_with(&id, &folder).ok()?;
     let dir = root.open_dir_nofollow(&id).ok()?;
     let path = data_dir.join("artifacts").join(&id).join(name);
@@ -496,6 +507,11 @@ fn collect_images_in_dir(
         }
         let path = entry.path();
         if path.is_dir() {
+            // These have an explicit owner turn. A simultaneous chat must never
+            // pick one up by comparing the before/after directory listings.
+            if depth == 0 && dir.ends_with("artifacts") && name_str.starts_with(VISUAL_PREFIX) {
+                continue;
+            }
             collect_images_in_dir(&path, depth + 1, out);
         } else if path.is_file() {
             let is_img = path

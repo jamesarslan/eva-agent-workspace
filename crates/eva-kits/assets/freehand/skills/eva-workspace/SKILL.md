@@ -11,6 +11,7 @@ metadata:
 
 - Working inside an Eva-managed workspace or alongside a running Eva daemon.
 - Discovering projects, checking or launching Workbench runs, searching Eva memory, saving notes, or reading web pages through Eva MCP.
+- Making a chart, a schedule picture, a simple drawing or a printable PDF for a reply.
 - Isolating multi-file or parallel work with Git worktrees.
 
 ## Discovering and calling Eva MCP tools
@@ -27,6 +28,7 @@ Use these Eva batteries by job:
 
 | Tool | Purpose |
 | --- | --- |
+| `eva_create_visual` | Return a PNG chart, table, simple illustration or PDF from supplied data. Leave out paths and recipients. |
 | `eva_projects_list` | List registered Eva projects and workspace paths |
 | `eva_runs_list` | Check active, paused, and recent Workbench runs |
 | `eva_runs_show` | Look at one run, or wait until it stops working |

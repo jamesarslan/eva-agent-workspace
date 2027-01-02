@@ -14,7 +14,7 @@ impl SendFileTool {
         }
     }
 
-    pub(super) fn whatsapp_pdf(
+    pub(super) fn whatsapp_media(
         &self,
         args: &Value,
         name: &str,
@@ -28,15 +28,14 @@ impl SendFileTool {
         if self.whatsapp_names().is_empty() {
             return ToolOutput::err("No linked WhatsApp recipients are available for this chat.");
         }
-        if !eva_files::is_pdf(&bytes)
-            || !name.to_ascii_lowercase().ends_with(".pdf")
-            || name.chars().any(char::is_control)
-            || crate::job_files::text_holds_secret(&bytes)
-            || caption.is_some_and(|c| c.chars().any(char::is_control))
-        {
-            return ToolOutput::err("Choose a PDF without secrets and a single-line caption.");
-        }
+        let media = match Media::check(name, &bytes, caption) {
+            Ok(media) => media,
+            Err(why) => return ToolOutput::err(why),
+        };
         if let Some(title) = args.get("whatsapp_ready") {
+            if matches!(media, Media::Png) {
+                return ToolOutput::err("Only a PDF can be prepared for later sending.");
+            }
             let ready = match self
                 .db
                 .whatsapp
@@ -59,7 +58,7 @@ impl SendFileTool {
                 fingerprint: format!("prepare:{hash}:{}", canonical_json(args)),
                 step_key: approval_step_key("send_file", args),
                 session_allow: None,
-                facts: card::Facts::new(Step::default(), ""),
+                facts: card::Facts::always("Review who may send this PDF later."),
             }) != ApprovalOutcome::Allow
             {
                 return ToolOutput::err("No copy was prepared.");
@@ -75,7 +74,7 @@ impl SendFileTool {
             return ToolOutput::ok(text.clone(), text);
         }
         let Ok(names) = serde_json::from_value::<Vec<String>>(args["whatsapp"].clone()) else {
-            return ToolOutput::err("Choose the saved WhatsApp names to send this PDF to.");
+            return ToolOutput::err("Choose saved WhatsApp names for this file.");
         };
         let delivery = match self.db.whatsapp.select(&names) {
             Ok(d) => d,
@@ -84,8 +83,12 @@ impl SendFileTool {
         let size = format_decimal_bytes(bytes.len() as u64);
         let title = format!("Send {name} ({size}) on WhatsApp to {}", delivery.summary());
         let hash = format!("{:x}", Sha256::digest(&bytes));
+        let (kind, accepted, unconfirmed) = match media {
+            Media::Pdf => ("PDF", "whatsapp_pdf_accepted", "whatsapp_pdf_unconfirmed"),
+            Media::Png => ("PNG", "whatsapp_png_accepted", "whatsapp_png_unconfirmed"),
+        };
         let body = format!(
-            "{title}\nFrom: {place}\nCaption: {}\nPDF fingerprint: {}",
+            "{title}\nFrom: {place}\nCaption: {}\n{kind} fingerprint: {}",
             caption.unwrap_or("None"),
             &hash[..12]
         );
@@ -104,25 +107,54 @@ impl SendFileTool {
             ),
             step_key: approval_step_key("send_file", args),
             session_allow: None,
-            facts: card::Facts::new(Step::default(), ""),
+            facts: card::Facts::always("Review the file and recipients before sending."),
         });
         if answer != ApprovalOutcome::Allow {
             return ToolOutput::err("WhatsApp delivery was not approved. Nothing was sent.");
         }
         // Send the bytes the owner reviewed, never reopen a path after consent.
-        match delivery.send(name, &bytes, caption) {
+        let result = match media {
+            Media::Pdf => delivery.send(name, &bytes, caption),
+            Media::Png => delivery.send_png(name, &bytes, caption),
+        };
+        match result {
             Ok(names) => {
-                self.db
-                    .append_audit(&self.actor, "whatsapp_pdf_accepted", &hash);
+                self.db.append_audit(&self.actor, accepted, &hash);
                 let text = format!("WhatsApp accepted {name} for {names}.");
                 push_notice(&self.notices, MessageNotice::new("file_sent", text.clone()));
                 ToolOutput::ok(text.clone(), text)
             }
             Err(e) => {
-                self.db
-                    .append_audit(&self.actor, "whatsapp_pdf_unconfirmed", &hash);
+                self.db.append_audit(&self.actor, unconfirmed, &hash);
                 ToolOutput::err(e)
             }
+        }
+    }
+}
+
+enum Media {
+    Pdf,
+    Png,
+}
+
+impl Media {
+    fn check(name: &str, bytes: &[u8], caption: Option<&str>) -> Result<Self, &'static str> {
+        if name.chars().any(char::is_control)
+            || crate::job_files::text_holds_secret(bytes)
+            || caption.is_some_and(|c| c.chars().any(char::is_control))
+        {
+            return Err("Choose a file without secrets and a single-line caption.");
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".pdf") && eva_files::is_pdf(bytes) {
+            Ok(Self::Pdf)
+        } else if lower.ends_with(".png")
+            && bytes.len() <= crate::channels::linked::MAX_PNG_BYTES
+            && eva_files::image_type(bytes) == Some("image/png")
+        {
+            Ok(Self::Png)
+        } else {
+            Err("Choose a PDF or a PNG picture up to 8 MiB.")
         }
     }
 }

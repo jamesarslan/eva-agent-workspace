@@ -52,6 +52,11 @@ fn entry(id: &'static str, name: &'static str) -> Result<Entry, String> {
             "Which labels are cut off in this screenshot?",
             "Image conversion uses a local utility. Crop private details before sending an image to a model.",
         ),
+        "visuals" => (
+            "Make PNG charts, schedules, drawings and PDF documents.",
+            "Make a chart of daily hours and a printable PDF for the week.",
+            "Built in. Rendering runs locally. Other agents can connect with eva mcp visuals.",
+        ),
         "video" => (
             "Inspect a recording by time or trim a clip.",
             "Where in this recording does the error first appear?",

@@ -5,7 +5,7 @@ pub(crate) mod device;
 use ring::hmac;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::time::Duration;
 use transport::{Clients, Incoming};
 
@@ -13,6 +13,7 @@ const OFFLINE: &str = "Check the linked device and its local bridge.";
 const INVALID: &str = "Check the private linked device settings.";
 const WAIT: &str = "Waiting for the local bridge and a linked phone.";
 const READY: &str = "Connected. Only listed senders can start private chats.";
+pub(crate) const MAX_PNG_BYTES: usize = visual::MAX_BYTES;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,9 +22,25 @@ pub(super) struct Bridge {
     token: String,
     number: String,
     allowed: Vec<String>,
+    #[serde(skip)]
+    source: Option<std::path::PathBuf>,
 }
 
 impl Bridge {
+    // Managed devices close all old sessions on edit. External bridges
+    // instead have a file the operator can replace directly.
+    fn allows(&self, peer: &str) -> bool {
+        self.allowed.iter().any(|n| n == peer)
+            && self.source.as_ref().is_none_or(|path| {
+                load(path).is_ok_and(|new| {
+                    new.number == self.number
+                        && new.port == self.port
+                        && new.token == self.token
+                        && new.allowed.iter().any(|n| n == peer)
+                })
+            })
+    }
+
     fn validate(&self) -> Result<()> {
         if self.port < 1024
             || !(32..=256).contains(&self.token.len())
@@ -74,7 +91,7 @@ impl Bridge {
         let image = event["hasMedia"] == true
             && event["mediaType"] == "image"
             && event["nativeType"] == "imageMessage";
-        if !self.allowed.iter().any(|n| n == peer)
+        if !self.allows(peer)
             || !event["botIds"].as_array()?.iter().any(|n| n == &bot)
             || event["isGroup"] != false
             || event["fromOwner"] != false
@@ -113,6 +130,15 @@ impl Bridge {
     // Ask the loopback listener for its authentication proof before disclosing
     // the bridge token. Never follow a redirect or use a system proxy.
     fn request(&self, path: &str, body: Option<Value>) -> Result<Value> {
+        self.request_if(path, body, &|| true)
+    }
+
+    fn request_if(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Value> {
         let client = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .timeout(Duration::from_secs(8))
@@ -136,6 +162,10 @@ impl Bridge {
         }
         let key = hmac::Key::new(hmac::HMAC_SHA256, self.token.as_bytes());
         hmac::verify(&key, nonce.as_bytes(), &tag).map_err(|_| OFFLINE)?;
+        // The sender may have been removed while the bridge was responding.
+        if !current() {
+            return Err(INVALID);
+        }
         let url = format!("{base}/{path}");
         let auth = format!("Bearer {}", self.token);
         read(match body {
@@ -145,6 +175,53 @@ impl Bridge {
                 .send_json(data),
             None => client.get(&url).set("Authorization", &auth).call(),
         })
+    }
+}
+
+/// Keep one private temporary copy only for the duration of a send. Neither
+/// the file path nor the extension comes from a chat or a model response.
+struct Media {
+    file: tempfile::NamedTempFile,
+    kind: &'static str,
+}
+
+impl Media {
+    fn new(mime: &str, bytes: &[u8]) -> Result<Self> {
+        let (kind, suffix) = match mime {
+            "image/png"
+                if bytes.len() <= MAX_PNG_BYTES
+                    && eva_files::image_type(bytes) == Some("image/png") =>
+            {
+                ("image", ".png")
+            }
+            "application/pdf" if eva_files::is_pdf(bytes) => ("document", ".pdf"),
+            _ => return Err(INVALID),
+        };
+        let mut file = tempfile::Builder::new()
+            .suffix(suffix)
+            .tempfile()
+            .map_err(|_| NO_STORAGE)?;
+        file.write_all(bytes).map_err(|_| NO_STORAGE)?;
+        Ok(Self { file, kind })
+    }
+
+    fn send(
+        &self,
+        bridge: &Bridge,
+        peer: &str,
+        name: &str,
+        caption: Option<&str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let data = json!({"chatId":format!("{peer}@s.whatsapp.net"),"mediaType":self.kind,
+            "filePath":self.file.path(),"fileName":name,"caption":caption});
+        let reply = bridge.request_if("send-media", Some(data), &|| {
+            bridge.allows(peer) && current()
+        })?;
+        if reply["success"] != true || reply["messageId"].as_str().is_none_or(str::is_empty) {
+            return Err(OFFLINE);
+        }
+        Ok(())
     }
 }
 
@@ -175,11 +252,30 @@ impl Clients for Bridge {
             return Err(INVALID);
         }
         let data = json!({"chatId":format!("{}@s.whatsapp.net",link.peer),"message":text});
-        let reply = self.request("send", Some(data))?;
+        let reply = self.request_if("send", Some(data), &|| self.allows(&link.peer))?;
         if reply["success"] != true || reply["messageId"].as_str().is_none_or(str::is_empty) {
             return Err(OFFLINE);
         }
         Ok(())
+    }
+    fn send_visual(
+        &self,
+        link: &Link,
+        file: &eva_visuals::Rendered,
+        caption: &str,
+        current: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if link.kind != Kind::Whatsapp
+            || !link.id.starts_with("linked-")
+            || link.remote_id != self.number
+            || !self.allowed.contains(&link.peer)
+            || file.bytes.len() > visual::MAX_BYTES
+            || caption.encode_utf16().count() > visual::MAX_CAPTION
+        {
+            return Err(INVALID);
+        }
+        let media = Media::new(file.mime, &file.bytes)?;
+        media.send(self, &link.peer, file.filename, Some(caption), current)
     }
 }
 
@@ -215,9 +311,10 @@ fn load(path: &std::path::Path) -> Result<Bridge> {
     {
         return Err(INVALID);
     }
-    let bridge: Bridge =
+    let mut bridge: Bridge =
         serde_json::from_slice(&std::fs::read(path).map_err(|_| INVALID)?).map_err(|_| INVALID)?;
     bridge.validate()?;
+    bridge.source = Some(path.to_owned());
     Ok(bridge)
 }
 
@@ -310,12 +407,19 @@ mod tests {
             item["messageId"] = json!(field);
             events.push(item);
         }
-        let pdf = Arc::new(Mutex::new(Vec::new()));
-        let received = pdf.clone();
+        let media = Arc::new(Mutex::new(Vec::new()));
+        let received = media.clone();
         let app=Router::new()
             .route("/send-media",post(move |Json(v):Json<Value>|async move{
-                assert_eq!(v["mediaType"], "document");
-                assert_eq!(std::fs::read(v["filePath"].as_str().unwrap()).unwrap(), b"%PDF-1.7");
+                let bytes = std::fs::read(v["filePath"].as_str().unwrap()).unwrap();
+                if v["mediaType"] == "image" {
+                    assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
+                    assert_eq!(v["fileName"], "plan.png");
+                    assert_eq!(v["caption"], "Plan");
+                } else {
+                    assert_eq!(v["mediaType"], "document");
+                    assert_eq!(bytes, b"%PDF-1.7");
+                }
                 received.lock().unwrap().push(v["chatId"].as_str().unwrap().to_string());
                 Json(json!({"success":true,"messageId":"accepted"}))
             }))
@@ -384,12 +488,22 @@ mod tests {
             replies,
             ["15550120001@s.whatsapp.net", "15550120002@s.whatsapp.net"]
         );
+        let stored_bridge = bridge.clone();
         let store = hub.st.db.clone();
         tokio::task::spawn_blocking(move || device::check_delivery(bridge, store))
             .await
             .unwrap();
         replies.insert(0, replies[1].clone());
-        assert_eq!(*pdf.lock().unwrap(), replies);
+        replies.push(replies[0].clone());
+        assert_eq!(*media.lock().unwrap(), replies);
+        let mut removed = cfg;
+        removed["allowed"] = json!(["15550120002"]);
+        std::fs::write(&file, removed.to_string()).unwrap();
+        assert!(stored_bridge.incoming(&a).is_none());
+        assert!(stored_bridge.allows("15550120002"));
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod visual_tests;

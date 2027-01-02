@@ -1,6 +1,6 @@
-# Chat with Eva from Telegram or WhatsApp Business
+# Chat with Eva from Telegram or WhatsApp
 
-Choose **Telegram** for a private bot that needs no public address. Choose **WhatsApp Business** if you have a Meta app and can provide a public HTTPS callback. Both run in Eva on the computer that answers your messages. The computer needs to be awake.
+Choose a [linked WhatsApp device](#use-a-linked-whatsapp-device) on a Unix host for personal conversations with photo questions and visual replies. Choose **Telegram** for a private bot that needs no public address, or **WhatsApp Business** if you have a Meta app and can provide a public HTTPS callback. The computer that answers your messages needs to be awake.
 
 In **Settings → Messaging**, choose **Practice commands**. Follow the prompts to pick Scout, select Orbit, start a chat, return to an earlier one and stop a reply. This example runs in your browser. It sends no messages and needs no accounts, tokens or projects. The web preview shows two sample connections and cannot save changes.
 
@@ -8,9 +8,9 @@ In **Settings → Messaging**, choose **Practice commands**. Follow the prompts 
 
 Sign in as the owner of the computer running Eva. In **Models**, check that the assistant you want to use has a working default account. Paired chats support Eva Native or Classic with a text-only model, OMP and Pi. Other command-line agents cannot answer through a paired chat. OMP or Pi may require local setup or a vendor sign-in on that computer. Keep Eva running to receive messages.
 
-Each connection pairs with one person and has its own private text chats. Messages go through your messaging provider and can use model credits. The selected assistant uses its account defaults in **Plan** mode. A connection cannot read your other chat history, call plugins, approve actions, run commands or open a remote shell. For Telegram and WhatsApp Business, send plain text. A linked device set up in Settings also accepts photo questions as described below.
+Each person gets separate chats. Messages go through your messaging provider and can use model credits. The selected assistant uses its account defaults in **Plan** mode. A phone chat cannot read your other chat history, call plugins, approve actions, run commands or open a remote shell. Telegram and WhatsApp Business use plain text. A linked WhatsApp device can also [reply with a picture or PDF](#get-a-chart-picture-or-pdf-in-a-reply).
 
-**Allowed projects** starts with no folders. Select only the projects you want available to this connection, up to 32. Eva lists visible projects with folders that exist and are outside a sandbox.
+For Telegram and WhatsApp Business, **Allowed projects** starts with no folders. Select only the projects you want available to this connection, up to 32. Eva lists visible projects with folders that exist and are outside a sandbox. Linked WhatsApp chats have no project access.
 
 Use **Edit projects** on the connection to add or remove folders. Saving a change stops that connection’s current reply. A request already with the model may finish. Send `/projects` to check which folders are available. If the current one is no longer available, choose a different project or use `/project none`.
 
@@ -72,7 +72,6 @@ Install the upstream bridge with its dependencies in the usual Hermes checkout u
 1. Open **Settings → Messaging → Link WhatsApp**. Enter the dedicated number and one to eight people with country codes. Give each a different short name.
 2. Select **Show QR code**. On the dedicated phone open **Linked devices → Link a device**. Scan the private code in the original tab. If you linked a different phone, unlink it there before retrying.
 3. Send /where from an allowed number. Use **Edit people** or run **eva messaging senders** in a terminal on the host. Saving restarts the connection. Each person has a separate chat. The dashboard owner can see these chats. Models see their text.
-4. In an Eva Native chat with file delivery, ask to send an existing PDF over WhatsApp. Name everyone in one request. Review the file, caption and people on one approval card. A provider receipt means accepted for sending. It does not confirm delivery. If interrupted, check the phone before trying again.
 
 ### Personal WhatsApp chats
 
@@ -82,17 +81,35 @@ People on the list start with Eva only. Each person has separate chats and notes
 - Use **/remember I prefer short answers** or **Remember that I prefer short answers** to save a note. Use **/memory** to review, **/forget 1** to remove a note, or **/forget all** to clear the list. Up to 24 short notes follow this number across **/new** and go to its model. Clearing notes leaves earlier messages intact.
 - Use **/new** for a fresh conversation, **/chats** to list conversations and **/switch 1** to return to the first one.
 
+### Get a chart, picture or PDF in a reply
+
+Ask a question in the linked WhatsApp chat. Eva can choose a visual when it makes the answer clearer, or you can request one directly. For example, try these messages in the same conversation.
+
+1. “I studied 3 hours on Monday and 2 on Tuesday. Show my study hours as a chart.”
+2. “Tuesday was 4 hours. Update the chart and the total.”
+3. “Make a printable PDF with the corrected hours.”
+
+Eva can attach one [locally generated](batteries.md#make-a-chart-picture-or-pdf) PNG chart, schedule, simple illustration or PDF up to 8 MiB with a short caption. It goes only to the number that asked. Anyone on the list can receive these replies without **Can send ready PDFs** or an approval on the dashboard. The model supplies the content. It cannot open a saved file, choose another number or forward the result.
+
+The chat keeps the caption and the data used to create the attachment so the model can use them for a correction. Eva removes the temporary file after the send attempt. If the bridge’s answer is missing or unclear, Eva marks delivery as uncertain and does not retry automatically. Check WhatsApp before asking again. An accepted send does not confirm delivery or reading on the phone.
+
+### Send a PNG or PDF from Native Chat
+
+In an owner’s Native Chat with file delivery, ask Eva to create or use a PNG or PDF and send it on WhatsApp. Name everyone in one request, such as “Make a picture of this schedule and send it on WhatsApp to Home and Family.” Review the file, caption and recipients on one approval card. **Allow everything** still leaves this decision to you. Sending once does not make the file available to phone users for later sends.
+
 ### Send a ready PDF directly from WhatsApp
 
 In **Edit people**, turn on **Can send ready PDFs** for a trusted sender. The terminal command **eva messaging senders** offers **allow-pdf** and **deny-pdf**. This choice gives that number access to all current ready copies on this device. Someone who controls that phone can send them to any listed person without another approval. Leave it off for people who only need to chat or receive documents.
 
 In Native Chat, ask Eva to prepare a PDF for WhatsApp under a short title, such as **Travel guide**. Review the file, title and senders once. Eva saves a private copy for seven days. The same title replaces a previous copy. Up to 24 copies of up to 20 MiB each can be ready. Expired copies are removed when the list is used again. Unlinking in Eva removes the copies.
 
-From a trusted phone, send **/pdfs** to see ready titles. Send **Send travel guide to Family** or **Send travel guide to Home and Family**. A full number including the country code also works. Use the title as shown. A missing title or unknown recipient stops the whole request. Eva handles these direct messages before the model. The model cannot issue this command, read the folder or choose recipients.
+From a trusted phone, send **/pdfs** to see ready titles. Try **Send travel guide to Family** or **Send travel guide to Home and Family**. A full number including the country code also works. For an explicit delivery command use `/send travel guide to Family`. A missing title or unknown recipient stops the command. The model cannot issue it, read the folder or choose recipients.
+
+“Send me a chart to compare two days” goes to the model as a question. For an authorized sender with a matching ready title, “Send travel guide to me” uses the saved contact named **Me**. Use `/send` with the exact title and a listed name to avoid ambiguity.
 
 To stop, choose **Disconnect phone** and unlink the device on the phone. The bridge keeps its own session directory.
 
-### Use an independently managed bridge for text only
+### Use an independently managed bridge
 
 1. Use a separate, private session folder. Run the bridge’s pairing command with `--pair-only --mode bot --session` followed by that folder. Scan the code from **Linked devices** on the dedicated phone. Keep the QR code, session folder and credentials private.
 2. Run the same bridge with `--mode bot --session` and that folder, plus `--port` and an unused loopback port above 1023. Set `WHATSAPP_GROUP_POLICY=disabled`, `WHATSAPP_DM_POLICY=allowlist` and `WHATSAPP_ALLOWED_USERS` to a comma-separated list of sender numbers. Generate a fresh random `HERMES_WHATSAPP_BRIDGE_TOKEN` of at least 32 characters. Keep it in a private service configuration. Use a version that supports authenticated health, message and send requests with an authentication proof. Only Eva should poll this session.
@@ -104,7 +121,9 @@ To stop, choose **Disconnect phone** and unlink the device on the phone. The bri
 
 4. Set `EVA_LINKED_WHATSAPP` on the Eva service to the absolute path of that file. Restart Eva with its usual owner authentication. Check **Settings → Messaging → WhatsApp · Linked device** and refresh. Send `/where` from each listed phone. The first message also checks that the linked number matches the configuration.
 
-Each sender gets separate text chats and can use `/agents` and `/agent`. No project folders, commands on the computer, mailbox access or approvals are shared. The dashboard owner can read these chats. The selected model receives their text. The bridge can cache incoming attachments locally. Eva ignores them, group chats, outgoing echoes and senders without a matching phone identity. The bridge clears its queue when polled. An interruption can lose a message or reply. Check before resending.
+Each sender gets separate chats with Eva and can ask for pictures and PDFs. Visual replies need a bridge that supports authenticated `/send-media` requests and can read Eva’s private temporary file on the same host. Use the pairing flow in Settings for incoming photo questions, additional bots and prepared PDFs.
+
+No project folders, commands on the computer, mailbox access or approvals are shared. The dashboard owner can read these chats. The selected model receives their text. The bridge can cache incoming attachments locally. Eva ignores them, group chats, outgoing echoes and senders without a matching phone identity. The bridge clears its queue when polled. An interruption can lose a message or reply. Check before resending.
 
 To remove a sender, stop the bridge, update both lists and restart both services. To disconnect, stop the bridge, unlink the device on the phone, remove the Eva environment setting and restart Eva.
 

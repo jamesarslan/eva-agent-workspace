@@ -502,7 +502,7 @@ pub(crate) async fn verified_mode_owner(st: &AppState, peer: Peer, headers: &Hea
 fn hosted_terms(data: &mut Value) {
     data["hosted_full"] = json!(true);
     data["warning"] = json!(format!("On this hub, Eva Native can run commands and change files in this chat. Review any questions already waiting separately. {WARNING}"));
-    data["never"] = json!(format!("{NEVER} WhatsApp PDFs still need your approval."));
+    data["never"] = json!(format!("{NEVER} Sending a PDF or picture from this chat to WhatsApp still needs your approval."));
     data["confirmed"] = json!(false);
 }
 

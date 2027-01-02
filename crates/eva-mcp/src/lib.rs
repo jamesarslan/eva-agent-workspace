@@ -18,6 +18,7 @@ pub mod protocol;
 pub mod registry;
 pub mod server;
 pub mod tool;
+pub mod visuals;
 mod tool_list;
 mod transport;
 
