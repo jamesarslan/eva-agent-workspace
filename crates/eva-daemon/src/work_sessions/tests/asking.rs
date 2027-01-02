@@ -269,16 +269,25 @@ async fn access_changes_while_a_session_runs_and_never_above_the_level() {
     assert_eq!(changes, 2);
 
     eva_worklevel::set(&db.data_dir(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
-    let request = CreateWorkSessionRequest { trust_mode: Some("turbo".into()), ..native_request(&id) };
+    let before = crate::work_sessions::db_get_profile(&db, &id).unwrap();
+    let request = CreateWorkSessionRequest { trust_mode: Some("turbo".into()), session_only: false, ..native_request(&id) };
     let other = mgr.create_session("owner", request).await.unwrap().id;
-    let now = mgr.session_access(&other).unwrap();
-    assert_eq!(now["effective_trust_mode"], "turbo");
-    assert_eq!(now["access"], "Allow everything");
+    assert_eq!(crate::work_sessions::db_get_profile(&db, &id).unwrap(), before);
+    assert_eq!(mgr.session_access(&other).unwrap()["everything"], true);
+    assert_eq!(mgr.mode_label(&other), Some("Allow everything"));
+    db.open_conn().unwrap().execute_batch(
+        "CREATE TRIGGER reject_change BEFORE UPDATE OF trust_mode ON work_sessions
+         BEGIN SELECT RAISE(ABORT,'storage unavailable'); END;"
+    ).unwrap();
+    assert!(mgr.change_access("owner", &other, "strict").is_err());
+    assert_eq!(mgr.mode_label(&other), Some("Allow everything"), "neither half of a failed change may take effect");
+    db.open_conn().unwrap().execute_batch("DROP TRIGGER reject_change").unwrap();
     eva_worklevel::set(&db.data_dir(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
-    let now = mgr.session_access(&other).unwrap();
-    assert_eq!(now["trust_mode"], "turbo");
-    assert_eq!(now["effective_trust_mode"], "experienced_engineer");
-    assert_eq!(now["access"], "Smart");
+    assert_eq!(mgr.session_access(&other).unwrap()["everything"], false);
+    assert_eq!(mgr.mode_label(&other), Some("Smart"));
+    eva_worklevel::set(&db.data_dir(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+    assert!(db.ask_again(&Scope::Work(other.clone())));
+    assert_eq!(mgr.mode_label(&other), Some("Smart"), "a revoked grant cannot fall back to Turbo");
     mgr.end_session("owner", &other).await.unwrap();
 
     let plain = CreateWorkSessionRequest { native_tools: false, ..native_request(&id) };
@@ -318,7 +327,7 @@ async fn native_read_only_runs_project_readers_and_blocks_every_action_even_at_t
     assert_eq!(mgr.session_access(&sid).unwrap()["access"], "Read only");
     assert_eq!(mgr.mode_label(&sid), Some("Read only"));
     assert!(mgr.cannot_stop_asking(&sid).is_some());
-    assert!(live.stop_asking("owner", Default::default()).is_err());
+    assert!(mgr.allow_for_session("owner", &sid, Default::default()).is_err());
     assert!(!db.asking_is_off(&live.scope()));
     assert_eq!(mgr.session_apps(&sid).unwrap()["apps"]["can_add"], false);
     assert_eq!(mgr.session_apps(&sid).unwrap()["apps"]["apps"], json!([]));

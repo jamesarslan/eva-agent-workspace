@@ -391,7 +391,7 @@ impl TrustMode {
             Self::Ask => "The Ask for changes trust mode",
             Self::Edits => "Accept edits",
             Self::ExperiencedEngineer => "Smart access",
-            Self::Turbo => "Allow everything as a saved choice",
+            Self::Turbo => "Allow everything for this session",
         }
     }
 
@@ -952,6 +952,7 @@ struct Launch {
     audit: String,
     elsewhere: bool,
     everything: Option<eva_approvals::Boxes>,
+    turbo_only: bool,
 }
 
 /// What goes with the words of a message.
@@ -1481,6 +1482,16 @@ pub(crate) fn compact_text_deltas(conn: &Connection, session_id: &str) -> rusqli
     Ok(count)
 }
 
+// Older versions saved Turbo as an ordinary mode. A project, copy or resumed
+// session cannot stand in for the owner's revocable grant.
+fn stored_access(raw: String) -> String {
+    if TrustMode::parse(&raw) == Ok(TrustMode::Turbo) {
+        TrustMode::ExperiencedEngineer.as_str().into()
+    } else {
+        raw
+    }
+}
+
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
     let harness: String = r.get(4)?;
     let native_tools = harness=="eva" && r.get::<_, i64>(21)? == 1;
@@ -1488,7 +1499,7 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
         .unwrap_or(HarnessKind::Eva)
         .capabilities();
     if native_tools { caps.native_approvals = true; }
-    let trust_mode: String = r.get(6)?;
+    let trust_mode = stored_access(r.get(6)?);
     Ok(WorkSession {
         native_tools,
         access: crate::work_policy::access_label(
@@ -2004,7 +2015,7 @@ pub fn db_get_profile(db: &EvaDb, project_id: &str) -> Result<Option<WorkSession
                 project_id: r.get(0)?,
                 harness: r.get(1)?,
                 preset: r.get(2)?,
-                trust_mode: r.get(3)?,
+                trust_mode: stored_access(r.get(3)?),
                 advisor: r.get::<_, i64>(4)? != 0,
                 worktree: r.get::<_, i64>(5)? != 0,
                 updated_at: r.get(6)?,
@@ -2032,7 +2043,7 @@ pub fn db_list_profiles(db: &EvaDb) -> Result<HashMap<String, WorkSessionProfile
                 project_id: r.get(0)?,
                 harness: r.get(1)?,
                 preset: r.get(2)?,
-                trust_mode: r.get(3)?,
+                trust_mode: stored_access(r.get(3)?),
                 advisor: r.get::<_, i64>(4)? != 0,
                 worktree: r.get::<_, i64>(5)? != 0,
                 updated_at: r.get(6)?,
@@ -3732,7 +3743,6 @@ impl WorkSessionManager {
         };
 
         let requested = req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let session_only = req.session_only || requested == Some(OMP_SESSION_TRUST);
         // Nobody chose a mode for this session, nor for the project or the conversation.
         let mut usual = false;
         let trust_mode = match requested {
@@ -3764,6 +3774,24 @@ impl WorkSessionManager {
                     TrustMode::default_for_level(work_level)
                 }),
         };
+        // Both the CLI and the launcher use the same revocable, owner-scoped
+        // grant. Never write it into a profile or the underlying session mode.
+        let turbo_only = trust_mode == TrustMode::Turbo;
+        let trust_mode = if turbo_only {
+            check_trust_ceiling(trust_mode, work_level).map_err(WorkSessionError::Forbidden)?;
+            if req.allow_everything.0.is_some() {
+                return Err(WorkSessionError::bad_request("invalid_trust_mode", "Choose either Turbo or Allow everything, not both."));
+            }
+            req.allow_everything.0 = Some(Default::default());
+            TrustMode::ExperiencedEngineer
+        } else {
+            trust_mode
+        };
+        let session_only = req.session_only || requested == Some(OMP_SESSION_TRUST) || req.allow_everything.0.is_some();
+        if req.allow_everything.0.is_some() && (bounds.earlier.is_some() || req.assignment.is_some()) {
+            return Err(WorkSessionError::conflict("cannot_stop_asking",
+                "Keep the earlier permission limits or start a new session without the previous conversation or assignment."));
+        }
         let judged = match harness {
             HarnessKind::Eva => native_models.first().map(crate::second_look::working),
             HarnessKind::Omp => Some(crate::second_look::working_omp(&self.db, &model_connection, req.agent_model.as_deref().unwrap_or_default())),
@@ -3796,6 +3824,22 @@ impl WorkSessionManager {
         // 5. Enforce eva-worklevel ceiling (403 Forbidden if above computer ceiling).
         if let Err(refusal) = check_trust_ceiling(trust_mode, work_level) {
             return Err(WorkSessionError::Forbidden(refusal));
+        }
+        // Use the same choices as the live picker. Otherwise e.g. "ask"
+        // silently runs Codex with its own settings, without asking Eva.
+        if harness == HarnessKind::Freehand {
+            eva_worklevel::check_ceiling(work_level, WorkLevel::Balanced, harness.label())
+                .map_err(WorkSessionError::Forbidden)?;
+        }
+        if matches!(harness, HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Freehand)
+            && !crate::work_policy::access_options(harness, work_level).iter()
+                .any(|option| option.allowed && option.id == trust_mode.as_str())
+        {
+            return Err(WorkSessionError::bad_request("invalid_trust_mode", if harness == HarnessKind::Freehand {
+                "FreeHand only uses its own settings. Choose Smart or a different agent."
+            } else {
+                "This agent cannot ask Eva before each change. Choose Read only (strict), project edits (edits), or its own settings (smart)."
+            }));
         }
 
         let advisor = req
@@ -3927,11 +3971,6 @@ impl WorkSessionManager {
         } else {
             None
         };
-        // FreeHand runs commands without asking, whatever the trust mode says.
-        if harness == HarnessKind::Freehand {
-            eva_worklevel::check_ceiling(work_level, WorkLevel::Balanced, harness.label())
-                .map_err(WorkSessionError::Forbidden)?;
-        }
         let expected = self.omp_target(harness.as_str(), &model_connection, &preset, req.omp_primary.as_ref()).await?;
         if let Some(reviewed) = req.omp_tool_model.as_deref() {
             if expected.as_ref().map(|p| p.selector.as_str()) != Some(reviewed) {
@@ -4103,6 +4142,7 @@ impl WorkSessionManager {
             ),
             elsewhere: req.written_elsewhere || actor == crate::other_evas::free::ANOTHER_EVA,
             everything: req.allow_everything.0,
+            turbo_only,
         };
         let prompt = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
@@ -4152,7 +4192,7 @@ impl WorkSessionManager {
     /// Start the agent of a new session, up to where it takes its first message. The start is a large
     /// future, so it goes on the heap: the callers of these functions sit deep in the stack.
     async fn launch(self: &Arc<Self>, live: &Arc<LiveWorkSession>, launch: Launch) -> Result<(), WorkSessionError> {
-        let Launch { actor, resume, revision, selected, plugins, judged, audit, elsewhere, everything } = launch;
+        let Launch { actor, resume, revision, selected, plugins, judged, audit, elsewhere, everything, turbo_only } = launch;
         self.start_driver(live, resume.as_deref(), None, revision, selected, plugins)
             .await
             .map_err(|err| WorkSessionError::conflict("driver_start_failed", err))?;
@@ -4172,7 +4212,8 @@ impl WorkSessionManager {
         }
         // Before the first message, so that not even its first step waits for an answer.
         if let Some(boxes) = everything {
-            live.stop_asking(&actor, boxes).map_err(WorkSessionError::Internal)?;
+            live.stop_asking(&actor, boxes, turbo_only).map_err(WorkSessionError::Internal)?;
+            live.show_asking();
         }
         self.open_the_door(live).await;
         Ok(())
@@ -4720,8 +4761,7 @@ impl WorkSessionManager {
             while let Some(mut ev) = ev_rx.recv().await {
                 calls.note(&ev);
                 if let Some(file) = settings.as_mut().filter(|_| omp_settings::Overlay::due(&ev)) {
-                    let turbo = live.trust_mode().clamped_to(mgr.current_work_level()) == TrustMode::Turbo;
-                    if !turbo && !file.still_fits().await {
+                    if !file.still_fits().await {
                         client.kill().await;
                         mgr.handle_harness_exit(&live, omp_settings::CHANGED, None, &[]).await;
                         return;
@@ -7306,7 +7346,7 @@ pub(crate) mod tests {
         assert_eq!(TrustMode::Turbo.clamped_to(WorkLevel::Balanced), TrustMode::ExperiencedEngineer);
         assert_eq!(TrustMode::Turbo.clamped_to(WorkLevel::Safe), TrustMode::Strict);
 
-        // A saved "Turbo" is "Allow everything" with both groups left on: it asks before what cannot
+        // A request for Turbo means "Allow everything" with both groups on: it asks before what cannot
         // be taken back for others, and all else runs. The guards are back once the level is lowered.
         assert!(matches!(
             evaluate_policy(TrustMode::Turbo, WorkLevel::Turbo, &empty, proj, "bash", "git push --force origin main"),
@@ -7564,6 +7604,31 @@ pub(crate) mod tests {
         assert_eq!(trial.trust_mode, "ask");
         mgr.end_session("owner", &trial.id).await.unwrap();
         assert_eq!(db_get_profile(&db, &project).unwrap().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn legacy_turbo_is_not_a_project_grant_and_unsupported_agent_modes_stop_before_launch() {
+        let home = TestHome::new("legacy-access");
+        let (mgr, db, project) = test_manager(&home);
+        eva_worklevel::set(&db.data_dir(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+        db.open_conn().unwrap().execute(
+            "INSERT INTO work_session_profiles(project_id,harness,trust_mode,updated_at) VALUES(?1,'eva','bypass_all','now')",
+            [&project],
+        ).unwrap();
+        assert_eq!(db_list_profiles(&db).unwrap()[&project].trust_mode, "experienced_engineer");
+        let request = |agent: &str, access: Option<&str>| CreateWorkSessionRequest {
+            project_id: Some(project.clone()), harness: Some(agent.into()), trust_mode: access.map(str::to_owned),
+            session_only: true, ..Default::default()
+        };
+        for (agent, access) in [("claude","ask"), ("codex","ask"), ("freehand","strict")] {
+            assert!(matches!(mgr.create_session("owner", request(agent, Some(access))).await,
+                Err(WorkSessionError::BadRequest { code: "invalid_trust_mode", .. })));
+        }
+        assert!(db_list_sessions(&db, 1).unwrap().is_empty());
+        let next = mgr.create_session("owner", request("eva", None)).await.unwrap();
+        assert_eq!(next.trust_mode, "experienced_engineer");
+        assert!(!db.asking_is_off(&crate::asking_off::Scope::Work(next.id.clone())));
+        mgr.end_session("owner", &next.id).await.unwrap();
     }
 
     /// Like eva-d starting again on the same database: boot recovery, then a new manager.

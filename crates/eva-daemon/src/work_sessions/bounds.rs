@@ -41,6 +41,7 @@ impl Bounds {
 fn earlier(conn: &Connection, conversation: &str) -> rusqlite::Result<Option<(bool, TrustMode)>> {
     let sql = "SELECT sandbox_enabled, trust_mode FROM work_sessions WHERE harness_session_id=?1 AND ?1<>'' ORDER BY updated_at DESC, rowid DESC LIMIT 1";
     // An access that this Eva does not know is the one that asks most.
-    let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, TrustMode::parse(&r.get::<_, String>(1)?).unwrap_or(TrustMode::Strict)));
+    let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, TrustMode::parse(&r.get::<_, String>(1)?)
+        .unwrap_or(TrustMode::Strict).min(TrustMode::ExperiencedEngineer)));
     conn.query_row(sql, [conversation], read).optional()
 }

@@ -122,7 +122,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE TABLE IF NOT EXISTS written_elsewhere (session TEXT PRIMARY KEY);",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    crate::memory::add_column(conn, "asking_off", "turbo_only", "INTEGER NOT NULL DEFAULT 0")
 }
 
 /// Forget the automatic answers of a chat that is deleted for good.
@@ -132,6 +133,11 @@ pub(crate) fn forget_chat(conn: &Connection, dot: &str, thread: &str) -> Result<
         conn.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [&key]).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Can also run inside the transaction that changes a Work session's mode.
+pub(crate) fn revoke(conn: &Connection, scope: &Scope) -> rusqlite::Result<bool> {
+    conn.execute("UPDATE asking_off SET is_on = 0 WHERE is_on = 1 AND scope = ?1", [scope.key()]).map(|rows| rows > 0)
 }
 
 /// Ask again in a chat that moves to another project, together with the move.
@@ -167,9 +173,10 @@ impl EvaDb {
 
     fn saved_permission(&self, scope: &Scope) -> Result<Option<Permission>, String> {
         self.open_conn()?
-            .query_row("SELECT actor, since, in_my_name, deletes, is_on FROM asking_off WHERE scope = ?1", [scope.key()], |r| {
+            .query_row("SELECT actor, since, in_my_name, deletes, is_on, turbo_only FROM asking_off WHERE scope = ?1", [scope.key()], |r| {
                 let boxes = Boxes { in_my_name: r.get(2)?, deletes: r.get(3)? };
-                Ok(Permission { actor: r.get(0)?, since: r.get(1)?, boxes, on: r.get(4)? })
+                let on = r.get::<_, bool>(4)? && (!r.get::<_, bool>(5)? || self.level() == WorkLevel::Turbo);
+                Ok(Permission { actor: r.get(0)?, since: r.get(1)?, boxes, on })
             })
             .optional()
             .map_err(|e| e.to_string())
@@ -200,12 +207,16 @@ impl EvaDb {
 
     /// Stop asking in this chat or session, or change what it still asks about.
     pub(crate) fn stop_asking(&self, scope: &Scope, actor: &str, boxes: Boxes) -> Result<(), String> {
+        self.save_permission(scope, actor, boxes, false)
+    }
+
+    pub(crate) fn save_permission(&self, scope: &Scope, actor: &str, boxes: Boxes, turbo_only: bool) -> Result<(), String> {
         self.open_conn()?
             .execute(
-                "INSERT INTO asking_off (scope, actor, since, in_my_name, deletes, is_on) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                "INSERT INTO asking_off (scope, actor, since, in_my_name, deletes, is_on, turbo_only) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
                  ON CONFLICT(scope) DO UPDATE SET actor = ?2, since = CASE is_on WHEN 1 THEN since ELSE ?3 END,
-                 in_my_name = ?4, deletes = ?5, is_on = 1",
-                params![scope.key(), actor, now_iso(), boxes.in_my_name, boxes.deletes],
+                 in_my_name = ?4, deletes = ?5, is_on = 1, turbo_only = ?6",
+                params![scope.key(), actor, now_iso(), boxes.in_my_name, boxes.deletes, turbo_only],
             )
             .map_err(|e| format!("Eva could not save this choice: {e}"))?;
         let words = format!("{} in_my_name={} deletes={}", scope.in_log(self), boxes.in_my_name, boxes.deletes);
@@ -221,13 +232,10 @@ impl EvaDb {
         if let Scope::Chat { dot, thread } = scope {
             let _ = self.clear_scoped_chat_session_allows(dot, thread);
         }
-        let done = self.open_conn().and_then(|conn| {
-            conn.execute("UPDATE asking_off SET is_on = 0 WHERE is_on = 1 AND scope = ?1", [scope.key()]).map_err(|e| e.to_string())
-        });
-        done.unwrap_or_else(|e| {
+        self.open_conn().and_then(|conn| revoke(&conn, scope).map_err(|e| e.to_string())).unwrap_or_else(|e| {
             eprintln!("asking_off: could not save that Eva asks again: {e}");
-            0
-        }) > 0
+            false
+        })
     }
 
     /// Ask again in every session that another Eva started here. These are their ids.
@@ -591,10 +599,13 @@ pub(crate) async fn api_start(State(mut st): State<AppState>, peer: Peer, header
     if st.db.level() < WorkLevel::Balanced {
         return refuse(StatusCode::CONFLICT, "above_work_level", too_safe());
     }
-    if let (Scope::Work(id), Some(work)) = (&scope, &st.work_sessions) {
-        if let Some(why) = work.cannot_stop_asking(id) {
+    if let Scope::Work(id) = &scope {
+        let Some(work) = &st.work_sessions else { return bad_target() };
+        if let Err(why) = work.allow_for_session(&actor, id, target.boxes()) {
             return refuse(StatusCode::CONFLICT, "cannot_stop_asking", why);
         }
+        work.answer_waiting(id).await;
+        return shown(&st, &scope, true, false);
     }
     if let Scope::Computer { target, .. } = &scope {
         scope = match free::scope_for_yes(&st.db, target) {
@@ -607,17 +618,16 @@ pub(crate) async fn api_start(State(mut st): State<AppState>, peer: Peer, header
     if let Err(e) = st.db.stop_asking(&scope, who, boxes) {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e);
     }
-    match (&scope, &st.work_sessions) {
-        (Scope::Work(id), Some(work)) => work.answer_waiting(id).await,
-        (Scope::Chat { .. }, _) if hosted => return shown(&st, &scope, true, true),
-        (Scope::Chat { .. }, _) => {
+    match &scope {
+        Scope::Chat { .. } if hosted => return shown(&st, &scope, true, true),
+        Scope::Chat { .. } => {
             let (db, waiting) = (st.db.clone(), scope.clone());
             let answer = move || crate::approvals_exec::answer_waiting(&db, &waiting, Mode::Everything(boxes));
             let _ = tokio::task::spawn_blocking(answer).await;
         }
-        (Scope::Work(_), None) => return bad_target(),
+        Scope::Work(_) => unreachable!("Work grants are saved under the session lock"),
         // Counts from the next step on.
-        (Scope::Computer { .. } | Scope::OtherEvas, _) => {}
+        Scope::Computer { .. } | Scope::OtherEvas => {}
     }
     shown(&st, &scope, true, false)
 }
@@ -632,7 +642,14 @@ pub(crate) async fn api_end(State(mut st): State<AppState>, peer: Peer, headers:
         Ok(scope) => scope,
         Err(refused) => return refused,
     };
-    let was_off = st.db.ask_again(&scope);
+    let was_off = if matches!(scope, Scope::Work(_)) {
+        match st.db.open_conn().and_then(|conn| revoke(&conn, &scope).map_err(|e| e.to_string())) {
+            Ok(off) => off,
+            Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e),
+        }
+    } else {
+        st.db.ask_again(&scope)
+    };
     let revoked = match (&scope, &st.work_sessions) {
         (Scope::Work(id), Some(work)) => work.asks_again(id),
         (Scope::OtherEvas, _) if was_off => {

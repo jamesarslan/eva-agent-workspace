@@ -2638,6 +2638,8 @@ For the same apps, `recordings` in `GET /api/overview` stays with `enabled` as `
 
 Codex, Claude Code and FreeHand cannot ask Eva before a step. `agent_access` in the same reply lists what each of them offers, with the same fields. A session has the label of its choice in `access`, for example `Read only`. It also has `current_model` and `current_effort` (what the agent last reported, or empty) and `archived`.
 
+Send `session_only: true` to leave the project profile untouched. `session_turbo: true` in the presets response means `trust_mode: "turbo"` requires the same owner check as `allow_everything` and the Turbo computer level. Use one field or the other. Neither launch saves a project default. Turbo grants run over a Smart base mode. Read `everything` on the session's `/access` endpoint for the active grant. A launch with unsupported access fails instead of substituting a program's own permissions.
+
 ### Approval requests
 
 `approval_request` events and the `pending_approvals` of a session carry, next to `title` and `detail` (OMP's dialog text, unchanged):

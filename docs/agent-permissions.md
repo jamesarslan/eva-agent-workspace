@@ -29,7 +29,7 @@ These are source comparisons for the revisions linked below. They describe parti
 
 - The **computer level** sets a ceiling. A computer at Turbo can still run a **Read only** session. Lowering the level can narrow a saved choice. The Work menu shows the effective mode.
 - **Allow everything** in the message box is a grant for this conversation or session. Review the warning and the two groups of exceptions. [The owner and scope checks](../crates/eva-daemon/src/work_sessions/asking.rs) still apply.
-- [`eva work start PROJECT --yolo`](../crates/eva-cli/src/work_cmd.rs) requests `--trust turbo`. This requires Turbo on the computer and can change the project's saved choice. Add `--once` to leave the project defaults intact. The policy still checks protected actions. Other programs retain their own permission controls.
+- [`eva work start PROJECT --yolo`](../crates/eva-cli/src/work_cmd.rs) requests `--trust turbo`. This requires Turbo on the computer. The grant belongs to one session and turning it off restores Smart or the computer’s stricter limit. It cannot change the project's saved choice. The policy still checks protected actions. Other programs retain their own permission controls.
 - A project folder is the starting directory for commands. Use an [OS sandbox](work.md) when commands need operating system limits. Eva can decide only the operations an external program submits for approval. [Access by agent](work.md#access-for-each-agent)
 
 ## What carries over to another session?

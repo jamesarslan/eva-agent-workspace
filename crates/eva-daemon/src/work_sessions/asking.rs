@@ -69,16 +69,14 @@ impl LiveWorkSession {
         self.inner.lock().map(|mut inner| inner.clear_grants()).unwrap_or(false)
     }
 
-    /// The owner chose this together with Start.
-    pub(super) fn stop_asking(&self, actor: &str, boxes: Boxes) -> Result<(), String> {
+    /// Check eligibility under the same lock as mode changes and new writers.
+    pub(super) fn stop_asking(&self, actor: &str, boxes: Boxes, turbo_only: bool) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if self.trust_mode() == super::TrustMode::ReadOnly {
-            return Err(super::native::READ_ONLY_ASKING.into());
+        if let Some(why) = self.cannot_stop_asking_locked(&inner) {
+            return Err(why.into());
         }
-        self.db.stop_asking(&self.scope(), actor, boxes)?;
+        self.db.save_permission(&self.scope(), actor, boxes, turbo_only)?;
         inner.clear_grants();
-        drop(inner);
-        self.show_asking();
         Ok(())
     }
 
@@ -214,6 +212,9 @@ impl LiveWorkSession {
         if self.trust_mode() == super::TrustMode::ReadOnly {
             return Some(super::native::READ_ONLY_ASKING);
         }
+        if self.assignment.is_some() {
+            return Some("This job keeps the access you reviewed before starting it.");
+        }
         if let Some(why) = has_no_questions(self.harness, self.native_tools) {
             return Some(why);
         }
@@ -345,6 +346,10 @@ fn note_elsewhere(db: &crate::db::EvaDb, session: &str) {
 }
 
 impl WorkSessionManager {
+    pub(crate) fn allow_for_session(&self, actor: &str, id: &str, boxes: Boxes) -> Result<(), String> {
+        self.get_live(id).ok_or(NOT_RUNNING)?.stop_asking(actor, boxes, false)
+    }
+
     /// Why "Allow everything" is not on offer in this session, in a sentence.
     pub(crate) fn cannot_stop_asking(&self, id: &str) -> Option<String> {
         match self.get_live(id) {

@@ -158,6 +158,12 @@ async fn only_the_owner_at_this_computer_starts_a_session_that_does_not_ask() {
     let sessions = || work.list_sessions(5).unwrap().len();
 
     let elsewhere: Vec<_> = owner(&base).into_iter().filter(|(name, _)| *name != "X-Eva-Agent").collect();
+    at(&st.db, WorkLevel::Turbo);
+    for mode in ["turbo", " bypass ", "FULL_AUTO", "bypass_all"] {
+        let body = json!({"project_id": project.id, "harness": "eva", "preset": "lane:desk", "native_tools": true, "trust_mode": mode});
+        let (code, answer) = call("POST", format!("{base}/api/local/work-sessions"), elsewhere.clone(), Some(body)).await;
+        assert_eq!((code, &answer["code"], sessions()), (403, &json!("cannot_stop_asking"), 0), "{answer}");
+    }
     let (code, answer) = start(elsewhere).await;
     assert_eq!((code, &answer["code"], sessions()), (403, &json!("cannot_stop_asking"), 0), "{answer}");
     at(&st.db, WorkLevel::Safe);

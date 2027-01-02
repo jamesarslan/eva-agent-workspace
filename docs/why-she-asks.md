@@ -68,7 +68,7 @@ This gives Eva full access to commands, folders and the network until you quit o
 
 The first time, Eva asks you to confirm. She still refuses to wipe the disk or your home folder, and to change herself. Use `/mode full here` to save this choice in one folder and `/mode full never` to remove it. Only use full access where you can afford to lose the files.
 
-Local full access does not carry over to agents or routines. In [Work](commands.md#eva-work-and-eva-preset), `eva work start demo-repo --yolo --once` requests Turbo for one session. It needs Turbo on that computer. Without `--once` it can save that choice for the project. The other agent's own approval checks still apply.
+Local full access does not carry over to agents or routines. In [Work](commands.md#eva-work-and-eva-preset), `eva work start demo-repo --yolo` requests Turbo for one session. It needs Turbo on that computer and never saves the grant for the project. The other agent's own approval checks still apply.
 
 ## One app that asks too often
 

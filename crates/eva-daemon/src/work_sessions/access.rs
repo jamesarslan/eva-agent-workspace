@@ -79,17 +79,18 @@ impl WorkSessionManager {
                 "Finish or stop the turn and clear any waiting messages before switching Read only."));
         }
         // One mode counts at a time, so another choice ends "Allow everything".
-        let revoked = self.db.ask_again(&live.scope());
-        if changed {
-            self.db
-                .open_conn()
-                .and_then(|conn| {
-                    conn.execute("UPDATE work_sessions SET trust_mode = ?1 WHERE id = ?2", params![mode.as_str(), id])
-                        .map_err(|e| e.to_string())
-                })
-                .map_err(WorkSessionError::Internal)?;
-            *access = mode;
-        }
+        let save = |mut conn: rusqlite::Connection| -> rusqlite::Result<bool> {
+            let tx = conn.transaction()?;
+            let revoked = crate::asking_off::revoke(&tx, &live.scope())?;
+            if changed {
+                tx.execute("UPDATE work_sessions SET trust_mode = ?1 WHERE id = ?2", params![mode.as_str(), id])?;
+            }
+            tx.commit()?;
+            Ok(revoked)
+        };
+        let revoked = save(self.db.open_conn().map_err(WorkSessionError::Internal)?)
+            .map_err(|e| WorkSessionError::Internal(e.to_string()))?;
+        *access = mode;
         if changed || revoked {
             inner.clear_grants();
         }

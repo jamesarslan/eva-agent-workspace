@@ -281,6 +281,7 @@ fn launch_access(manager: &WorkSessionManager) -> Value {
         "session_choice": true,
         "agent_model": true,
         "session_only_launch": true,
+        "session_turbo": true,
         "omp_preset_tools": true,
         "omp_full_tools": true,
         "omp_skills": true,
@@ -631,7 +632,9 @@ async fn api_create_work_session(
         && headers.get("x-eva-agent").is_some_and(|v| v == "active")
         && crate::work_access::verified(&st.cfg, level, peer.clone(), &headers, true).await;
     body.written_elsewhere = !hub && written_elsewhere(peer.clone(), &headers);
-    if body.allow_everything.0.is_some() && !hub {
+    let turbo = body.trust_mode.as_deref().and_then(|mode| crate::work_sessions::TrustMode::parse(mode).ok())
+        == Some(crate::work_sessions::TrustMode::Turbo);
+    if (body.allow_everything.0.is_some() || turbo) && !hub {
         if let Some(why) = crate::asking_off::why_not(&st.cfg, level, peer, &headers, &actor) {
             return crate::asking_off::refuse(StatusCode::FORBIDDEN, "cannot_stop_asking", why);
         }
