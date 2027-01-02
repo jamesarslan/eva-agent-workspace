@@ -14,7 +14,8 @@
       row("demo/free", "Demo Free", { free: true, images: true }),
       ...Array.from({ length: 600 }, (_, n) => row("maker/model-" + n, "Maker Model " + n, { efforts: ["low"], default_effort: "low" })),
     ], { kind: "openrouter", can_refresh: true, can_add: true }),
-    menuKit.account("host:claude", "Claude plan", ["claude", "Claude Code"], [menuKit.row("sonnet", "Demo Sonnet", { engine: "claude", model: "sonnet" })]),
+    menuKit.account("host:claude", "Claude plan", ["claude", "Claude Code"], [menuKit.row("sonnet", "Demo Sonnet", { engine: "claude", model: "sonnet" })],
+      {kind:"claude", problem:"Sign in again.", fix:"sign_in"}),
   ], current: { chat: { account: "shared:studio", model: "demo/coder", effort: "high", label: "Demo Coder", engine: "Eva Native", route: { engine: "harness", profile: "shared:studio", model: "" } } } };
   const hidden = menuKit.account("shared:studio", "Studio router", eva, [row("rare/one", "Rare One", { on: false, route: null })], { kind: "openrouter" });
   window.fetch = async (target, options = {}) => {
@@ -64,6 +65,8 @@
     check(list().join() === "Maker Model 599", "wrong search: " + list());
     type("claude");
     check(list().join() === "Demo Sonnet", "an account is not found by its name: " + list());
+    check(root().innerText.includes("Sign in again.") && root().querySelector('a[href="#/models?repair=host%3Aclaude"]'),
+      "search hid a known problem with the subscription");
     type("nothing like this");
     check(root().innerText.includes("Add it below when you know its ID"), "an empty search says nothing");
     type("rare");
@@ -72,6 +75,13 @@
 
     // Filters and accounts narrow the list and say so.
     tool("filters").click();
+    tick('[data-filter="plans"]');
+    check(list().join() === "Demo Sonnet", "subscriptions included a key or local model");
+    tick('[data-filter="ready"]');
+    check(list().length === 0, "a known sign-in failure was shown as ready");
+    tick('[data-filter="plans"]');
+    check(list().length === 603, "other working accounts disappeared");
+    tick('[data-filter="ready"]');
     tick('[data-filter="free"]');
     check(list().join() === "Desk Small,Demo Free" && label("filters") === "Filter · 1", "wrong free models: " + list());
     tick('[data-filter="images"]');

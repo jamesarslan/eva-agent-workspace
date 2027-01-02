@@ -101,6 +101,8 @@ import {
   resumeLocalSession,
   fetchCustomMcpServers,
   createCustomMcpServer,
+  editCustomMcpServer,
+  setCustomMcpCommandApproval,
   setCustomMcpServerEnabled,
   validateCustomMcpServer,
   deleteCustomMcpServer,
@@ -729,21 +731,7 @@ const state = {
   pluginTogglingHarnessId: "",
   pluginAccountActionErrors: {},
   // Custom MCP servers
-  mcpLoading: false,
-  mcpUnavailable: false,
-  mcpError: "",
-  mcpServers: null,
-  mcpForm: { kind: "stdio", id: "", name: "", command: "", args: "", url: "" },
-  mcpAdding: false,
-  mcpFormError: "",
-  mcpNotice: "",
-  mcpTogglingId: "",
-  mcpDeletingId: "",
-  mcpConfirmValidateId: "",
-  mcpValidatingId: "",
-  mcpValidationById: {},
-  mcpValidationErrorById: {},
-  mcpActionErrorById: {},
+  ...emptyMcpSettings(),
   // Coding sessions
   sessionsLoading: false,
   sessionsError: "",
@@ -11056,6 +11044,26 @@ async function loadTerminalView({ preset = "", refresh = false } = {}) {
   }
 }
 
+function emptyMcpSettings() {
+  return {
+    mcpLoading: false,
+    mcpUnavailable: false,
+    mcpError: "",
+    mcpServers: null,
+    mcpForm: { kind: "stdio", id: "", name: "", command: "", args: "", url: "" },
+    mcpAdding: false,
+    mcpFormError: "",
+    mcpNotice: "",
+    mcpTogglingId: "",
+    mcpDeletingId: "",
+    mcpConfirmValidateId: "",
+    mcpValidatingId: "",
+    mcpValidationById: {},
+    mcpValidationErrorById: {},
+    mcpActionErrorById: {},
+  };
+}
+
 function customMcpSectionProps() {
   return {
     mcpLoading: state.mcpLoading,
@@ -11075,14 +11083,37 @@ function customMcpSectionProps() {
     mcpActionErrorById: state.mcpActionErrorById,
     onMcpFormChange: (field, val) => {
       state.mcpForm = { ...state.mcpForm, [field]: val };
+      if (field === "command" || field === "args") {
+        state.mcpForm.passEnv = false;
+        const box = $("mcp-pass-env");
+        if (box) box.checked = false;
+      }
     },
     onMcpKindChange: (kind) => {
-      state.mcpForm = { ...state.mcpForm, kind: kind === "http" ? "http" : "stdio" };
+      state.mcpForm = { ...state.mcpForm, passEnv: false, kind: kind === "http" ? "http" : "stdio" };
       state.mcpFormError = "";
       renderCurrentRoute();
     },
     onMcpAddSubmit: () => handleAddCustomMcpServer(),
+    onMcpRefresh: () => {
+      loadCustomMcpServers();
+      loadPlugins({ fresh:true, silent:true });
+    },
+    onMcpEdit: server => {
+      if (state.mcpAdding) return;
+      const previous = state.mcpForm.previous || state.mcpForm;
+      if (server) {
+        const { id, name, revision, transport } = server;
+        state.mcpForm = { id, name, revision, kind: transport.kind, previous, command: transport.command || "",
+          args: JSON.stringify(transport.args || []), url: transport.url || "", envKeys:transport.env_keys || [] };
+        state.mcpConfirmValidateId = "";
+      } else state.mcpForm = previous;
+      state.mcpFormError = state.mcpNotice = "";
+      renderCurrentRoute();
+      $(server ? "mcp-server-name" : "mcp-server-id")?.focus();
+    },
     onMcpToggleEnabled: (id, enabled) => handleToggleCustomMcpServer(id, enabled),
+    onMcpCommandApproval: (id, approved) => handleToggleCustomMcpServer(id, approved, true),
     onMcpRequestValidate: (id) => {
       state.mcpConfirmValidateId = id;
       state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
@@ -11100,7 +11131,7 @@ function customMcpSectionProps() {
 function rerenderPluginsMcpSection() {
   if (state.needsSignIn || state.route.name !== "plugins" || state.pluginsTab !== "plugins") return;
   const host = $("main-content");
-  const slot = host && host.querySelector(".mcp-section");
+  const slot = host && host.querySelector(".mcp-custom");
   if (slot) {
     renderCustomMcpSection(slot, customMcpSectionProps());
     requestAnimationFrame(focusPluginSettings);
@@ -11109,6 +11140,7 @@ function rerenderPluginsMcpSection() {
 
 async function loadCustomMcpServers({ silent = false } = {}) {
   if (state.needsSignIn) return;
+  const session = currentSessionRevision();
   if (!silent) {
     state.mcpLoading = true;
     state.mcpError = "";
@@ -11116,25 +11148,32 @@ async function loadCustomMcpServers({ silent = false } = {}) {
   }
   try {
     const report = await fetchCustomMcpServers();
+    if (session !== currentSessionRevision()) return;
     const list = Array.isArray(report && report.servers)
       ? report.servers
       : Array.isArray(report)
         ? report
         : [];
     state.mcpServers = list;
+    state.mcpValidationById = {};
+    state.mcpActionErrorById = {};
+    state.mcpValidationErrorById = {};
+    state.mcpConfirmValidateId = "";
+    state.mcpNotice = "";
     state.mcpUnavailable = false;
     state.mcpError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     if (err && err.status === 404) {
       state.mcpUnavailable = true;
       state.mcpServers = [];
       state.mcpError = "";
     } else {
       state.mcpUnavailable = false;
-      state.mcpError = err && err.message ? err.message : "Could not load custom MCP servers.";
+      state.mcpError = err?.serverError || err?.message || "Could not load custom MCP servers.";
     }
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpLoading = false;
     rerenderPluginsMcpSection();
   }
@@ -11142,6 +11181,7 @@ async function loadCustomMcpServers({ silent = false } = {}) {
 
 async function handleAddCustomMcpServer() {
   if (state.needsSignIn || state.mcpAdding) return;
+  const session = currentSessionRevision();
   const f = state.mcpForm;
   const id = String(f.id || "").trim();
   const name = String(f.name || "").trim();
@@ -11166,11 +11206,17 @@ async function handleAddCustomMcpServer() {
       renderCurrentRoute();
       return;
     }
-    const args = String(f.args || "")
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    transport = { kind: "stdio", command, args, env_keys: [] };
+    const raw = String(f.args || "").trim();
+    let args;
+    try {
+      args = raw.startsWith("[") ? JSON.parse(raw) : raw.split(/\s+/).filter(Boolean);
+      if (!Array.isArray(args) || args.some(item => typeof item !== "string")) throw new Error();
+    } catch {
+      state.mcpFormError = 'Use a list of strings such as ["--root", "Demo folder"].';
+      renderCurrentRoute();
+      return;
+    }
+    transport = { kind: "stdio", command, args, env_keys: f.passEnv ? f.envKeys : [] };
   }
 
   state.mcpAdding = true;
@@ -11178,17 +11224,23 @@ async function handleAddCustomMcpServer() {
   state.mcpNotice = "";
   renderCurrentRoute();
   try {
-    const created = await createCustomMcpServer({ id, name, transport });
+    const created = f.revision ? await editCustomMcpServer(id, f.revision, {name, transport})
+      : await createCustomMcpServer({ id, name, transport });
+    if (session !== currentSessionRevision()) return;
     const server = created && created.server ? created.server : created;
     const current = Array.isArray(state.mcpServers) ? state.mcpServers : [];
     state.mcpServers = [...current.filter((s) => s && s.id !== server.id), server];
-    state.mcpForm = { kind: f.kind, id: "", name: "", command: "", args: "", url: "" };
-    state.mcpNotice = "Added \"" + (server.name || server.id) + "\" (starts disabled).";
+    state.mcpForm = f.previous || { kind: f.kind, id: "", name: "", command: "", args: "", url: "" };
+    delete state.mcpValidationById[id];
+    delete state.mcpValidationErrorById[id];
+    delete state.mcpActionErrorById[id];
+    state.mcpNotice = (f.revision ? "Updated " : "Added ") + (server.name || server.id) + ". It starts disabled.";
     announce(state.mcpNotice);
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.mcpFormError = err && err.message ? err.message : "Could not add custom MCP server.";
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
+    state.mcpFormError = err.serverError || err.message || "Could not save this server.";
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpAdding = false;
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -11196,27 +11248,34 @@ async function handleAddCustomMcpServer() {
   }
 }
 
-async function handleToggleCustomMcpServer(id, enabled) {
+const serverRevision = id => state.mcpServers?.find(server => server.id === id)?.revision;
+
+async function handleToggleCustomMcpServer(id, enabled, commandApproval = false) {
   if (!id || state.needsSignIn) return;
+  const session = currentSessionRevision();
   state.mcpTogglingId = id;
   state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
   state.mcpNotice = "";
   renderCurrentRoute();
   try {
-    const resp = await setCustomMcpServerEnabled(id, enabled);
+    const change = commandApproval ? setCustomMcpCommandApproval : setCustomMcpServerEnabled;
+    const resp = await change(id, enabled, serverRevision(id));
+    if (session !== currentSessionRevision()) return;
     const updated = resp && resp.server ? resp.server : resp;
-    const nextEnabled = updated && typeof updated.enabled === "boolean" ? updated.enabled : Boolean(enabled);
+    const nextEnabled = updated?.enabled ?? (commandApproval ? state.mcpServers.find(s => s.id === id)?.enabled : enabled);
     state.mcpServers = (state.mcpServers || []).map((s) =>
       s && s.id === id ? { ...s, ...(updated || {}), enabled: nextEnabled } : s,
     );
-    announce((nextEnabled ? "Enabled " : "Disabled ") + id + ".");
+    announce(commandApproval ? (enabled ? "Approved " : "Stopped sharing ") + id + " for terminal use."
+      : (nextEnabled ? "Enabled " : "Disabled ") + id + ".");
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     state.mcpActionErrorById = {
       ...state.mcpActionErrorById,
-      [id]: err && err.message ? err.message : "Could not update server state.",
+      [id]: err?.serverError || err?.message || "Could not update server state.",
     };
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpTogglingId = "";
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -11226,23 +11285,28 @@ async function handleToggleCustomMcpServer(id, enabled) {
 
 async function handleValidateCustomMcpServer(id) {
   if (!id || state.needsSignIn) return;
+  const session = currentSessionRevision();
   state.mcpValidatingId = id;
+  delete state.mcpValidationById[id];
   state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
   state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
   renderCurrentRoute();
   try {
-    const report = await validateCustomMcpServer(id, { commandApproved: true });
+    const revision = serverRevision(id);
+    const report = await validateCustomMcpServer(id, { commandApproved: true, revision });
+    if (session !== currentSessionRevision() || revision !== serverRevision(id)) return;
     state.mcpConfirmValidateId = "";
     state.mcpValidationById = { ...state.mcpValidationById, [id]: report };
     const count = Array.isArray(report && report.tools) ? report.tools.length : 0;
-    announce("Sandbox test finished with " + count + " discovered tools.");
+    announce("Connection test finished with " + count + " discovered tools.");
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     state.mcpValidationErrorById = {
       ...state.mcpValidationErrorById,
-      [id]: err && err.message ? err.message : "Sandbox test failed.",
+      [id]: err?.serverError || err?.message || "Connection test failed.",
     };
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpValidatingId = "";
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -11252,12 +11316,15 @@ async function handleValidateCustomMcpServer(id) {
 
 async function handleDeleteCustomMcpServer(id) {
   if (!id || state.needsSignIn) return;
+  const session = currentSessionRevision();
   state.mcpDeletingId = id;
   state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
   state.mcpNotice = "";
   renderCurrentRoute();
   try {
-    await deleteCustomMcpServer(id);
+    await deleteCustomMcpServer(id, serverRevision(id));
+    if (session !== currentSessionRevision()) return;
+    if (state.mcpForm.revision && state.mcpForm.id === id) state.mcpForm = state.mcpForm.previous;
     state.mcpServers = (state.mcpServers || []).filter((s) => s && s.id !== id);
     if (state.mcpConfirmValidateId === id) state.mcpConfirmValidateId = "";
     const nextVal = { ...state.mcpValidationById };
@@ -11266,12 +11333,13 @@ async function handleDeleteCustomMcpServer(id) {
     state.mcpNotice = "Removed \"" + id + "\".";
     announce(state.mcpNotice);
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     state.mcpActionErrorById = {
       ...state.mcpActionErrorById,
-      [id]: err && err.message ? err.message : "Could not remove server.",
+      [id]: err?.serverError || err?.message || "Could not remove server.",
     };
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpDeletingId = "";
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -12883,6 +12951,7 @@ function performSignOut({ expired = false } = {}) {
   state.pluginCatalogueRequest = null;
   state.pluginsLoading = false;
   state.pluginsData = null;
+  Object.assign(state, emptyMcpSettings());
   state.kitsData = null;
   state.pluginsSearch = "";
   state.transferredPlugins = null;

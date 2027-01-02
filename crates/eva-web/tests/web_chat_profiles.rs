@@ -114,6 +114,11 @@ fn openrouter_nitro_warns_and_chooses_only_the_selected_account() {
 }
 
 #[test]
+fn checking_one_model_requires_review_and_keeps_the_default() {
+    check_viewports(include_str!("fixtures/model-check.js"), "Check a model");
+}
+
+#[test]
 fn the_model_menu_searches_filters_and_works_from_the_keyboard() {
     check_viewports(include_str!("fixtures/model-menu.js"), "The menu of models");
 }

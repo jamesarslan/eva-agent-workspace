@@ -21,7 +21,7 @@
         {id:"slack",label:"Slack",category:"chat",accounts:[{id:"team",label:"Team",only_for:{agents:["eva"]},enabled_harnesses:[]}]},
         {id:"microsoft-365",label:"Office",category:"work",transport:"http",accounts:[]},
         {id:"notes",label:"Notes",category:"work",accounts:Array.from({length:5}, (_,i) =>
-          ({id:"notes" + i,label:"Workspace " + i,paused:true}))},
+          ({id:"notes" + i,label:"Workspace " + i,paused:i > 0,omp_all_folders:true,omp_chat_tools:["search"]}))},
       ]});
     if (path === "/api/local/mcp-servers") return Response.json({servers:[]});
     return original(url, opts);
@@ -85,6 +85,15 @@
     check(rows() === 3 && all?.textContent === "See all 7", "saved accounts crowd Browse");
     all.click();
     check(rows() === 7 && q('[data-plugin-page="saved"][aria-selected="true"]'), "missing saved accounts");
+    const filter = value => {
+      q("#plugins-filter").value = value;
+      q("#plugins-filter").dispatchEvent(new Event("change",{bubbles:true}));
+    };
+    filter("folders");
+    check(rows() === 1 && q('[data-your-plugin="notes0"]'), "included paused accounts in active OMP sharing");
+    filter("paused");
+    check(rows() === 4 && !q('[data-your-plugin="notes0"]'), "included active accounts among paused accounts");
+    filter("");
     q('[data-plugin-page="catalog"]').click();
     find("Notes");
     check(rows() === 5, "search hid saved accounts");

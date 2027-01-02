@@ -61,8 +61,8 @@ pub(super) fn save_list(
                  ON CONFLICT(account) DO UPDATE SET models=excluded.models, listed_at=excluded.listed_at, problem=''",
                 params![account, models, now],
             )
-            // The service is there. Whether it takes the key shows with the next message.
-            .and_then(|_| conn.execute("DELETE FROM model_health WHERE account=?1 AND fix=''", [account]))
+            // A public catalogue can load while the account is still at its
+            // limit. Only a model reply or a new key clears that failure.
         }
         Err(problem) => conn.execute(
             "INSERT INTO model_lists(account, models, listed_at, problem) VALUES (?1, '[]', 0, ?2)

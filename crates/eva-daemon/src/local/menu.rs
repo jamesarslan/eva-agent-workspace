@@ -158,6 +158,9 @@ struct Account {
     can_refresh: bool,
     can_add: bool,
     can_check: bool,
+    /// Enforce this separately from any price last advertised for a model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    free_only: bool,
     /// Paid-capable, non-managed account on the canonical OpenRouter server.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     can_nitro: bool,
@@ -260,6 +263,9 @@ impl Facts {
         let mut typed: Vec<_> = marks.iter().filter(|(id, m)| m.custom && !id.is_empty()).map(|(id, _)| id).collect();
         typed.sort();
         for id in typed {
+            if account.free_only && !is_free_model(id) {
+                continue;
+            }
             if !account.models.iter().any(|m| &m.id == id) {
                 account.models.push(make(&Listed { id: id.clone(), ..Default::default() }));
             }
@@ -329,6 +335,9 @@ impl Facts {
         };
         let mut models: Vec<MenuModel> = Vec::new();
         for rec in &mine {
+            if free_only && !is_free_model(&rec.model) {
+                continue;
+            }
             if !models.iter().any(|m| m.id == rec.model) {
                 let known = saved.models.iter().find(|l| l.id == rec.model).cloned().or_else(|| {
                     let base = nitro_base(&rec.model).filter(|_| canonical_openrouter && !managed && !free_only)?;
@@ -349,7 +358,7 @@ impl Facts {
                 if openrouter && listed.id.ends_with(NITRO_SUFFIX) && (!can_nitro || nitro_base(&listed.id).is_none()) {
                     continue;
                 }
-                if (!free_only || listed.free()) && !models.iter().any(|m| m.id == listed.id) {
+                if (!free_only || is_free_model(&listed.id)) && !models.iter().any(|m| m.id == listed.id) {
                     models.push(make(listed));
                 }
             }
@@ -380,6 +389,7 @@ impl Facts {
                 can_refresh: !managed && !root.eva_local(),
                 can_add: root.can_add_model(),
                 can_check: root.can_add_model() && ready,
+                free_only,
                 can_nitro,
                 models,
                 id,
@@ -659,7 +669,10 @@ impl Facts {
     /// Providers that OMP is signed in to. Another account in the menu can offer the same models, so
     /// then OMP's start switched off.
     fn omp_accounts(&self, others: &[Account]) -> Vec<Account> {
-        let has = |kind: &str| others.iter().any(|a| a.kind == kind);
+        // A signed-out, broken or hidden account cannot replace a working
+        // OMP route. Explicit choices on OMP rows still win in finish().
+        let has = |kind: &str| others.iter().any(|a| a.kind == kind && a.state == "ready"
+            && !a.found && a.fix.is_empty() && a.models.iter().any(|m| m.on));
         let saved = if self.omp.installed { self.list(OMP) } else { SavedList::default() };
         // What OMP said a moment ago, else what it said when Eva last asked for its list.
         let models = if self.omp.models.is_empty() { saved.models } else { omp_list(&self.omp) };
@@ -717,7 +730,7 @@ impl Facts {
                 )
             })
             .collect();
-        if self.omp_pending && all.is_empty() {
+        if self.omp.installed && all.is_empty() {
             all.push(Account {
                 id: OMP.into(),
                 name: "OMP".into(),
@@ -725,8 +738,11 @@ impl Facts {
                 kind_label: "Sign-ins and keys kept by OMP".into(),
                 engine: "omp",
                 engine_label: engine_label("omp"),
-                state: "checking",
-                stale: true,
+                state: if self.omp_pending { "checking" } else { "not_checked" },
+                stale: self.omp_pending,
+                problem: if !self.omp_pending && saved.problem.is_empty() {
+                    "OMP returned no models. Check its providers and refresh again.".into()
+                } else { saved.problem },
                 can_refresh: true,
                 ..Default::default()
             });
@@ -1510,7 +1526,7 @@ fn add(cfg: &EvaConfig, db: &EvaDb, account: &str, model: &str) -> Result<Value,
         let id = crate::vertex_accounts::add_model(cfg, db, model).map_err(|e| LocalError::BadRequest(e.into()))?;
         return Ok(json!({"ok": true, "account": account, "model": id}));
     }
-    if found.kind == "openrouter" && found.kind_label.contains("free") && !is_free_model(model) {
+    if found.free_only && !is_free_model(model) {
         return Err(LocalError::BadRequest("This account is for free models. Choose one that ends in :free.".into()));
     }
     let conn = db.open_conn().map_err(LocalError::Conflict)?;
@@ -1526,8 +1542,12 @@ fn check(db: &EvaDb, services: &dyn Services, account: &str, model: &str) -> Res
     let root = shareable_providers(db).into_iter()
         .find(|r| r.account_id.is_none() && r.connection_id() == account && r.can_add_model())
         .ok_or_else(|| LocalError::BadRequest("Eva can check a model only with an API account or a server of your own.".into()))?;
-    if !shared::valid_model(model) {
+    if !shared::valid_model(model) || db.secrets_vault.scrub_output(model) != model {
         return Err(LocalError::BadRequest("Enter the model ID exactly as the provider writes it.".into()));
+    }
+    if (crate::model_connections::managed_id(account) || (root.provider == "openrouter" && is_free_model(&root.model)))
+        && !is_free_model(model) {
+        return Err(LocalError::BadRequest("This account is for free models. Choose one that ends in :free.".into()));
     }
     let key = root.resolve_key(db)
         .ok_or_else(|| LocalError::Conflict(NO_KEY.into()))?;

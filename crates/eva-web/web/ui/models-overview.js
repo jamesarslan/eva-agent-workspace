@@ -83,7 +83,7 @@ function otherAccounts(watch, onVertex) {
   let key = "";
   watch(() => {
     const accounts = (menuView()?.accounts || []).filter(a => a.id === "google" || a.id === "local" ||
-      a.id.startsWith("lane:") || (a.id.startsWith("omp:") && a.id !== "omp:"));
+      a.id.startsWith("lane:") || a.id.startsWith("omp:"));
     const next = JSON.stringify(accounts.map(a => [a.id, a.name, a.state, a.detail, a.problem]));
     if (key === next) return;
     key = next;
@@ -102,9 +102,9 @@ function otherAccounts(watch, onVertex) {
     box.replaceChildren(...accounts.filter(a => a.id !== "local" && !kept.includes(a)).map(line),
       localRow(accounts.find(a => a.id === "local")),
       ...(kept.length < 2 ? kept.map(line) : [el("details", { id: "models-omp-accounts", class: "models-omp", open },
-        el("summary", { class: "row" }, mark("ok"),
+        el("summary", { class: "row" }, mark(kept.some(a => a.problem || a.state !== "ready") ? "warn" : "ok"),
           el("div", { class: "row-main" }, el("span", { class: "row-title", text: "Accounts of OMP" }),
-            el("span", { class: "row-meta", text: kept.length + " providers with a sign-in or key that OMP keeps" })), icon("chevron")),
+            el("span", { class: "row-meta", text: kept.length + " providers listed by OMP" + (kept.some(a => a.problem) ? " · Check provider issues" : "") })), icon("chevron")),
         el("div", { class: "rows" }, kept.map(line)))]));
   });
   return box;
@@ -171,8 +171,10 @@ export function modelsOverview({ ways, signIns, services, attention, found, onVe
   const refresh = el("button", { type: "button", class: "btn sm quiet", id: "models-refresh", on: { click: async () => {
     const problem = await refreshMenu();
     await onRefresh();
-    problems.replaceChildren(...(problem ? [notice("warn", problem)] : []));
-    if (!problem) announce("The model lists are up to date.");
+    const issue = problem || menuProblem() || ((menuView()?.accounts || []).some(a => a.can_refresh && !a.found && a.problem)
+      ? "Some accounts still have issues. Check the notes beside their names." : "");
+    problems.replaceChildren(...(issue ? [notice("warn", issue)] : []));
+    announce(issue || "The model lists were refreshed.");
   } } });
   const problems = el("div");
   watch(() => {

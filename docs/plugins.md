@@ -1,6 +1,6 @@
 # Plugins
 
-Open **Connectors** to search apps and accounts. **Browse** has mail, Slack and the app catalogue. **Saved** lists your connections. Open one to check it, change permissions or remove it. **MCP servers** accepts server addresses and commands. **Starter kits** groups apps by task.
+Open **Connectors** to search apps and accounts. **Browse** has mail, Slack and the app catalogue. **Saved** lists your connections. Filter the list to find accounts that need attention, are switched off, have never been tested or are shared with a program or project. Open one to check it, change permissions or remove it. **MCP servers** shows saved MCP connections and separate custom servers. **Starter kits** groups apps by task.
 
 For mail and Slack, **Use in Eva Native** starts checked on supported hosts. Leave it on to give Eva the reader after verification. Clear it to save the account without sharing it. You can change this later in **Saved**. Existing connections keep their permissions.
 
@@ -58,6 +58,16 @@ Later the box says who may use the app, and **Change who** changes it. If nobody
 ### Servers you already use in other programs
 
 Open **Found on this computer** under the box. Eva reads the servers you set up in Claude Code, Claude, Codex, Cursor, VS Code, OMP, Hermes, goose, Gemini CLI, opencode, Windsurf and Zed on the computer running Eva. It reads names, commands and addresses, and it changes nothing in the other program. **Use in Eva too** connects one. Eva drops keys while it reads and asks you for them again.
+
+### Review a saved MCP server
+
+Open **Connectors → MCP servers**. Choose a saved connection to see its tool rules, project limits and access for other programs. For a new connection with a sign-in, a key or per-tool rules, use **Add custom MCP**.
+
+The separate **Custom MCP servers** list accepts a direct command or address. Only add servers you trust as a whole. A space separates arguments. To keep an argument with spaces or an empty argument, enter a JSON list such as `["--folder", "Demo folder", ""]`. Keep secrets out of the command, arguments and address.
+
+- **Test connection** asks once before listing tools. A local command starts in a temporary folder with a limited environment. It can still read files and use the network as your user.
+- **Edit** keeps the ID. Saving disables the server and clears approval for the terminal. If a command received environment variables, review their names before deciding whether the new command should receive them. A change in another tab requires a fresh review.
+- **Enable** lets eligible agents use the server. For a local command, **Review for CLI → Approve for CLI** also lets Eva’s terminal tools run it while enabled. **Revoke CLI approval** leaves the daemon’s switch alone. A connection test never grants terminal access.
 
 ### Your apps
 
@@ -152,7 +162,7 @@ Everything else is in the menu with the three dots:
 
 A chat can also be answered by Claude Code, Codex, OMP or Pi. Turn a program on under **Other programs**, and it can use the tools of this app that run without a question, also ones you allow later. Eva checks this again before each call. These programs cannot show Eva's question card, so tools on **Ask** stay away from them. In a chat, choose the app under **Apps** behind **+**. [More on Codex and Claude](more-coding-agents.md#use-eva-plugins-in-codex-and-claude-chat).
 
-The same window has a second part, **Without Eva in between**. FreeHand, and Claude Code, Codex and OMP in a connected project, start the app themselves. Eva cannot ask there or leave out single tools. When a service can start for looking only, Eva starts it that way for them until all three rows are on **Allow**. The page says which case it is.
+Under **Direct connections**, choose which programs can start the app themselves. A direct connection can give the program more tools than in Chat. Eva cannot ask there or leave out single tools. When a service can start for looking only, Eva starts it that way for them until all three rows are on **Allow**. The page says which case it is.
 
 A program outside Eva that uses [`eva mcp serve`](commands.md#eva-mcp) can call the tools on **Allow** and no others.
 
@@ -401,7 +411,7 @@ To open OMP itself with the same shared tools, run `wb launch --repo <FOLDER> --
 Install `eva` beside `wb`. In a trusted folder run `wb launch --repo . --profile omp --dry-run` to see which servers OMP will receive. Leave out `--dry-run` to start the session. Workbench supplies the chart, picture and PDF tool even in an empty project.
 
 - A connected project gets the tools shared with OMP when both **OMP** and **OMP, in connected projects** are on. Disconnecting the last project leaves automatic discovery off.
-- To use an account across trusted folders, turn on **OMP** and run `eva plugins omp-folders <ACCOUNT> on` once. This works only for an account with no project limits that all agents may use. Use `off` to revoke it. Connecting a project, narrowing the agent list or turning OMP off also removes this grant.
+- To use an account across trusted folders, open **Other programs**, turn on **OMP**, then choose **All trusted folders** under **OMP in Workbench**. You can also run `eva plugins omp-folders <ACCOUNT> on`. This works only for an active account with no project limits that all agents may use. Turn the switch off or use `off` to revoke it. Connecting a project, narrowing the agent list or turning OMP off also removes this grant.
 - An explicit `--plugin` list replaces automatic account selection. Named presets keep their own setup. Eva checks current permissions again before each call. Rules set to **Ask** or **Off** stay out of automatic calls.
 
 Starting `omp` directly uses OMP’s own settings. If it already has `eva mcp serve` registered, use `eva_plugins_list` to discover connections shared with external programs and `eva_plugin_load` to inspect one. These come from Eva’s account store on this computer. Eva does not run other projects’ MCP files or copy another program’s sign-in. For just the renderer, register `eva mcp visuals`.

@@ -22,7 +22,7 @@ function defaultFor(id) {
 }
 
 // The model that an account starts with: its main one, or the first that is on.
-const mainModel = (account) => account?.state === "ready" && !account.found && account.models.find(model => model.on);
+const mainModel = (account) => account?.state === "ready" && !account.found && !account.fix && account.models.find(model => model.on);
 
 // The question who else may answer belongs where the person pressed. The page can draw the row anew meanwhile.
 let pressed = "";
@@ -45,7 +45,7 @@ async function makeDefault(row) {
 
 function paint(row) {
   const account = accountOf(row.dataset.account);
-  const ready = Boolean(account && !account.found && (account.total || account.can_add));
+  const ready = Boolean(account && !account.found && (account.total || account.can_add || account.can_refresh));
   const holds = defaultFor(row.dataset.account);
   row.classList.toggle("is-default", Boolean(holds));
   const badge = row.querySelector(".account-default");

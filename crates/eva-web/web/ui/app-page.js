@@ -2,7 +2,7 @@
 // Everything else is in the menu with the three dots.
 import { announce, clear, el, formatDateTime } from "./dom.js";
 import { commandBox, icon } from "./components.js";
-import { request } from "./api.js";
+import { currentSessionRevision, request } from "./api.js";
 import { menuFor, moreButton } from "./menu.js";
 import { action, failure, link, loading, note, row, sheet, stack, sub } from "./studio.js";
 import { appRules, slackAccess, letItLook, readRules, saveProgram, toolCount } from "./app-rules.js";
@@ -59,6 +59,8 @@ function onePage(id) {
     if (!report.listed && !toolCount(report)) return may.replaceChildren(note("Eva has not seen its tools yet. Test it once to list them."));
     const look = letItLook(report), active = document.activeElement;
     may.replaceChildren(
+      row(action("Other programs", programs, "quiet"),
+        options.projects && action("Projects", () => options.projects(account, plugin), "quiet")),
       el("h2", { text: "What it may do" }),
       plugin.id !== "slack" && report.looks_only ? el("div", { class: "app-line" }, el("span", { text: "Connected for looking only." }), press("Let it make changes", changes)) : "",
       rules.node, look ? row(press(look, () => rules.letLook(), "primary")) : "",
@@ -98,25 +100,61 @@ function onePage(id) {
 
   function programs() {
     const ui = sheet("Other programs", { center: true }), status = stack();
-    const one = (label, on, save) => {
-      const box = el("input", { type: "checkbox", checked: on, attrs: { role: "switch" } });
+    const revision = currentSessionRevision();
+    const active = () => ui.body.isConnected && revision === currentSessionRevision();
+    const change = body => request("/api/local/plugins/" + encodeURIComponent(id) + "/sharing", { method:"POST", body });
+    let saving = false;
+    const one = (key, label, on, save, locked = false) => {
+      const box = el("input", { type: "checkbox", checked: on, disabled: locked && !on,
+        attrs: { role: "switch", "data-share": key } });
       box.addEventListener("change", async () => {
+        if (saving || !active()) { box.checked = on; return; }
+        saving = ui.body.inert = true;
         status.replaceChildren();
-        try { await save(box.checked); announce("Saved."); await options.changed(); }
-        catch (e) { box.checked = !box.checked; status.replaceChildren(note(failure(e), "error")); }
+        try {
+          const next = await save(box.checked);
+          if (revision !== currentSessionRevision()) return;
+          showRules(next);
+          if (active()) draw(next);
+          announce("Saved.");
+          void options.changed();
+        } catch (e) {
+          box.checked = on;
+          status.replaceChildren(note(failure(e), "error"));
+        } finally {
+          saving = ui.body.inert = false;
+          if (active()) ui.body.querySelector('[data-share="' + CSS.escape(key) + '"]')?.focus({ preventScroll:true });
+        }
       });
       return el("label", { class: "app-program" }, el("span", { text: label }), el("span", { class: "your-plugin-switch" }, box));
     };
-    const direct = (key, label) => one(label, account.enabled_harnesses.includes(key), on => request("/api/local/plugins/accounts/" + encodeURIComponent(id), { method: "PUT",
-      body: { enabled_harnesses: on ? [...account.enabled_harnesses, key] : account.enabled_harnesses.filter(h => h !== key) } }));
-    const limits = plugin.read_only_enforced && !account.signed_in;
-    ui.body.append(
-      sub("In a chat that one of these programs answers, it can use the tools that are on Allow."),
-      ...rules.now().programs.map(p => one(p.label, p.on, async on => showRules(await saveProgram(id, p.id, on)))),
-      el("h3", { text: "Without Eva in between" }),
-      sub("These start the app themselves, so Eva cannot ask there. " + (limits ? "They only look, until all three rows are on Allow." : "They get all of its tools.")),
-      direct("freehand", "FreeHand"), direct("claude", "Claude Code, in connected projects"),
-      direct("codex", "Codex, in connected projects"), direct("omp", "OMP, in connected projects"), status);
+    function draw(report) {
+      const sharing = report.sharing;
+      const direct = (program, label) => one("direct-" + program, label,
+        sharing?.direct?.[program] === true || (program === "freehand" && sharing?.freehand_chat_only === true),
+        on => change({ scope:"direct", program, on }), !sharing?.unrestricted);
+      ui.body.replaceChildren(
+        el("strong", { text:report.label }),
+        sub("In chats these programs can use the shared tools set to Allow."),
+        ...report.programs.map(p => one("chat-" + p.id, p.label, p.on, on => saveProgram(id, p.id, on))));
+      if (sharing) {
+        const reason = !sharing.unrestricted ? "Only active connections available to all agents can be shared outside a chat."
+          : sharing.projects ? "Limited to connected projects. Turn on both OMP switches for discovery there."
+          : !sharing.omp_tools ? "Turn on OMP above and allow at least one compatible tool."
+          : "Share " + sharing.omp_tools + (sharing.omp_tools === 1 ? " tool" : " tools") + " with OMP in any trusted folder on this computer. Connecting a project ends this access.";
+        ui.body.append(el("h3", { text:"OMP in Workbench" }), sub(reason),
+          one("omp-folders", "All trusted folders", sharing.omp_all_folders, on => change({ scope:"omp_folders", on }),
+            !sharing.unrestricted || sharing.projects > 0 || !sharing.omp_tools));
+      }
+      ui.body.append(el("h3", { text: "Direct connections" }),
+        sub("These programs can start the app themselves, so Eva cannot ask there. They may have access to more tools than in Chat."));
+      if (sharing) ui.body.append(direct("freehand", "FreeHand"), direct("claude", "Claude Code, in connected projects"),
+        direct("codex", "Codex, in connected projects"), direct("omp", "OMP, in connected projects"),
+        direct("pi", "Pi, in connected projects"));
+      else ui.body.append(sub("Update Eva on this computer to change project access here."));
+      ui.body.append(status);
+    }
+    draw(rules.now());
     ui.foot.append(action("Done", ui.close, "primary"));
   }
 

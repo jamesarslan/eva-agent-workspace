@@ -57,7 +57,7 @@ export function accountState(plugin, account) {
   if (account.key_state === "unknown") return { text: "Eva cannot open the key store. Unlock it, then test again.", tone: "warn", fix: "test" };
   if (account.signed_in && account.needs_key) return { text: "Its sign-in is missing", tone: "warn", fix: "sign" };
   if (account.needs_key || account.ready === false) return { text: "Something is missing, such as its key", tone: "warn", fix: "form" };
-  if (!account.enabled_harnesses?.length) {
+  if (!account.enabled_harnesses?.length && !sharedPrograms(account).length) {
     // Opting out of a reader's narrow grant must not suggest sharing it with everyone.
     if ([MY_CHROME, "slack", "imap"].includes(plugin.id) || plugin.id?.endsWith("-read")) {
       return { text: "Not shared", tone: "" };
@@ -76,8 +76,15 @@ export function accountState(plugin, account) {
   return { text: "Not tested yet", tone: "", fix: "test" };
 }
 
+const sharedPrograms = account => ["OMP", "Pi", "Codex", "Claude"].filter(
+  name => account[name.toLowerCase() + "_chat_tools"]?.length);
+
 export function usedBy(account, agents) {
-  if (!account.enabled_harnesses?.length) return "Nobody";
+  if (!account.enabled_harnesses?.length) {
+    const shared = sharedPrograms(account);
+    if (!shared.length) return "Nobody";
+    if (!account.only_for) return shared.join(", ");
+  }
   return whoText(account.only_for, agents, agents.filter(a => a.enabled && a.policy_accounts?.includes(account.id)));
 }
 

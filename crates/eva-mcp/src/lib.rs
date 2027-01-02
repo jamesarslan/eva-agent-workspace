@@ -30,7 +30,7 @@ pub use config::{
 };
 pub use custom_registry::{
     validate_mcp_server_sandboxed, validate_server_definition, CustomMcpError, CustomMcpServer,
-    CustomMcpStore, CustomMcpTransport, SandboxValidationOptions, ValidationReport,
+    CustomMcpStore, CustomMcpTransport, SandboxValidationOptions, ServerChange, ValidationReport,
     CUSTOM_SERVERS_FILE,
 };
 pub use error::McpError;

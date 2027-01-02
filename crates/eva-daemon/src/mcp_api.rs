@@ -12,15 +12,16 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::Router;
 use chrono::{SecondsFormat, Utc};
 use eva_mcp::{
     validate_mcp_server_sandboxed, CustomMcpError, CustomMcpServer, CustomMcpStore,
-    CustomMcpTransport, SandboxValidationOptions,
+    CustomMcpTransport, SandboxValidationOptions, ServerChange,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::config::EvaConfig;
 
@@ -43,8 +44,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
     Router::new()
         .route("/api/local/mcp-servers", get(api_list_servers).post(api_create_server))
         .route("/api/local/mcp-servers/{id}/enabled", put(api_set_enabled))
+        .route("/api/local/mcp-servers/{id}/command", put(api_command_approval))
         .route("/api/local/mcp-servers/{id}/validate", post(api_validate_server))
-        .route("/api/local/mcp-servers/{id}", delete(api_delete_server))
+        .route("/api/local/mcp-servers/{id}", put(api_edit_server).delete(api_delete_server))
         .with_state(state)
 }
 
@@ -60,6 +62,51 @@ struct CreateMcpServerBody {
 #[derive(Debug, Deserialize)]
 struct SetEnabledBody {
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandApprovalBody {
+    approved: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditServerBody {
+    name: String,
+    transport: CustomMcpTransport,
+}
+
+// Pin the definition displayed to the owner, including the actual command
+// and its argument boundaries. Never include a command in the HTTP header.
+fn revision(server: &CustomMcpServer) -> String {
+    format!("\"{:x}\"", Sha256::digest(json!(server).to_string().as_bytes()))
+}
+
+fn shown(server: &CustomMcpServer) -> Value {
+    let mut response = json!(server);
+    response["revision"] = json!(revision(server));
+    response
+}
+
+fn reviewed(headers: &HeaderMap, server: &CustomMcpServer) -> bool {
+    // Older clients have no revision for the original actions.
+    headers.get("if-match").is_none_or(|tag| tag.as_bytes() == revision(server).as_bytes())
+}
+
+fn changed() -> Response {
+    err(StatusCode::PRECONDITION_FAILED, "changed", "The server changed. Refresh the list and review it again.")
+}
+
+fn change(st: &McpApiState, headers: &HeaderMap, id: &str, action: ServerChange) -> Response {
+    let deleting = matches!(action, ServerChange::Remove);
+    let store = CustomMcpStore::new(&st.data_dir);
+    match store.change_if(id.trim(), |server| reviewed(headers, server), action) {
+        Ok(Some(server)) if deleting => Json(json!({ "removed": server })).into_response(),
+        Ok(Some(server)) => Json(shown(&server)).into_response(),
+        Ok(None) => changed(),
+        Err(e) => map_custom_mcp_error(e),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,7 +164,7 @@ async fn api_list_servers(State(st): State<McpApiState>, headers: HeaderMap) -> 
     }
     let store = CustomMcpStore::new(&st.data_dir);
     match store.list() {
-        Ok(servers) => (StatusCode::OK, Json(json!({ "servers": servers }))).into_response(),
+        Ok(servers) => Json(json!({ "servers": servers.iter().map(shown).collect::<Vec<_>>() })).into_response(),
         Err(e) => map_custom_mcp_error(e),
     }
 }
@@ -136,14 +183,49 @@ async fn api_create_server(
         transport: body.transport,
         enabled: false,
         approved_command: false,
-        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
         notes: body.notes,
     };
     let store = CustomMcpStore::new(&st.data_dir);
     match store.add(server) {
-        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Ok(created) => (StatusCode::CREATED, Json(shown(&created))).into_response(),
         Err(e) => map_custom_mcp_error(e),
     }
+}
+
+async fn api_edit_server(
+    State(st): State<McpApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<EditServerBody>,
+) -> Response {
+    if let Err(resp) = owner(&st.cfg, &headers) {
+        return resp;
+    }
+    if !headers.contains_key("if-match") {
+        return changed();
+    }
+    change(&st, &headers, &id, ServerChange::Edit {
+        name: body.name.trim().to_owned(),
+        transport: body.transport,
+    })
+}
+
+// The terminal also requires explicit consent for a local command. A one-off
+// connection test and the daemon's own enable switch never imply that consent.
+async fn api_command_approval(
+    State(st): State<McpApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<CommandApprovalBody>,
+) -> Response {
+    if let Err(resp) = owner(&st.cfg, &headers) {
+        return resp;
+    }
+    if !headers.contains_key("if-match") {
+        return changed();
+    }
+    change(&st, &headers, &id, ServerChange::CommandApproval(body.approved))
 }
 
 async fn api_set_enabled(
@@ -155,11 +237,7 @@ async fn api_set_enabled(
     if let Err(resp) = owner(&st.cfg, &headers) {
         return resp;
     }
-    let store = CustomMcpStore::new(&st.data_dir);
-    match store.set_enabled(id.trim(), body.enabled) {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => map_custom_mcp_error(e),
-    }
+    change(&st, &headers, &id, ServerChange::Enabled(body.enabled))
 }
 
 async fn api_validate_server(
@@ -174,6 +252,7 @@ async fn api_validate_server(
     let trimmed = id.trim().to_string();
     let store = CustomMcpStore::new(&st.data_dir);
     let server = match store.get(&trimmed) {
+        Ok(Some(s)) if !reviewed(&headers, &s) => return changed(),
         Ok(Some(s)) => s,
         Ok(None) => return map_custom_mcp_error(CustomMcpError::NotFound(trimmed)),
         Err(e) => return map_custom_mcp_error(e),
@@ -206,9 +285,58 @@ async fn api_delete_server(
     if let Err(resp) = owner(&st.cfg, &headers) {
         return resp;
     }
-    let store = CustomMcpStore::new(&st.data_dir);
-    match store.remove(id.trim()) {
-        Ok(removed) => (StatusCode::OK, Json(json!({ "removed": removed }))).into_response(),
-        Err(e) => map_custom_mcp_error(e),
+    change(&st, &headers, &id, ServerChange::Remove)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn editing_a_server_resets_access_and_rejects_an_old_tabs_review() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let state = McpApiState { cfg: Arc::new(cfg), data_dir: home.path().to_owned() };
+        let store = CustomMcpStore::new(home.path());
+        let mut saved = CustomMcpServer::new_http("demo", "Demo", "https://example.com/tools");
+        saved.enabled = true;
+        saved.approved_command = true;
+        saved.notes = "Keep".into();
+        store.add(saved.clone()).unwrap();
+        let path = || AxumPath(saved.id.clone());
+        let edit = |headers, command: &str| api_edit_server(State(state.clone()), headers, path(), Json(EditServerBody {
+            name: "Updated".into(),
+            transport: CustomMcpTransport::Stdio {
+                command: command.into(), args: vec!["a b".into(), "".into()], env_keys: vec![],
+            },
+        }));
+        let mut headers = HeaderMap::new();
+        assert_eq!(edit(headers.clone(), "demo").await.status(), StatusCode::FORBIDDEN);
+        headers.insert("cf-access-authenticated-user-email", "owner@example.com".parse().unwrap());
+        assert_eq!(edit(headers.clone(), "demo").await.status(), StatusCode::PRECONDITION_FAILED);
+        headers.insert("if-match", revision(&saved).parse().unwrap());
+        assert_eq!(edit(headers.clone(), "").await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(store.get("demo").unwrap(), Some(saved.clone()));
+        assert_eq!(edit(headers.clone(), "demo").await.status(), StatusCode::OK);
+        let updated = store.get("demo").unwrap().unwrap();
+        assert!(!updated.enabled && !updated.approved_command);
+        assert_eq!(updated.notes, "Keep");
+        assert_ne!(revision(&updated), revision(&saved));
+        assert_eq!(edit(headers.clone(), "other").await.status(), StatusCode::PRECONDITION_FAILED);
+        let stale = StatusCode::PRECONDITION_FAILED;
+        assert_eq!(api_set_enabled(State(state.clone()), headers.clone(), path(), Json(SetEnabledBody { enabled: true })).await.status(), stale);
+        assert_eq!(api_validate_server(State(state.clone()), headers.clone(), path(), Json(ValidateMcpServerBody::default())).await.status(), stale);
+        assert_eq!(api_delete_server(State(state.clone()), headers.clone(), path()).await.status(), stale);
+        let approval = |headers, approved| api_command_approval(State(state.clone()), headers, path(), Json(CommandApprovalBody { approved }));
+        assert_eq!(approval(headers.clone(), true).await.status(), stale);
+        assert_eq!(store.get("demo").unwrap(), Some(updated.clone()));
+        headers.insert("if-match", revision(&updated).parse().unwrap());
+        assert_eq!(approval(headers.clone(), true).await.status(), StatusCode::OK);
+        let approved = store.get("demo").unwrap().unwrap();
+        assert!(approved.approved_command && !approved.enabled);
+        headers.insert("if-match", revision(&approved).parse().unwrap());
+        assert_eq!(approval(headers, false).await.status(), StatusCode::OK);
+        assert_eq!(store.get("demo").unwrap(), Some(updated));
     }
 }

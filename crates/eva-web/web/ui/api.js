@@ -1154,23 +1154,44 @@ export function createCustomMcpServer(payload) {
   });
 }
 
-export function setCustomMcpServerEnabled(id, enabled) {
+const reviewedServer = revision => revision ? { "If-Match": revision } : {};
+
+export function editCustomMcpServer(id, revision, payload) {
+  return request("/api/local/mcp-servers/" + encodeURIComponent(id), {
+    method: "PUT",
+    headers: reviewedServer(revision),
+    body: payload,
+  });
+}
+
+export function setCustomMcpCommandApproval(id, approved, revision) {
+  return request("/api/local/mcp-servers/" + encodeURIComponent(id) + "/command", {
+    method: "PUT",
+    headers: reviewedServer(revision),
+    body: { approved },
+  });
+}
+
+export function setCustomMcpServerEnabled(id, enabled, revision) {
   return request("/api/local/mcp-servers/" + encodeURIComponent(id) + "/enabled", {
     method: "PUT",
+    headers: reviewedServer(revision),
     body: { enabled: Boolean(enabled) },
   });
 }
 
-export function validateCustomMcpServer(id, { commandApproved = false } = {}) {
+export function validateCustomMcpServer(id, { commandApproved = false, revision } = {}) {
   return request("/api/local/mcp-servers/" + encodeURIComponent(id) + "/validate", {
     method: "POST",
+    headers: reviewedServer(revision),
     body: { command_approved: Boolean(commandApproved) },
   });
 }
 
-export function deleteCustomMcpServer(id) {
+export function deleteCustomMcpServer(id, revision) {
   return request("/api/local/mcp-servers/" + encodeURIComponent(id), {
     method: "DELETE",
+    headers: reviewedServer(revision),
   });
 }
 

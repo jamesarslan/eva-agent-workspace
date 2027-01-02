@@ -961,6 +961,9 @@ impl<V: Vault> PluginStore<V> {
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         if let Some(h) = harness {
+            if on && !record.enabled.open_to_all() {
+                return Err(Error::validation("Use an active account available to all agents before sharing with another program."));
+            }
             // An empty map after a CLI disable is an explicit choice.
             record.enabled.eva.get_or_insert(true);
             if h == Harness::Freehand {

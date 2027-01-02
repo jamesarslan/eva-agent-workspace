@@ -17,6 +17,7 @@ export async function reviewProjects(account, host, refresh) {
   const key = (folder) => projectKey(folder, host === "windows");
   let enabled = new Set(account.enabled_projects.map(key));
   let vendorGrants = hasVendorGrants(account);
+  let allFolders = account.omp_all_folders;
   const status = el("p", { class: "hint", text: "Loading projects…", attrs: { role: "status" } });
   const list = el("div", { class: "plugin-project-list" });
   const close = el("button", { type: "button", class: "btn sm", text: "Done", on: { click: () => dialog.close() } });
@@ -72,7 +73,8 @@ export async function reviewProjects(account, host, refresh) {
             el("p", { class: "hint", text: (connected ? `Disconnect ${label} from ${name}` : `Connect ${label} to ${name}`) +
               "? " + (connected ? "" : "Enabled project engines can use this account here. ") +
               (resetsTools ? "This widens the folder scope. Codex and Claude will turn off until you turn them on again."
-              : vendorGrants ? "Codex and Claude tools will be limited to this project." : "Chat tools and engine switches stay unchanged.") }),
+              : vendorGrants ? "Codex and Claude tools will be limited to this project." : "Chat tools and engine switches stay unchanged.") +
+              (allFolders && !connected ? " OMP will lose automatic access outside the connected projects. Disconnecting this project later will not restore it." : "") }),
             el("div", { class: "actions" }, cancel, el("button", { type: "button", class: "btn sm primary", text: connected ? "Disconnect project" : "Connect project",
               attrs: { "data-project-confirm": project.id }, on: { click: () => save(project, !connected) } })));
           row.append(confirm);
@@ -96,6 +98,7 @@ export async function reviewProjects(account, host, refresh) {
       if (enabled.has(key(project.folder)) !== next) throw new Error();
       const cleared = vendorGrants && !hasVendorGrants(saved.account);
       vendorGrants = hasVendorGrants(saved.account);
+      allFolders = saved.account.omp_all_folders;
       show((project.name || project.folder) + (next ? " connected." : " disconnected.") +
         (cleared ? " Turn on Codex and Claude again under Other programs." : ""));
       list.inert = false;

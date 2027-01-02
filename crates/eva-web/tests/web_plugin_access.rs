@@ -57,6 +57,11 @@ fn the_catalogue_connects_an_app_and_a_project_only_with_a_press() {
 }
 
 #[test]
+fn mcp_edits_bind_the_reviewed_server_and_keep_argument_boundaries() {
+    check_plugins(include_str!("fixtures/mcp-edit.js"), PreviewScenario::NothingSetUp);
+}
+
+#[test]
 fn the_page_of_an_app_has_three_rows_and_saves_each_press() {
     check_plugins(
         include_str!("fixtures/app-page.js"),

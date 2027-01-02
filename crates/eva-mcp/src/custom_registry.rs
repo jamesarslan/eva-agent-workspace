@@ -183,6 +183,14 @@ pub struct CustomMcpStore {
     data_dir: PathBuf,
 }
 
+/// One change to a reviewed server. A new endpoint cannot inherit an old approval.
+pub enum ServerChange {
+    Edit { name: String, transport: CustomMcpTransport },
+    Enabled(bool),
+    CommandApproval(bool),
+    Remove,
+}
+
 impl CustomMcpStore {
     /// Create a store rooted at `data_dir`.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
@@ -209,6 +217,7 @@ impl CustomMcpStore {
     /// Validate and add a new custom MCP server, persisting atomically.
     pub fn add(&self, server: CustomMcpServer) -> Result<CustomMcpServer, CustomMcpError> {
         validate_server_definition(&server)?;
+        let _lock = self.lock()?;
         let mut file = self.load_file()?;
         if file.servers.iter().any(|existing| existing.id == server.id) {
             return Err(CustomMcpError::DuplicateId(server.id));
@@ -220,31 +229,72 @@ impl CustomMcpStore {
 
     /// Enable or disable an existing custom MCP server by id.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<CustomMcpServer, CustomMcpError> {
-        let mut file = self.load_file()?;
-        let updated = {
-            let entry = file
-                .servers
-                .iter_mut()
-                .find(|s| s.id == id)
-                .ok_or_else(|| CustomMcpError::NotFound(id.to_string()))?;
-            entry.enabled = enabled;
-            entry.clone()
-        };
-        self.save_file(&file)?;
-        Ok(updated)
+        self.change_if(id, |_| true, ServerChange::Enabled(enabled))?
+            .ok_or_else(|| CustomMcpError::NotFound(id.into()))
     }
 
     /// Remove an existing custom MCP server by id and return the removed record.
     pub fn remove(&self, id: &str) -> Result<CustomMcpServer, CustomMcpError> {
+        self.change_if(id, |_| true, ServerChange::Remove)?
+            .ok_or_else(|| CustomMcpError::NotFound(id.into()))
+    }
+
+    /// Compare and write under the same lock. A stale page gets None and makes no change.
+    pub fn change_if(
+        &self,
+        id: &str,
+        reviewed: impl FnOnce(&CustomMcpServer) -> bool,
+        change: ServerChange,
+    ) -> Result<Option<CustomMcpServer>, CustomMcpError> {
+        let _lock = self.lock()?;
         let mut file = self.load_file()?;
         let pos = file
             .servers
             .iter()
             .position(|s| s.id == id)
             .ok_or_else(|| CustomMcpError::NotFound(id.to_string()))?;
-        let removed = file.servers.remove(pos);
+        let current = &mut file.servers[pos];
+        if !reviewed(current) {
+            return Ok(None);
+        }
+        let changed = match change {
+            ServerChange::Edit { name, transport } => {
+                current.name = name;
+                current.transport = transport;
+                current.enabled = false;
+                current.approved_command = false;
+                validate_server_definition(current)?;
+                current.clone()
+            }
+            ServerChange::Enabled(enabled) => {
+                current.enabled = enabled;
+                current.clone()
+            }
+            ServerChange::CommandApproval(approved) => {
+                if !matches!(current.transport, CustomMcpTransport::Stdio { .. }) {
+                    return Err(CustomMcpError::InvalidServer("Only a local command needs approval.".into()));
+                }
+                current.approved_command = approved;
+                current.clone()
+            }
+            ServerChange::Remove => file.servers.remove(pos),
+        };
         self.save_file(&file)?;
-        Ok(removed)
+        Ok(Some(changed))
+    }
+
+    // The registry itself is replaced on every write. Lock a stable sibling.
+    fn lock(&self) -> Result<File, CustomMcpError> {
+        let failed = |_: std::io::Error| CustomMcpError::Io("Cannot lock the server list.".into());
+        fs::create_dir_all(&self.data_dir).map_err(failed)?;
+        let path = self.data_dir.join(".custom-mcp-servers.lock");
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err(CustomMcpError::Io("Invalid server list lock.".into()));
+        }
+        let file = File::options().create(true).truncate(false).read(true).write(true)
+            .open(path).map_err(failed)?;
+        file.lock().map_err(failed)?;
+        Ok(file)
     }
 
     fn load_file(&self) -> Result<RegistryFile, CustomMcpError> {
@@ -481,7 +531,7 @@ pub fn validate_server_definition(server: &CustomMcpServer) -> Result<(), Custom
     match &server.transport {
         CustomMcpTransport::Stdio {
             command,
-            args: _,
+            args,
             env_keys,
         } => {
             let trimmed = command.trim();
@@ -494,6 +544,9 @@ pub fn validate_server_definition(server: &CustomMcpServer) -> Result<(), Custom
                 return Err(CustomMcpError::InvalidServer(format!(
                     "stdio command contains forbidden shell metacharacter '{bad}'"
                 )));
+            }
+            if args.iter().any(|arg| arg.contains('\0')) {
+                return Err(CustomMcpError::InvalidServer("An argument contains a null character.".into()));
             }
             for key in env_keys {
                 if key.trim().is_empty()
@@ -605,6 +658,32 @@ mod tests {
 
     fn test_dir(name: &str) -> ScratchDir {
         ScratchDir::create(&format!("eva-mcp-test-{name}")).expect("create test dir")
+    }
+
+    #[test]
+    fn concurrent_owners_keep_other_servers_and_only_one_review_wins() {
+        let dir = test_dir("concurrent");
+        let store = CustomMcpStore::new(dir.path());
+        let initial = CustomMcpServer::new_http("demo", "Demo", "https://example.com/tools");
+        store.add(initial.clone()).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|i| {
+                let (store, start, initial) = (&store, &start, &initial);
+                scope.spawn(move || {
+                    start.wait();
+                    let mut extra = initial.clone();
+                    extra.id = format!("other-{i}");
+                    store.add(extra).unwrap();
+                    store.change_if("demo", |current| current == initial, ServerChange::Edit {
+                        name: format!("Edited {i}"), transport: initial.transport.clone(),
+                    }).unwrap().is_some()
+                })
+            }).collect();
+            let accepted = workers.into_iter().map(|worker| worker.join().unwrap()).filter(|ok| *ok).count();
+            assert_eq!(accepted, 1);
+        });
+        assert_eq!(store.list().unwrap().len(), 9);
     }
 
     #[test]

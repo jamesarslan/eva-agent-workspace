@@ -447,9 +447,26 @@ fn a_typed_model_is_kept_checked_only_on_request_and_removed_again() {
 #[test]
 fn a_free_account_lists_and_takes_free_models_only() {
     let s = setup("openrouter/free");
-    s.refresh(Ok(vec![listed("studio/paid", &[], 1.), listed("studio/open:free", &[], 0.)]));
+    // A previous paid setup may have saved a custom model under the same ID.
+    store::add_custom(&s.db.open_conn().unwrap(), &s.account, "studio/paid-before").unwrap();
+    s.refresh(Ok(vec![listed("studio/paid", &[], 1.), listed("studio/open:free", &[], 0.),
+        listed("studio/temporarily-zero", &[], 0.)]));
     assert_eq!(s.ids(true), ["openrouter/free", "studio/open:free"]);
     assert!(add(&s.cfg, &s.db, &s.account, "studio/paid").is_err());
+    let fake = Fake::new(Ok(vec![]));
+    assert!(check(&s.db, &fake, &s.account, "studio/paid").is_err());
+    assert!(fake.asked.lock().unwrap().is_empty());
+    assert_eq!(check(&s.db, &fake, &s.account, "studio/open:free").unwrap()["works"], true);
+}
+
+#[test]
+fn a_catalogue_refresh_keeps_the_last_limit_until_a_model_answers() {
+    let s = setup("studio/first");
+    health::failed(&s.db, &s.account, "This account reached its limit. Try later.");
+    s.refresh(Ok(vec![listed("studio/first", &[], 1.)]));
+    assert_eq!(s.account().problem, "This account reached its limit.");
+    assert_eq!(check(&s.db, &Fake::new(Ok(vec![])), &s.account, "studio/first").unwrap()["works"], true);
+    assert!(s.account().problem.is_empty());
 }
 
 #[test]
@@ -581,6 +598,10 @@ fn omp_models_start_off_when_another_account_has_them() {
     let accounts = facts.accounts();
     let of = |id: &str| accounts.iter().find(|a| a.id == id).unwrap();
     assert_eq!((of("omp:openrouter").on, of("omp:github-copilot").on), (0, 1));
+    let signed_out = [Account { kind: "openrouter".into(), state: "sign_in", ..Default::default() }];
+    let fallback = facts.omp_accounts(&signed_out);
+    assert_eq!(fallback.iter().find(|a| a.id == "omp:openrouter").unwrap().on, 1,
+        "a provider still asking for sign-in cannot replace a working OMP provider");
     let demo = &of("omp:github-copilot").models[0];
     assert_eq!(demo.efforts, ["off", "low", "high"]);
     let pick = Pick { effort: "high".into(), route: demo.route.clone().unwrap(), ..Default::default() };
@@ -612,6 +633,9 @@ fn the_list_of_omp_stays_until_the_next_refresh() {
         Facts::read(&s.cfg, &s.db, caps).unwrap().accounts().into_iter().filter(|a| a.engine == "omp").collect()
     };
     assert_eq!(omp(not_asked())[0].state, "checking", "there is no list yet");
+    let empty = omp((OmpCapabilities { installed: true, ..Default::default() }, false));
+    assert_eq!(wanted(&empty, None, false), [OMP], "refresh must be able to recover from an empty list");
+    assert!(!empty[0].problem.is_empty());
     let listed = Listed { id: "demo/one:free".into(), efforts: vec!["low".into()], ..Default::default() };
     save_answers(&s.db, vec![(OMP.into(), Ok(vec![listed]))]).unwrap();
     let kept = omp(not_asked());
