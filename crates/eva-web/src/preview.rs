@@ -1427,6 +1427,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         let (status, reply) = agent_profiles::update(&mut st, &req_body);
         return write_json(&mut stream, status, &reply, false);
     }
+    if path == "/api/local/image-models" && (is_get || method == "POST") {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (status, body) = model_menu::images(&mut st.model_menu, (!is_get).then_some(req_body.as_slice()));
+        return write_json(&mut stream, status, &body, head_only);
+    }
     if path == "/api/local/model-menu" && (is_get || method == "POST") {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         let lanes = sample_lanes(ctx.scenario);

@@ -13,9 +13,42 @@ pub(super) struct Demo {
     marks: BTreeMap<(String, String), Value>,
     chat: Option<Value>,
     work: Option<Value>,
+    images: Option<Value>,
     refreshed: bool,
     /// Whether the next model takes over. Without a choice it does for a model of the settings file.
     takes_over: Option<bool>,
+}
+
+/// Keep the preview on sample accounts. Never ask an installed program about
+/// its sign-in or persist the preview's selection outside this server.
+pub(super) fn images(menu: &mut Demo, body: Option<&[u8]>) -> (&'static str, Value) {
+    let mut choice = menu.images.clone().unwrap_or_else(|| {
+        json!({"model":"off","daily_limit":20,"mcp":false,"whatsapp":false,"revision":0})
+    });
+    if let Some(body) = body {
+        let input: Value = serde_json::from_slice(body).unwrap_or_default();
+        if input["action"] == "check" {
+            return ("200 OK", json!({"codex":true,"antigravity":true,"vertex":true}));
+        }
+        let next = &input["choice"];
+        let model = next["model"].as_str().unwrap_or("");
+        if input["action"] != "save"
+            || !matches!(model, "off" | "automatic" | "codex" | "antigravity"
+                | "gemini-nano-banana-3" | "gemini-nano-banana-2.1" | "gemini-3-pro-image")
+            || !next["daily_limit"].as_u64().is_some_and(|n| (1..=1000).contains(&n))
+            || !next["mcp"].is_boolean() || !next["whatsapp"].is_boolean()
+        {
+            return ("400 Bad Request", json!({"error":{"message":"Check the image settings."}}));
+        }
+        if next["revision"] != choice["revision"] {
+            return ("409 Conflict", json!({"error":{"message":"The image settings changed elsewhere. Refresh before saving."}}));
+        }
+        choice = json!({"model":model, "daily_limit":next["daily_limit"],
+            "mcp":model != "off" && next["mcp"] == true, "whatsapp":model != "off" && next["whatsapp"] == true,
+            "revision":choice["revision"].as_u64().unwrap_or_default() + 1});
+        menu.images = Some(choice.clone());
+    }
+    ("200 OK", json!({"choice":choice}))
 }
 
 fn route(engine: &str, profile: &str, model: &str, work: [&str; 4]) -> Value {
@@ -478,4 +511,31 @@ fn choose(
         }
     }
     ("200 OK", picked)
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn preview_images_are_transient_and_stale_tabs_cannot_restore_an_old_choice() {
+        let mut menu = Demo::default();
+        let initial = images(&mut menu, None).1;
+        assert_eq!(initial["choice"]["model"], "off");
+        let mut choice = initial["choice"].clone();
+        choice["model"] = json!("automatic");
+        choice["mcp"] = json!(true);
+        let save = |menu: &mut Demo, choice: &Value| {
+            let body = json!({"action":"save", "choice":choice}).to_string();
+            images(menu, Some(body.as_bytes()))
+        };
+        let saved = save(&mut menu, &choice).1;
+        assert_eq!(saved["choice"]["revision"], 1);
+        assert_eq!(save(&mut menu, &choice).0, "409 Conflict");
+        assert_eq!(images(&mut menu, None).1, saved);
+        let mut off = saved["choice"].clone();
+        off["model"] = json!("off");
+        assert_eq!(save(&mut menu, &off).1["choice"]["mcp"], false);
+        assert_eq!(images(&mut Demo::default(), None).1, initial);
+    }
 }
