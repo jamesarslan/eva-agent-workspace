@@ -100,7 +100,7 @@ function waitForState(fn, label, maxMs = 15000) {
     const immediate = fn();
     if (immediate) return Promise.resolve(immediate);
   } catch (_err) {}
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
     const done = (val) => {
       if (settled) return;
@@ -108,7 +108,8 @@ function waitForState(fn, label, maxMs = 15000) {
       observer.disconnect();
       clearInterval(poll);
       clearTimeout(timer);
-      resolve(val);
+      if (val) resolve(val);
+      else reject(new Error("timeout: " + label + " at " + location.hash));
     };
     const check = () => {
       try {
@@ -124,10 +125,7 @@ function waitForState(fn, label, maxMs = 15000) {
       characterData: true,
     });
     const poll = setInterval(check, 50);
-    const timer = setTimeout(() => {
-      issues.push("timeout: " + label);
-      done(null);
-    }, maxMs);
+    const timer = setTimeout(() => done(null), maxMs);
     check();
   });
 }
@@ -3704,17 +3702,18 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
 
     // Browser navigation while the warning is open cannot grant another session access.
     card("one").querySelector(everything).click();
-    await ready("#allow-all-confirm");
+    const oldConfirm = await ready("#allow-all-dialog[open] #allow-all-confirm");
     location.hash = "#/work/s/ws_demo2";
     await waitForState(() => !card("one") && mode() === "ask", "another session");
-    query("#allow-all-confirm")?.click();
-    expect(!changes.length, "the old warning granted access in a different session");
+    oldConfirm.click();
+    expect(!changes.length && !oldConfirm.isConnected, "the old warning survived or granted access in a different session");
     location.hash = "#/work/s/ws_demo1";
     await waitForState(() => card("one")?.querySelector(everything) && mode() === "ask", "original session");
 
     card("one").querySelector(everything).click();
-    (await ready('#allow-all-dialog input[data-box="deletes"]')).click();
-    query("#allow-all-confirm").click();
+    const currentDialog = await ready("#allow-all-dialog[open]");
+    currentDialog.querySelector('input[data-box="deletes"]').click();
+    currentDialog.querySelector("#allow-all-confirm").click();
     await waitForState(() => mode() === "everything", "the mode says that everything is allowed");
     expect(JSON.stringify(changes) === JSON.stringify([["POST", "ws_demo1", true, false, true]]), "start: " + JSON.stringify(changes));
     await waitForState(() => !card("one") && !card("two") && card("force"), "the covered questions leave, the other one stays");

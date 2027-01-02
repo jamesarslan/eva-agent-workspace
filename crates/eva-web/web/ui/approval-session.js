@@ -128,6 +128,9 @@ export function confirmAllowAll(watch, onYes = watch.start, { title = "Allow eve
       el("button", { class: "btn", type: "button", text: "Keep asking", attrs: { autofocus: "" }, on: { click: () => dialog.close() } }),
       el("button", { class: "btn danger", type: "button", id: "allow-all-confirm", text: yes, on: { click: () => {
         dialog.close();
+        // The close event runs later. A new review can already be opening
+        // in another session; don't leave two controls with the same id.
+        dialog.remove();
         if (scope === watch.scope()) onYes(terms.ticks());
         else announce("The destination changed. Review access again.");
       } } })));
