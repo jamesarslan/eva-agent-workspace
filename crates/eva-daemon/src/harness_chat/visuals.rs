@@ -5,6 +5,15 @@ use crate::artifacts_api::{delivered_from_validated, stage_visual, DeliveredArti
 
 pub(crate) use eva_mcp::visuals::NAME;
 pub(crate) const PURPOSE: &str = "make a chart, picture, schedule or PDF";
+pub(crate) const IMAGE_PURPOSE: &str = "generate a photo or artwork from a description";
+pub(crate) const IMAGE_PROMPT: &str = "\nFor requested original AI images, realistic photos, detailed scenes and artwork, call eva_generate_image once. Eva attaches its PNG here automatically. Give only the necessary visual description to the selected provider, never private project details. If it fails, explain why. Do not retry or substitute a drawing.";
+
+pub(crate) fn images_on(db: &EvaDb, audience: eva_images::Audience) -> bool {
+    crate::agent_spaces::may_ask_others(db.agent.as_ref())
+        && db.chat_sign_in().is_none()
+        && db.chat_bridge().is_none()
+        && eva_images::enabled(&db.data_dir(), audience)
+}
 pub(crate) const PROMPT: &str = "\nUse eva_create_visual for PDF documents, charts, schedule pictures and simple illustrations. Create one directly when it makes the answer easier to use. Prefer it to shell commands, font checks, browser rendering and jobs. Eva attaches its output here automatically. Do not link a path, repeat the render or send it elsewhere unless asked.";
 
 type Attachments = Arc<Mutex<Vec<DeliveredArtifact>>>;
@@ -22,7 +31,27 @@ pub(crate) fn tool(
     lane_read_only: &Arc<AtomicBool>,
     can_send: bool,
 ) -> Box<dyn Tool> {
+    build(db, delivered, lane_read_only, can_send, false)
+}
+
+pub(crate) fn image_tool(
+    db: &EvaDb,
+    delivered: &Attachments,
+    lane_read_only: &Arc<AtomicBool>,
+    can_send: bool,
+) -> Box<dyn Tool> {
+    build(db, delivered, lane_read_only, can_send, true)
+}
+
+fn build(
+    db: &EvaDb,
+    delivered: &Attachments,
+    lane_read_only: &Arc<AtomicBool>,
+    can_send: bool,
+    image: bool,
+) -> Box<dyn Tool> {
     Box::new(CreateVisual {
+        image,
         db: db.clone(),
         delivered: Arc::clone(delivered),
         lane_read_only: Arc::clone(lane_read_only),
@@ -32,6 +61,7 @@ pub(crate) fn tool(
 }
 
 struct CreateVisual {
+    image: bool,
     db: EvaDb,
     delivered: Attachments,
     lane_read_only: Arc<AtomicBool>,
@@ -43,24 +73,39 @@ struct CreateVisual {
 
 impl Tool for CreateVisual {
     fn name(&self) -> &str {
-        NAME
+        if self.image {
+            eva_images::NAME
+        } else {
+            NAME
+        }
     }
 
     fn description(&self) -> &str {
-        eva_visuals::GUIDE
+        if self.image {
+            eva_images::GUIDE
+        } else {
+            eva_visuals::GUIDE
+        }
     }
 
     fn parameters_schema(&self) -> Value {
-        eva_visuals::schema()
+        if self.image {
+            eva_images::schema()
+        } else {
+            eva_visuals::schema()
+        }
     }
 
     fn kind(&self) -> ToolKind {
-        // The only effect is formatting this particular reply. A separate
-        // send_file request always goes through its own delivery checks.
+        // Like a web lookup, this can be used without command or edit rights.
+        // modes::asked_reads sends every model request to the permission gate.
         ToolKind::ReadOnly
     }
 
     fn summarize(&self, args: &Value) -> String {
+        if self.image {
+            return "Generate one image with the selected image model".into();
+        }
         match args["kind"].as_str() {
             Some("pdf") => "Making a PDF",
             Some("chart") => "Drawing a chart",
@@ -81,9 +126,36 @@ impl Tool for CreateVisual {
         if let Some((_, result)) = created.iter().find(|(spec, _)| spec == &args) {
             return result.clone();
         }
-        let file = match eva_visuals::render(&args) {
-            Ok(file) => file,
-            Err(reason) => return ToolOutput::err(reason),
+        let file = if self.image {
+            if !created.is_empty()
+                || self
+                    .delivered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len()
+                    >= crate::sent_files::PER_MESSAGE
+            {
+                return ToolOutput::err("No further images can be requested in this turn.");
+            }
+            // Count even an uncertain response. Never repeat a paid call on a retry.
+            created.push((
+                args.clone(),
+                ToolOutput::err("Image already requested. Do not retry."),
+            ));
+            match eva_images::generate(
+                &self.db.data_dir(),
+                eva_images::Audience::Native,
+                &args,
+                ctx.cancel,
+            ) {
+                Ok(file) => file,
+                Err(reason) => return ToolOutput::err(reason),
+            }
+        } else {
+            match eva_visuals::render(&args) {
+                Ok(file) => file,
+                Err(reason) => return ToolOutput::err(reason),
+            }
         };
         let mut delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
         if ctx.cancel.load(Ordering::Relaxed) {
@@ -95,7 +167,11 @@ impl Tool for CreateVisual {
         let Some(valid) = stage_visual(&self.db, &file) else {
             return ToolOutput::err("Eva could not save the attachment for this reply.");
         };
-        let title = args["title"].as_str();
+        let title = if self.image {
+            Some("AI image")
+        } else {
+            args["title"].as_str()
+        };
         delivered.push(delivered_from_validated(&valid, title));
         let mut message = format!(
             "Eva will attach {} to this reply. No other step is needed. No message was sent.",
@@ -113,6 +189,9 @@ impl Tool for CreateVisual {
             }
         }
         let result = ToolOutput::ok(message, format!("Created {}", file.filename));
+        if self.image {
+            created.clear();
+        }
         created.push((args, result.clone()));
         result
     }

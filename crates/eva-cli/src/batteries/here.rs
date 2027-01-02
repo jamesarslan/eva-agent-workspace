@@ -383,6 +383,8 @@ impl Computer for Here {
             },
             "reading" => ready("Any public page as text."),
             "visuals" => ready("Make charts, tables, drawings and PDFs locally. Built in, also available through eva mcp visuals."),
+            "image-generation" if eva_images::enabled(&self.data, eva_images::Audience::Native) => ready("AI images are configured. Each generation uses the selected provider's quota or billing."),
+            "image-generation" => (State::SignIn, "AI images are off or unavailable.".into(), None, Some("Choose an image provider in Models.".into())),
             "documents" => by_package(machine.program("pdftotext").is_some(), "PDF, Word, Excel, PowerPoint, OpenDocument and notebooks.", "Office files and notebooks can be read. The text of a PDF needs pdftotext.", &PDF),
             "pictures" => by_package(["sips", "magick", "ffmpeg"].iter().any(|name| machine.program(name).is_some()), "Models that see get your pictures, made smaller where they are too large.", "Pictures work, but Eva cannot make a large one smaller.", &FFMPEG),
             "video" => by_package(Kit::find(Arc::new(machine)).is_some(), "Eva watches a video in pictures, and cuts it.", "A video can only be sent as it is.", &FFMPEG),
@@ -481,6 +483,7 @@ impl Computer for Here {
                     Err("Eva could not verify the chart and PDF.".into())
                 }
             }
+            "image-generation" => Ok("Image settings are enabled. This check creates no image and does not check the account quota.".into()),
             "pictures" => self.try_picture(),
             "video" => self.try_video(),
             "code-search" => self.try_code_search(),

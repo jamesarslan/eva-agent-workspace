@@ -1,6 +1,7 @@
 // The Models page: what new chats and sessions start with and what takes over, the accounts, and the
 // special settings behind Advanced.
 import { accountControls, accountCount, accountDefault } from "./account-row.js";
+import { changeImageModels, currentSessionRevision, readImageModels } from "./api.js";
 import { icon, mark, notice } from "./components.js";
 import { announce, el, formatDateTime } from "./dom.js";
 import { fill, modelMenu } from "./model-menu.js";
@@ -73,6 +74,98 @@ function defaults(watch) {
   const block = el("section", { id: "models-defaults", class: "models-block", attrs: { "aria-labelledby": "models-defaults-title" } },
     el("h2", { id: "models-defaults-title", text: "Default model" }), rows, note);
   watch(() => { block.hidden = nothingYet(); });
+  return block;
+}
+
+// The same setting applies to all agents using this installation. Reading the
+// page never launches an agent or spends image quota.
+function imageModels() {
+  const session = currentSessionRevision();
+  const options = [
+    ["off", "Off"], ["automatic", "Automatic · subscriptions"],
+    ["codex", "ChatGPT via Codex"], ["antigravity", "Google AI via Antigravity"],
+    ["gemini-nano-banana-3", "Vertex AI · Nano Banana 3"],
+    ["gemini-nano-banana-2.1", "Vertex AI · Nano Banana 2.1"],
+    ["gemini-3-pro-image", "Vertex AI · Gemini 3 Pro Image"],
+  ];
+  let saved, busy = false;
+  const active = el("span", { class: "row-meta", text: "Loading…" });
+  const model = el("select", { id: "models-image-choice" },
+    options.map(([value, text]) => el("option", { value, text })));
+  const limit = el("input", { id: "models-image-limit", type: "number", min: 1, max: 1000, step: 1, required: true });
+  const mcp = el("input", { id: "models-image-mcp", type: "checkbox" });
+  const phone = el("input", { id: "models-image-whatsapp", type: "checkbox" });
+  const hint = el("span", { class: "row-meta" });
+  const status = el("span", { id: "models-image-status", class: "row-meta", attrs: { role: "status" } });
+  const check = el("button", { id: "models-image-check", type: "button", class: "btn sm", text: "Check accounts" });
+  const refresh = el("button", { type: "button", class: "btn sm quiet", text: "Reload settings" });
+  const save = el("button", { id: "models-image-save", type: "submit", class: "btn sm primary", text: "Save image settings" });
+  const form = el("form", { class: "image-settings" },
+    el("div", { class: "image-fields" },
+      el("label", { class: "field" }, "Image model", model),
+      el("label", { class: "field" }, "Daily limit", limit)),
+    hint,
+    el("div", { class: "image-audiences" },
+      el("label", {}, mcp, "Agents connected by MCP"),
+      el("label", {}, phone, "Replies to allowed WhatsApp contacts")),
+    el("span", { class: "row-meta", text: "All agents here share the limit. Each attempt counts until midnight UTC. The provider receives the description and may keep a history." }),
+    el("div", { class: "image-actions" }, save, check, refresh), status);
+  const block = el("details", { id: "models-images", class: "models-block models-advanced" },
+    el("summary", {}, el("span", { text: "AI images" }), active, icon("chevron")), form);
+  const live = () => session === currentSessionRevision();
+  function paint() {
+    const off = model.value === "off";
+    model.disabled = busy || !saved;
+    limit.disabled = phone.disabled = mcp.disabled = model.disabled || off;
+    save.disabled = model.disabled || model.selectedOptions[0]?.disabled;
+    check.disabled = refresh.disabled = busy;
+    hint.textContent = off ? "Choose Automatic to use an existing subscription. Local charts, drawings and PDFs always work without an image model."
+      : model.value === "automatic" ? "Eva checks ChatGPT first, then Google AI. Automatic never switches to a billed cloud project."
+      : model.value.startsWith("gemini-") ? "Vertex AI bills the Google Cloud project set up on this computer. This choice applies to every agent here."
+      : "This uses the selected subscription on this computer. Its image limits apply.";
+  }
+  async function run(action) {
+    if (busy || !live()) return;
+    const choice = saved && { revision: saved.revision, model: model.value, daily_limit: model.value === "off" ? saved.daily_limit : limit.valueAsNumber,
+      mcp: mcp.checked, whatsapp: phone.checked };
+    busy = true;
+    paint();
+    status.textContent = action === "check" ? "Checking accounts…" : action === "save" ? "Saving…" : "";
+    try {
+      const result = await (action === "load" ? readImageModels() : changeImageModels(action === "save" ? { action, choice } : { action }));
+      if (!live()) return;
+      if (action === "check") {
+        const { codex, antigravity, vertex } = result;
+        const available = { off: true, automatic: codex || antigravity, codex, antigravity };
+        for (const option of model.options) option.disabled = !(available[option.value] ?? vertex);
+        const found = [codex && "ChatGPT", antigravity && "Google AI", vertex && "Vertex AI project"].filter(Boolean);
+        status.textContent = found.length ? found.join(" · ") + ". A real request confirms model access and quota."
+          : "No image accounts found. Sign in with Codex or Antigravity, or configure Google Cloud, then check again.";
+      } else {
+        if (!result?.choice || !options.some(([value]) => value === result.choice.model)) throw Error("Could not read the image settings.");
+        saved = result.choice;
+        if (action === "load") for (const option of model.options) option.disabled = false;
+        model.value = saved.model;
+        limit.value = saved.daily_limit;
+        phone.checked = saved.whatsapp;
+        mcp.checked = saved.mcp;
+        active.textContent = model.selectedOptions[0].textContent;
+        status.textContent = action === "save" ? "Image settings saved on this computer." : "";
+      }
+    } catch (error) {
+      if (!live()) return;
+      if (!saved) active.textContent = "Unavailable";
+      status.textContent = error?.message || "Could not update image settings. Reload and try again.";
+    } finally {
+      busy = false;
+      paint();
+    }
+  }
+  model.addEventListener("change", paint);
+  refresh.addEventListener("click", () => run("load"));
+  check.addEventListener("click", () => run("check"));
+  form.addEventListener("submit", event => { event.preventDefault(); if (!save.disabled) run("save"); });
+  run("load");
   return block;
 }
 
@@ -193,6 +286,7 @@ export function modelsOverview({ ways, signIns, services, attention, found, onVe
   const page = el("div", { class: "models-page" },
     ways,
     defaults(watch),
+    imageModels(),
     el("section", { class: "models-accounts models-block", attrs: { "aria-labelledby": "models-accounts-title" } },
       el("div", { class: "models-block-head" }, el("h2", { id: "models-accounts-title", text: "Accounts" }), refresh),
       intro,

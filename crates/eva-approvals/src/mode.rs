@@ -418,6 +418,9 @@ pub fn judge_call(tool: &str, arguments: &Value, project: &Path) -> Step {
             let clears = empty && (crate::own::is_elsewhere(&file, Some(project)) || file.metadata().is_ok_and(|file| file.is_file() && file.len() > 0));
             Step { findings, kind: Kind::Edit }.with(clears.then_some(reason::CLEARS_FILE))
         }
+        // A prompt to the explicitly configured model. There is no input
+        // file, destination address, shell, or message to another person.
+        "eva_generate_image" => Step::new(Kind::Web),
         "read_page" | "search_web" => {
             let (place, why) = if tool == "read_page" { (text("url"), reason::READ_WEB) } else { ("", reason::SEARCH_WEB) };
             let secret = tool == "read_page" && crate::judge::exposes_protected_secret(place, Some(project), false);

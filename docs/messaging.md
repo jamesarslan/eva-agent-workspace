@@ -89,6 +89,8 @@ Ask a question in the linked WhatsApp chat. Eva can choose a visual when it make
 2. “Tuesday was 4 hours. Update the chart and the total.”
 3. “Make a printable PDF with the corrected hours.”
 
+For original artwork, [choose an image model](batteries.md#choose-an-ai-image-model) on the host and enable **Replies to allowed WhatsApp contacts**. Try “Create a photo of a tiny red lighthouse on a rocky coast at dusk.” The image provider receives the description. Each allowed contact can use the host’s shared daily allowance and incur charges.
+
 Eva can attach one [locally generated](batteries.md#make-a-chart-picture-or-pdf) PNG chart, schedule, simple illustration or PDF up to 8 MiB with a short caption. It goes only to the number that asked. Anyone on the list can receive these replies without **Can send ready PDFs** or an approval on the dashboard. The model supplies the content. It cannot open a saved file, choose another number or forward the result.
 
 The chat keeps the caption and the data used to create the attachment so the model can use them for a correction. Eva removes the temporary file after the send attempt. If the bridge’s answer is missing or unclear, Eva marks delivery as uncertain and does not retry automatically. Check WhatsApp before asking again. An accepted send does not confirm delivery or reading on the phone.

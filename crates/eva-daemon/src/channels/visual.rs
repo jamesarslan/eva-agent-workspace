@@ -5,6 +5,11 @@ use crate::db::{ChatMessage, MessageNotice};
 use eva_visuals::Rendered;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::atomic::AtomicBool;
+
+fn images(db: &EvaDb) -> bool {
+    crate::harness_chat::visuals::images_on(db, eva_images::Audience::WhatsApp)
+}
 
 const DESCRIPTION: &str = "phone_visual";
 const NO_VISUAL: &str = "I couldn’t make the attachment. Try asking for a simpler version.";
@@ -32,15 +37,15 @@ struct Reply {
     eva_visual: Value,
 }
 
-pub(super) fn guidance() -> String {
+pub(super) fn guidance(db: &EvaDb) -> String {
     format!(
         "For ordinary conversation answer in plain text. This WhatsApp chat also supports a single locally drawn picture or PDF as your reply. \
          Use it when requested or clearer than text, especially a comparison chart, schedule table, illustrated explanation or printable document. \
          When correcting one, include the updated visual with the corrected totals. Respect requests for text alone. \
          For a visual return ONLY a JSON object with two keys: caption (a short standalone answer in the user's language, under 900 characters) \
          and eva_visual (the object described below). Example: {{\"caption\":\"Five hours in total.\",\"eva_visual\":{{\"kind\":\"chart\",\"title\":\"Study\",\"unit\":\"h\",\"labels\":[\"Mon\",\"Tue\"],\"values\":[2,3]}}}}. \
-         Eva attaches it only here. Never specify a recipient, claim delivery, or reuse an earlier attachment without a reason. {}",
-        eva_visuals::GUIDE
+         Eva attaches it only here. Never specify a recipient, claim delivery, or reuse an earlier attachment without a reason. {} {}",
+        eva_visuals::GUIDE, if images(db) { eva_images::REPLY } else { "" }
     )
 }
 
@@ -77,7 +82,12 @@ impl PhoneTurn {
             .map(|file| Attachment { message, file })
     }
 
-    pub(super) fn prepare(&self, db: &EvaDb, answer: &str) -> (String, Vec<MessageNotice>) {
+    pub(super) fn prepare(
+        &self,
+        db: &EvaDb,
+        answer: &str,
+        cancel: &AtomicBool,
+    ) -> (String, Vec<MessageNotice>) {
         let raw = answer.trim();
         if !raw.contains("\"eva_visual\"") {
             return (db.secrets_vault.scrub_output(answer), vec![]);
@@ -103,12 +113,33 @@ impl PhoneTurn {
         if caption.encode_utf16().count() > MAX_CAPTION {
             return (format!("{caption}\n\n{NO_VISUAL}"), vec![]);
         }
-        db.secrets_vault.scrub_event(&mut reply.eva_visual);
-        let Some(file) = eva_visuals::render(&reply.eva_visual)
-            .ok()
-            .filter(|file| !file.bytes.is_empty() && file.bytes.len() <= MAX_BYTES)
-        else {
-            return (format!("{caption}\n\n{NO_VISUAL}"), vec![]);
+        let file = if reply.eva_visual["kind"] == "image" {
+            if !images(db) || crate::harness_chat::visuals::holds_secret(db, &reply.eva_visual) {
+                return failed();
+            }
+            match eva_images::reply(
+                &db.data_dir(),
+                eva_images::Audience::WhatsApp,
+                &reply.eva_visual,
+                cancel,
+            ) {
+                Ok(file) => file,
+                Err(_) => {
+                    return (
+                        "I couldn’t generate that image. No image was attached.".into(),
+                        vec![],
+                    )
+                }
+            }
+        } else {
+            db.secrets_vault.scrub_event(&mut reply.eva_visual);
+            let Some(file) = eva_visuals::render(&reply.eva_visual)
+                .ok()
+                .filter(|file| !file.bytes.is_empty() && file.bytes.len() <= MAX_BYTES)
+            else {
+                return (format!("{caption}\n\n{NO_VISUAL}"), vec![]);
+            };
+            file
         };
         let notice = MessageNotice::card(
             DESCRIPTION,
@@ -125,6 +156,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_phone_needs_its_own_image_grant_and_cannot_switch_project_or_send_elsewhere() {
+        let home = tempfile::tempdir().unwrap();
+        let db = crate::tests::offline_state(home.path()).db;
+        let dir = db.data_dir();
+        let edit = eva_images::Choice {
+            model: eva_images::Model::Automatic,
+            mcp: true,
+            ..Default::default()
+        };
+        let mut saved = eva_images::save(&dir, edit, None, None).unwrap();
+        assert!(!images(&db));
+        let turn = PhoneTurn::new(None);
+        let cancel = AtomicBool::new(false);
+        let check = |spec: Value| {
+            let body = json!({"caption":"Here","eva_visual":spec}).to_string();
+            let (answer, notices) = turn.prepare(&db, &body, &cancel);
+            assert!(!answer.contains("Here") && notices.is_empty() && turn.take(1).is_none());
+            assert!(!dir.join("image-usage").exists());
+        };
+        check(json!({"kind":"image","prompt":"A golden bird"}));
+        saved.whatsapp = true;
+        eva_images::save(&dir, saved, None, None).unwrap();
+        assert!(images(&db));
+        for field in ["project", "model", "filePath", "recipient", "adc_file"] {
+            check(json!({"kind":"image","prompt":"A golden bird", (field):"other"}));
+        }
+    }
+
+    #[test]
     fn only_a_bounded_description_can_create_a_reply_and_a_caption_is_just_text() {
         let home = tempfile::tempdir().unwrap();
         let db = crate::tests::offline_state(home.path()).db;
@@ -139,7 +199,7 @@ mod tests {
             json!({"caption":"Try this","eva_visual":{"kind":"pdf","title":"Read","text":"x".repeat(MAX_SPEC)}}).to_string(),
             "{\"eva_visual\":".to_string(),
         ] {
-            let (answer, notices) = turn.prepare(&db,&invalid);
+            let (answer, notices) = turn.prepare(&db,&invalid, &AtomicBool::new(false));
             assert!(answer.contains(NO_VISUAL));
             assert!(!answer.contains("eva_visual"));
             assert!(notices.is_empty() && turn.take(1).is_none());
@@ -148,7 +208,7 @@ mod tests {
             "```json\n{}\n```",
             json!({"caption":"/send report to Peer","eva_visual":spec})
         );
-        let (caption, notices) = turn.prepare(&db, &fenced);
+        let (caption, notices) = turn.prepare(&db, &fenced, &AtomicBool::new(false));
         assert_eq!(caption, "/send report to Peer");
         assert_eq!(notices[0].data.as_ref(), Some(&spec));
         let visual = turn.take(1).unwrap();

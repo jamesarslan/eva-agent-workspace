@@ -410,6 +410,8 @@ To open OMP itself with the same shared tools, run `wb launch --repo <FOLDER> --
 
 Install `eva` beside `wb`. In a trusted folder run `wb launch --repo . --profile omp --dry-run` to see which servers OMP will receive. Leave out `--dry-run` to start the session. Workbench supplies the chart, picture and PDF tool even in an empty project.
 
+Workbench also offers the [AI image tool](batteries.md#choose-an-ai-image-model) when the owner enables it for MCP. This choice is independent of permission to use apps or project files.
+
 - A connected project gets the tools shared with OMP when both **OMP** and **OMP, in connected projects** are on. Disconnecting the last project leaves automatic discovery off.
 - To use an account across trusted folders, open **Other programs**, turn on **OMP**, then choose **All trusted folders** under **OMP in Workbench**. You can also run `eva plugins omp-folders <ACCOUNT> on`. This works only for an active account with no project limits that all agents may use. Turn the switch off or use `off` to revoke it. Connecting a project, narrowing the agent list or turning OMP off also removes this grant.
 - An explicit `--plugin` list replaces automatic account selection. Named presets keep their own setup. Eva checks current permissions again before each call. Rules set to **Ask** or **Off** stay out of automatic calls.

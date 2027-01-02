@@ -829,6 +829,9 @@ impl McpServerHandler for EvaMcpHandler {
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDef>, McpServerError>> {
         Box::pin(async move {
             let mut tools = eva_tool_catalog();
+            if self.chat_core.is_none() && eva_images::enabled(&self.db.data_dir(), eva_images::Audience::Mcp) {
+                tools.push(eva_mcp::visuals::image_definition());
+            }
             if let Some(chat) = self.chat_core {
                 tools.retain(|tool| chat.hides(&tool.name).is_none());
             }
@@ -846,6 +849,15 @@ impl McpServerHandler for EvaMcpHandler {
                 return Err(McpServerError::method_not_found(reason));
             }
             match name.as_str() {
+                eva_images::NAME if self.chat_core.is_none() => {
+                    if crate::secret_values::in_call(&self.db, &name, &arguments) {
+                        return Ok(ServerToolResult::error_text("Leave secrets out of the image description."));
+                    }
+                    let data = self.db.data_dir();
+                    tokio::task::spawn_blocking(move || eva_mcp::visuals::image_reply(&data, &arguments))
+                        .await
+                        .map_err(|_| McpServerError::internal("Eva could not make the image."))
+                }
                 eva_mcp::visuals::NAME => {
                     if crate::secret_values::in_call(&self.db, &name, &arguments) {
                         return Ok(ServerToolResult::error_text("Leave secrets out of the attachment."));

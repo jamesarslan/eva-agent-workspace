@@ -10,6 +10,16 @@ const BOTH: Mode = Mode::Everything(Boxes { in_my_name: true, deletes: true });
 const ONLY_NAME: Mode = Mode::Everything(Boxes { in_my_name: true, deletes: false });
 const ONLY_DELETES: Mode = Mode::Everything(Boxes { in_my_name: false, deletes: true });
 
+#[test]
+fn an_image_call_obeys_manual_review_and_cannot_reuse_a_web_grant() {
+    let step = judge_call("eva_generate_image", &json!({"prompt":"A kite"}), Path::new(PROJECT));
+    assert!(matches!(decide(Mode::Strict, &step), Verdict::Ask(_)));
+    for mode in [Mode::Changes, Mode::Edits, EVERYTHING] {
+        assert!(matches!(decide(mode, &step), Verdict::Run));
+    }
+    assert!(crate::ScopedGrant::web("eva_generate_image", &step).is_none());
+}
+
 fn line(line: &str) -> Step {
     line_in(line, Path::new(PROJECT))
 }

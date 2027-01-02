@@ -3841,6 +3841,7 @@ const WAITING: &[Waits] = &[
     (&["look_at_browser"], "what their browser shows, \"this page\", or to use a browser"),
     (&["send_file"], "give the person a file or picture"),
     (&[visuals::NAME], visuals::PURPOSE),
+    (&[eva_images::NAME], visuals::IMAGE_PURPOSE),
     (&["watch_video"], "what a video file shows and says"),
     (&["start_workbench_run", "check_runs", "plan_work", "plan_remote_work", "remote_sessions"], "jobs of Claude Code, Codex and other agents, and what came of them"),
     (&["look_on_computer", "work_on_computer"], "their other computers"),
@@ -4778,6 +4779,11 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         say_job_tools(&mut words, eva_tool_policy);
     }
     let visual_reply = !planning && !desktop && !reference && crate::memory::memory_owner(cfg, actor);
+    let ai_image = visual_reply && cap != CapabilityLevel::ReadOnly && outside.web
+        && visuals::images_on(db, eva_images::Audience::Native);
+    if ai_image {
+        words.about(eva_images::NAME, visuals::IMAGE_PROMPT);
+    }
     if visual_reply {
         words.about(visuals::NAME, visuals::PROMPT);
     }
@@ -5123,6 +5129,9 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     let watching_lane = crate::video::NowLane::default();
     if visual_reply {
         extra_tools.push(visuals::tool(db, &delivered_artifacts, &lane_read_only, eva_tool_policy.send_file));
+    }
+    if ai_image {
+        extra_tools.push(visuals::image_tool(db, &delivered_artifacts, &lane_read_only, eva_tool_policy.send_file));
     }
     if !desktop && !reference {
         extra_tools.extend(watching::tool(cfg, db, &approval_ctx, &watching_lane, meter.of_others(), &delivered_artifacts));

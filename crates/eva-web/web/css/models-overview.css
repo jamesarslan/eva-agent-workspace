@@ -23,6 +23,19 @@
 .models-default-title { display: flex; align-items: center; gap: var(--space-3); font-weight: var(--weight-medium); }
 .models-default-title .icon { color: var(--text-muted); }
 
+.image-settings { display: grid; gap: var(--space-3); min-width: 0; }
+.image-fields { display: grid; grid-template-columns: minmax(0, 1fr) 8rem; gap: var(--space-3); }
+.image-fields .field { min-width: 0; margin: 0; }
+.image-fields :is(input, select) { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.image-actions, .image-audiences { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); }
+.image-audiences label { display: flex; align-items: center; gap: var(--space-2); min-height: 2.75rem; cursor: pointer; }
+.image-settings .row-meta { white-space: normal; overflow-wrap: anywhere; }
+.image-settings [role="status"]:empty { display: none; }
+@media (max-width: 32rem) {
+  .image-fields { grid-template-columns: minmax(0, 1fr); }
+  .image-actions .btn { flex: 1 1 auto; min-height: 2.75rem; }
+}
+
 /* Accounts from three sources read as one list. */
 .models-page .models-accounts > .panel:not([hidden]) { display: block; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
 .models-page .models-accounts > .panel > .panel-head { display: none; }

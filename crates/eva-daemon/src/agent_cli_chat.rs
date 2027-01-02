@@ -2051,7 +2051,7 @@ pub fn run_agent_cli_turn(
             recent,
             request,
         );
-        if visual_reply { prompt = format!("{}\n\n{prompt}", visuals::guidance()); }
+        if visual_reply { prompt = format!("{}\n\n{prompt}", visuals::guidance(db)); }
         if db.agent.is_some() && !dot.instructions.trim().is_empty() { prompt = format!("Agent instructions\n{}\n\n{prompt}", dot.instructions); }
         if let Some(block) = &memory { prompt = format!("{block}\n\n{prompt}"); }
         if only_looks { prompt = format!("{FROM_AFAR}\n\n{prompt}"); }

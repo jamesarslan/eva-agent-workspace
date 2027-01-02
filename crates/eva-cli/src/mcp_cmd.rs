@@ -79,8 +79,12 @@ pub(crate) enum McpAction {
     FirecrawlLocal,
     /// Give Eva's tools and connected plugins to another program over MCP (stdio).
     Serve(McpServeArgs),
-    /// Serve only local PNG and PDF creation. No workspace or accounts.
-    Visuals,
+    /// Serve local PNG and PDF creation, with optional AI images.
+    Visuals {
+        /// Offer AI images if the owner enabled an image provider for MCP.
+        #[arg(long)]
+        images: bool,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -603,6 +607,9 @@ impl EvaMcpServer {
             ),
         ];
 
+        if !self.read_only && eva_images::enabled(&self.data_dir, eva_images::Audience::Mcp) {
+            tools.push(eva_mcp::visuals::image_definition());
+        }
         if self.read_only {
             tools.retain(|t| t.is_reads_only_hint());
         }
@@ -1449,6 +1456,7 @@ impl EvaMcpServer {
                 });
                 Ok(self.call_daemon("POST", "/api/spaces", Some(&body)))
             }
+            eva_images::NAME if !self.read_only => Ok(eva_mcp::visuals::image_reply(&self.data_dir, &args)),
             eva_mcp::visuals::NAME => Ok(eva_mcp::visuals::reply(&args)),
             "eva_web_read" => Ok(self.run_web_tool(false, args)),
             "eva_web_search" => Ok(self.run_web_tool(true, args)),
@@ -1476,7 +1484,7 @@ pub(crate) fn run_mcp(action: McpAction, json: bool) -> io::Result<ExitCode> {
         McpAction::Add(args) => add::run(args, json),
         McpAction::Remove { name } => add::remove(&name, json),
         McpAction::Serve(args) => run_mcp_serve(args),
-        McpAction::Visuals => visuals::serve(),
+        McpAction::Visuals { images } => visuals::serve(images),
         #[cfg(feature = "full")]
         McpAction::Browser => crate::browser_mcp::serve(),
         McpAction::Inbox { provider } => crate::vendor_mcp::inbox(&provider),
@@ -1715,6 +1723,30 @@ fn url_encode(input: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn image_calls_require_a_current_mcp_grant_and_a_writable_server() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().to_path_buf();
+        let server = EvaMcpServer::new(dir.clone(), dir.clone(), &[], false);
+        let read_only = EvaMcpServer::new(dir.clone(), dir.clone(), &[], true);
+        let listed = |s: &EvaMcpServer| eva_mcp::block_on(s.list_tools()).unwrap()
+            .into_iter().any(|t| t.name == eva_images::NAME);
+        assert!(!listed(&server));
+        let grant = eva_images::Choice {
+            model: eva_images::Model::Automatic, mcp: true, ..Default::default()
+        };
+        let mut saved = eva_images::save(&dir, grant, None, None).unwrap();
+        assert!(listed(&server));
+        assert!(!listed(&read_only));
+        let args = json!({"prompt":"A pear"});
+        assert!(read_only.dispatch_tool(eva_images::NAME, args.clone()).is_err());
+        saved.mcp = false;
+        eva_images::save(&dir, saved, None, None).unwrap();
+        assert!(!listed(&server));
+        assert!(server.dispatch_tool(eva_images::NAME, args).unwrap().is_error);
+        assert!(!dir.join("image-usage").exists());
+    }
 
     #[test]
     fn stdio_initialize_and_tools_list_roundtrip() {

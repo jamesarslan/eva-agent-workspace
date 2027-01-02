@@ -642,6 +642,7 @@ const WAITING: &[Waits] = &[
     (&["manage_skill"], "keep a way of working as a skill"),
     (&["watch_video"], "what a video file shows and says"),
     (&[visuals::NAME], visuals::PURPOSE),
+    (&[eva_images::NAME], visuals::IMAGE_PURPOSE),
     (&["search_chats", "read_chat"], "earlier chats"),
     (&["look_on_computer", "work_on_computer"], "their other computers"),
 ];
@@ -716,6 +717,8 @@ fn turn(
         worker.role = ToolRole::ReadOnly;
     }
     let online = !read_only && crate::agent_spaces::may_use_internet(worker.prefs.as_ref());
+    let ai_image = online && crate::agent_spaces::may_ask_others(worker.prefs.as_ref())
+        && worker.role != ToolRole::ReadOnly && visuals::images_on(&live.db, eva_images::Audience::Native);
     let mut words = Words::new(WAITING);
     if read_only {
         words.say("This Work session is read only. Inspect project files and attachments, answer questions and propose changes. You cannot edit files, run commands, use apps, browse or delegate. Never claim to have made changes.");
@@ -724,6 +727,7 @@ fn turn(
         words.say("For a bot or agent request, settle the outcome first. If unclear, ask before writing files whether the person wants an Eva agent in Agents, a standalone program, or both. Files alone never register an Eva agent. Guide them to Create agent in Work when available, or Agents. Only claim creation after verifying the saved agent. For ‘what now’ give one next action and how to tell it worked.");
         words.about("task", HELPERS);
         words.about(visuals::NAME, visuals::PROMPT);
+        if ai_image { words.about(eva_images::NAME, visuals::IMAGE_PROMPT); }
     }
     words.say(&format!(
         "{}\n\n{}{}",
@@ -953,6 +957,7 @@ fn turn(
                 .chain(cards.tools(&live, if not_own { &theirs } else { &asked }, plugins.as_ref().map(|plugins| plugins.ready()).unwrap_or_default()))
                 .chain(video::tool(&live, &cfg, &now, meter.of_others(), !crate::agent_spaces::may_ask_others(agent.as_ref()), limit, &cancel_flag))
                 .chain([visuals::tool(&live.db, &attachments, &lessons.lane_read_only, false)])
+                .chain(ai_image.then(|| visuals::image_tool(&live.db, &attachments, &lessons.lane_read_only, false)))
                 .chain(keep)
                 .chain(save_attached)
                 .chain(tasks::tools(&live, &ledger))

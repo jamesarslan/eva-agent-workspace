@@ -32,6 +32,35 @@ pub fn reply(args: &Value) -> ServerToolResult {
         Ok(file) => file,
         Err(reason) => return ServerToolResult::error_text(reason),
     };
+    inline(rendered)
+}
+
+pub fn image_definition() -> McpToolDef {
+    let title = Some("Generate an AI image".to_owned());
+    McpToolDef {
+        name: eva_images::NAME.into(),
+        title: title.clone(),
+        description: Some(eva_images::GUIDE.into()),
+        input_schema: eva_images::schema(),
+        annotations: Some(ToolAnnotations {
+            title,
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(true),
+        }),
+    }
+}
+
+pub fn image_reply(data: &std::path::Path, args: &Value) -> ServerToolResult {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    match eva_images::generate(data, eva_images::Audience::Mcp, args, &cancel) {
+        Ok(image) => inline(image),
+        Err(reason) => ServerToolResult::error_text(reason),
+    }
+}
+
+fn inline(rendered: eva_visuals::Rendered) -> ServerToolResult {
     let data = STANDARD.encode(&rendered.bytes);
     let binary = if rendered.mime == "image/png" {
         ServerContentBlock::Image {

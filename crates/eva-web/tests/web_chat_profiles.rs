@@ -119,6 +119,11 @@ fn checking_one_model_requires_review_and_keeps_the_default() {
 }
 
 #[test]
+fn image_models_keep_the_daily_limit_and_audiences_and_reject_stale_saves() {
+    check_viewports(include_str!("fixtures/image-models.js"), "Image model settings");
+}
+
+#[test]
 fn the_model_menu_searches_filters_and_works_from_the_keyboard() {
     check_viewports(include_str!("fixtures/model-menu.js"), "The menu of models");
 }

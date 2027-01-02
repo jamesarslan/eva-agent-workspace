@@ -182,7 +182,8 @@ fn omp_plugin_servers(
             secret_configured: None,
         });
     }
-    servers["eva_visuals"] = json!({"command":eva,"args":["mcp","visuals"]});
+    // The image tool still requires the owner's per-host MCP grant on every call.
+    servers["eva_visuals"] = json!({"command":eva,"args":["mcp","visuals","--images"]});
     Ok(json!({ "mcpServers": servers }))
 }
 

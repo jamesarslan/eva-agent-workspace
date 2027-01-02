@@ -137,7 +137,7 @@ pub(crate) fn text_turn(
         String::new()
     };
     let visual = if route.phone.is_some() {
-        super::visual::guidance()
+        super::visual::guidance(db)
     } else {
         String::new()
     };
@@ -266,7 +266,7 @@ pub(crate) fn text_turn(
     // The reply format is independent of tools and commands. Only this
     // linked turn may create an attachment, never another session's file.
     let (safe, notices) = match &route.phone {
-        Some(turn) => turn.prepare(db, &answer),
+        Some(turn) => turn.prepare(db, &answer, cancel),
         None => (db.secrets_vault.scrub_output(&answer), vec![]),
     };
     if stopped() {

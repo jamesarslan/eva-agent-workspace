@@ -2,20 +2,20 @@
 //! chooses only the content. The daemon owns the file and its download link.
 use super::{AtomicBool, CliInvocationOutcome, DeltaSink, EvaDb, Ordering, Value};
 use crate::artifacts_api::{delivered_from_validated, format_artifact_markdown, stage_visual};
-use crate::harness_chat::visuals::holds_secret;
+use crate::harness_chat::visuals::{holds_secret, images_on};
 use serde::Deserialize;
 use std::cell::Cell;
 
 const FAILED: &str = "I couldn’t make the attachment. Try asking for a simpler version.";
 const MAX_REPLY: usize = 64 * 1024;
 
-pub(super) fn guidance() -> String {
+pub(super) fn guidance(db: &EvaDb) -> String {
     format!(
         "Answer normally in plain text or Markdown. If asked for a chart, table image, drawing or PDF, or if one makes the answer clearer, Eva can attach it here even without tools. \
          Respect requests for text alone. For a visual, return ONLY a JSON object with two keys, caption (a short plain reply in the user's language) and eva_visual (described below). \
          Example: {{\"caption\":\"Five hours in total.\",\"eva_visual\":{{\"kind\":\"chart\",\"title\":\"Study\",\"unit\":\"h\",\"labels\":[\"Mon\",\"Tue\"],\"values\":[2,3]}}}}. \
-         Do not create another copy, name a recipient or claim delivery. {}",
-        eva_visuals::GUIDE
+         Do not create another copy, name a recipient or claim delivery. {} {}",
+        eva_visuals::GUIDE, if images_on(db, eva_images::Audience::Native) { eva_images::REPLY } else { "" }
     )
 }
 
@@ -48,7 +48,20 @@ fn attachment(db: &EvaDb, raw: &str, cancel: &AtomicBool) -> Option<String> {
     {
         return None;
     }
-    let file = eva_visuals::render(&eva_visual).ok()?;
+    let file = if eva_visual["kind"] == "image" {
+        if !images_on(db, eva_images::Audience::Native) {
+            return None;
+        }
+        eva_images::reply(
+            &db.data_dir(),
+            eva_images::Audience::Native,
+            &eva_visual,
+            cancel,
+        )
+        .ok()?
+    } else {
+        eva_visuals::render(&eva_visual).ok()?
+    };
     if cancel.load(Ordering::Relaxed) {
         return None;
     }

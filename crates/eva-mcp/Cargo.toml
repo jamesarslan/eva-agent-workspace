@@ -13,6 +13,7 @@ publish = false
 eva-files = { path = "../eva-files" }
 eva-video = { path = "../eva-video" }
 eva-visuals = { path = "../eva-visuals" }
+eva-images = { path = "../eva-images" }
 base64 = "0.22"
 tempfile = "3"
 eva-harness = { path = "../eva-harness" }

@@ -1659,6 +1659,8 @@ export function readModelMenu({ account, search } = {}) {
 }
 
 export const changeModelMenu = (body) => request("/api/local/model-menu", { method: "POST", body, redirect: "error" });
+export const readImageModels = () => request("/api/local/image-models", { redirect: "error" });
+export const changeImageModels = (body) => request("/api/local/image-models", { method: "POST", body, redirect: "error" });
 
 // Asks an installed agent about its own sign-in and models. Sent only on the owner's choice.
 export const checkAgentSignIn = (body) => request("/api/local/agent-profiles", { method: "POST", body, redirect: "error" });

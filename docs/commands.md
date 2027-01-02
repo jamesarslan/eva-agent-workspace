@@ -2105,6 +2105,10 @@ For charts, tables, drawings and PDFs alone, use `eva mcp visuals`. It offers
 tool is built into `eva mcp serve`. See [visual replies](batteries.md#make-a-chart-picture-or-pdf)
 and [automatic OMP discovery](plugins.md#automatic-discovery-in-the-terminal).
 
+Use `eva mcp visuals --images` to include `eva_generate_image` for an external
+agent. The owner must first [choose an image provider](batteries.md#choose-an-ai-image-model)
+and enable MCP. The tool can use subscription quota or incur cloud charges.
+
 For plan drafts alone, use `eva mcp planner` over standard input and output.
 It exposes only `eva_work_plan`. Run `eva mcp planner --skill` to print the
 companion guide. See [assistant setup](agent-workspaces.md#connect-hermes-openclaw-or-omp).

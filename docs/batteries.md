@@ -26,6 +26,7 @@ The setup choice controls what Eva can use. Your [permission mode](safety.md) co
 | Compare reports | `documents` | Several office formats work directly. PDF text uses `pdftotext`. |
 | Review a screenshot | `pictures` | Use a model that can see images. Crop private details before sending. |
 | Make a chart, picture or PDF | `visuals` | Built in. Eva draws the picture or lays out the document on this computer. |
+| Create a photograph or artwork from a description | `image-generation` | Choose **Models → AI images** on the computer running the agent. |
 | Find a moment in a recording | `video` | Video tools use FFmpeg. Frames and text may go to the model. |
 | Locate a function in a project | `code-search` | Built in. Matching lines may go to the model. |
 | Reuse preferences | `memory` | The full app stores notes for later chats. Review them with `/memory`. |
@@ -69,6 +70,25 @@ An agent can make the study chart with this input.
 ```
 
 In [linked WhatsApp chats](messaging.md#get-a-chart-picture-or-pdf-in-a-reply), Eva can reply with a visual directly to the person who asked. Sending from Native Chat to saved WhatsApp recipients has its own approval.
+
+## Choose an AI image model
+
+Open **Models → AI images** on the computer that runs the agent. Choose **Check accounts** to check the installed programs and cloud setup. A check creates no image. Only a real request confirms quota and access to a particular model.
+
+| Choice | How it works |
+| --- | --- |
+| Automatic | Checks for a ChatGPT subscription in Codex first, then a Google AI sign-in in Antigravity. If neither is available, the request stops. |
+| ChatGPT or Google AI | Uses only the selected vendor program and its own sign-in. The program chooses its built-in image engine. A plan may limit image generation. |
+| Vertex AI | Uses the selected image model and bills the first enabled Google Cloud project set up with application default credentials. The local sign-in reference stays on this computer. |
+| Off | The initial state. Turning images off also clears the MCP and WhatsApp switches. Charts, drawings and PDFs still work. |
+
+Set a daily limit from 1 to 1,000 attempts and choose **Save image settings**. The limit covers all users and programs on this installation and resets at midnight UTC. A failed or interrupted attempt counts too. Eva chooses a provider before sending the prompt and does not retry through a different account. Saving a new model replaces the previous choice for everyone using this installation. Other computers keep their own settings.
+
+Try “Create a watercolor of two yellow canoes on a lake at dawn.” The provider receives the description and may keep the request or result. Keep private details out of it. The model writing your answer can be different from the one making the image. Native Chat and Work use the session’s access rules. In **Ask for everything** the request needs approval. **Read only** Work cannot generate an image. An external program may apply additional rules.
+
+- **Agents connected by MCP** offers `eva_generate_image` to an agent using `eva mcp serve`, the owner’s HTTP MCP endpoint or `eva mcp visuals --images`. A read-only MCP server omits it. Each call checks the setting again. Restart the client if it has cached the old tool list.
+- **Replies to allowed WhatsApp contacts** lets those contacts request an original image in the same chat. A reply uses the shared allowance without a separate dashboard prompt.
+- Use `eva batteries show image-generation` for help. The tool takes a `prompt` of up to 2,000 characters and an optional `aspect_ratio` of `1:1`, `3:2`, `2:3`, `16:9` or `9:16`. It returns one PNG up to 8 MiB. The vendor program may choose the closest shape it supports.
 
 ## Install, check or remove one tool
 
