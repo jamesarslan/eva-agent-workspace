@@ -22,6 +22,12 @@ fn on_the_box(what: &str, more: Value) -> Value {
     args
 }
 
+// On Windows a PowerShell command outside the project still asks while
+// either group is ticked. These tests exercise an explicit grant on both hosts.
+fn allow_outside() -> Boxes {
+    if cfg!(windows) { Boxes { in_my_name: false, deletes: false } } else { Boxes::default() }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_starts_another_one_there_reads_it_writes_to_it_and_stops_it() {
     let there = there(vec![sse_tool_call("c1", "run_command", r#"{"program":"ls"}"#), sse_text("Only notes.md."), sse_text("Two lines.")]);
@@ -179,7 +185,6 @@ async fn what_the_owner_set_for_the_agent_decides_which_tools_it_has() {
 /// What the other computer lets happen and what the owner allowed here are two things, and a command
 /// that the other one asks about always comes to the person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_risky_command_comes_back_to_the_person_with_the_reason_from_there() {
     for (here, box_there) in [(false, false), (true, false), (false, true), (true, true)] {
         let there = there(Vec::new());
@@ -190,7 +195,7 @@ async fn a_risky_command_comes_back_to_the_person_with_the_reason_from_there() {
         }
         let both = here && box_there;
         if box_there {
-            free::tests::allow_others(&there.st.db, Boxes::default());
+            free::tests::allow_others(&there.st.db, allow_outside());
             let there = Computers::of(&chat.st.db);
             there.ask(&machines(&chat.st.db.data_dir()).list()[0], false).await;
         }
@@ -204,6 +209,7 @@ async fn a_risky_command_comes_back_to_the_person_with_the_reason_from_there() {
         assert_eq!((ran.is_error, made.exists()), (!both, both), "{}", ran.content);
         if both {
             // The owner there still wants to be asked before something is deleted.
+            free::tests::allow_others(&there.st.db, Boxes::default());
             let delete = on_the_box("run", json!({"command": format!("rm -r {}", made.display())}));
             assert!(chat.call(WORK, delete).await.is_error && made.exists());
         }
@@ -219,7 +225,12 @@ async fn a_risky_command_comes_back_to_the_person_with_the_reason_from_there() {
 
         if !both {
             chat.says_yes.store(true, Ordering::SeqCst);
-            assert_eq!(chat.work(make).await, "It worked on gpu-box, without output.");
+            let answer = chat.work(make).await;
+            if cfg!(windows) {
+                assert!(answer.starts_with("It worked on gpu-box. Output:"), "{answer}");
+            } else {
+                assert_eq!(answer, "It worked on gpu-box, without output.");
+            }
             assert!(made.is_dir());
             let last = way.sent("run").pop().unwrap();
             assert!(last["yes"] == true && last["stamp"].is_string());
@@ -289,9 +300,15 @@ async fn a_yes_that_was_just_given_there_counts_at_once() {
 /// A yes that is taken back here has to reach the sessions that work there already, also when that
 /// computer is not there at the moment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_yes_that_is_taken_back_here_ends_free_work_in_the_sessions_there() {
-    let make = |name: &str| sse_tool_call("c1", "run_command", &format!(r#"{{"program":"mkdir","args":["../{name}"]}}"#));
+    let make = |name: &str| {
+        let call = if cfg!(windows) {
+            json!({"program":"powershell.exe","args":["-NoProfile", "-Command", format!("mkdir ../{name}")]})
+        } else {
+            json!({"program":"mkdir","args":[format!("../{name}")]})
+        };
+        sse_tool_call("c1", "run_command", &call.to_string())
+    };
     let there = there(vec![make("one"), sse_text("Made."), make("two"), sse_text("Made."), make("three"), sse_text("Made.")]);
     let way = there.way();
     let chat = chat(way.clone());
@@ -299,7 +316,7 @@ async fn a_yes_that_is_taken_back_here_ends_free_work_in_the_sessions_there() {
     *chat.mode.lock().unwrap() = eva_approvals::Mode::Smart;
     let yes = || free::tests::allow_here(db, BOX, Boxes::default());
     yes();
-    free::tests::allow_others(&there.st.db, Boxes::default());
+    free::tests::allow_others(&there.st.db, allow_outside());
     let end = || async {
         assert!(db.ask_again(&free::scope(db, BOX)));
         free::take_back(db, BOX).await;
@@ -448,14 +465,11 @@ async fn the_card_names_the_program_and_the_place_that_are_sent() {
     assert_eq!(no, "Several projects on gpu-box have the name \"demo-repo\". Name one by its folder: ~/demo-repo, ~/old/demo-repo.");
     let no = chat.refused(on_the_box("start", json!({"message": "Say hello."}))).await;
     assert!(no.contains("The projects on gpu-box are: demo-repo (~/demo-repo), demo-repo (~/old/demo-repo)."), "{no}");
-    if cfg!(windows) {
-        // It runs no commands for others, because they need `sh`.
-        return;
-    }
     let made = crate::projects::list_projects(&there.st.db).unwrap().into_iter().find(|p| p.id != there.project).unwrap().id;
     chat.asked.lock().unwrap().clear();
     for (named, id) in [("~/demo-repo", &there.project), ("old/demo-repo/", &made), ("demo-repo (~/old/demo-repo)", &made)] {
-        chat.work(on_the_box("run", json!({"command": "touch made.txt", "project": named}))).await;
+        let command = if cfg!(windows) { "New-Item -ItemType File -Force made.txt" } else { "touch made.txt" };
+        chat.work(on_the_box("run", json!({"command": command, "project": named}))).await;
         assert_eq!(way.sent("run").pop().unwrap()["project"], json!(id), "{named}");
         let (request, _) = chat.asked.lock().unwrap().pop().unwrap();
         let lines = card(&request).unwrap().text;
@@ -535,8 +549,7 @@ async fn allowing_everything_here_answers_no_question_of_the_other_computer() {
     chat.says_yes.store(true, Ordering::SeqCst);
     let other = there.home.join("other");
     let ran = call(on_the_box("run", json!({"command": format!("mkdir {}", other.display())}))).await;
-    // A Windows computer runs no commands for others, because they need `sh`.
-    assert!(cfg!(windows) || !ran.is_error && other.is_dir(), "{}", ran.content);
+    assert!(!ran.is_error && other.is_dir(), "{}", ran.content);
     assert_eq!(chat.asked.lock().unwrap().len(), 2, "each time");
     let all = way.beside.requests.lock().unwrap().clone();
     assert!(all.iter().all(|sent| !sent.contains(r#""freely":true"#)), "{all:?}");
@@ -603,7 +616,7 @@ async fn nobody_is_asked_about_work_that_an_older_eva_does_not_know() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn work_on_a_windows_computer_says_what_works_instead_of_update() {
+async fn a_windows_computer_without_a_work_channel_receives_no_commands() {
     let fake = Arc::new(Fake::default());
     let mut win = answer_with(&[], &[]);
     win.can = ["look", "chat"].map(String::from).to_vec();

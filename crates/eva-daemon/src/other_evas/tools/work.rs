@@ -39,7 +39,7 @@ impl Tool for WorkOnComputer {
             "computer": {"type": "string", "description": "The name or nickname of the computer, or here for this one."},
             "do": {"type": "string", "enum": ["start", "say", "continue", "answer", "interrupt", "stop", "run"]},
             "message": {"type": "string", "description": "The task, the message or the answer."},
-            "command": {"type": "string", "description": "For run."},
+            "command": {"type": "string", "description": "For run, use Windows PowerShell on Windows, sh on Linux and macOS."},
             "project": {"type": "string", "description": "For start and run: the project there, by its name, or for start a folder under the home folder there."},
             "session": {"type": "string", "description": "The id of the session. Leave it out for the one that this chat started."},
             "program": {"type": "string", "description": "For start, only when the person names one, such as Claude Code or OMP."},
@@ -162,6 +162,11 @@ impl WorkOnComputer {
                 shown["question"] = json!(question.text);
             }
             return Ok(Plan::Session { start: None, shown });
+        }
+        // Name the actual shell on the approval card, never a model's guess.
+        shown.as_object_mut().expect("a call has names").remove("shell");
+        if windows(to) {
+            shown["shell"] = json!("Windows PowerShell");
         }
         let Some(name) = text(args, "project") else { return Ok(Plan::Run { project: None, shown }) };
         let found = place(&self.options(to).await?, to, Some(name))?;
@@ -325,7 +330,7 @@ impl WorkOnComputer {
             let stamp = match says.map_err(|refused| refused.text)? {
                 Done::Ran(Ran::Free {}) => {
                     if allowed.is_none() {
-                        if !self.only_looks(args, command, own) {
+                        if !self.only_looks(to, args, command, own) {
                             self.ask_the_person(args, shown, own.clone())?;
                         }
                         allowed = Some(String::new());
@@ -364,8 +369,8 @@ impl WorkOnComputer {
 
     /// A command that only looks needs no yes for being on another computer, when the rules of both
     /// know it as that and the mode here lets the same command run on this computer.
-    fn only_looks(&self, args: &Value, command: &str, own: &Step) -> bool {
-        let call = json!({"program": "sh", "args": ["-c", command]});
+    fn only_looks(&self, to: &To, args: &Value, command: &str, own: &Step) -> bool {
+        let call = answer::work::shell(command, windows(to));
         let here = eva_approvals::judge_call("run_command", &call, std::path::Path::new("/"));
         let plain = here.kind == Kind::Check && here.findings.is_empty() && own.findings.iter().all(|f| f.reason == reason::REMOTE);
         plain && self.goes_on(args, &here)
@@ -451,6 +456,13 @@ fn squashed(name: &str) -> String {
 
 fn list<'a>(names: impl Iterator<Item = &'a str>) -> String {
     names.take(NAMES).collect::<Vec<_>>().join(", ")
+}
+
+fn windows(to: &To) -> bool {
+    match to {
+        To::Here => cfg!(windows),
+        To::There(machine) => machine.os == Some(eva_machines::RemoteOs::Windows),
+    }
 }
 
 /// The one that is there. Of several nobody can tell which one was meant.
@@ -544,7 +556,8 @@ pub(super) fn place(options: &Options, to: &To, name: Option<&str>) -> Result<Wh
             _ => Err(format!("Name the project. {} Take the one that fits what the person said, or ask them.", known())),
         };
     };
-    let name = name.trim_end_matches('/');
+    let normalized = windows(to).then(|| name.replace('\\', "/"));
+    let name = normalized.as_deref().unwrap_or(name).trim_end_matches('/');
     let exact = |p: &&Place| p.id == name || p.mark() == name || label(options, p) == name;
     if let Some(found) = all.iter().find(exact) {
         return Ok(project(found));
@@ -560,7 +573,7 @@ pub(super) fn place(options: &Options, to: &To, name: Option<&str>) -> Result<Wh
         },
     }
     let folder = name.strip_prefix("~/").unwrap_or(name);
-    if folder.starts_with(['/', '~']) || folder.is_empty() {
+    if folder.starts_with(['/', '~']) || folder.is_empty() || folder.contains([':', '\\']) || folder.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err(format!("There is no project \"{name}\". {}", known()));
     }
     // Its own rules count for a folder that is a project already.

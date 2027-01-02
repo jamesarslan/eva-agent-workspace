@@ -141,15 +141,33 @@ fn folder(here: &Here, project: Option<&str>) -> Result<Option<(PathBuf, bool)>,
 
 /// Without a project nothing counts as inside of one, least of all the home folder.
 pub(super) fn judge(here: &Here, command: &str, folder: &Path, project: bool) -> Step {
-    let mut call = shell(command);
-    if !project {
-        call["cwd"] = json!(folder);
+    let mut call = shell(command, cfg!(windows));
+    if project {
+        return modes::judge(&here.db, "run_command", &call, folder);
     }
-    modes::judge(&here.db, "run_command", &call, if project { folder } else { Path::new("/") })
+    // The shell starts directly in home. An artificial 'cd' before PowerShell
+    // makes even Get-Location look like running a program outside the project.
+    // Permit only a recognized check with no project and no findings. Still
+    // judge the actual folder for secrets, protected files and other risks.
+    let root = Path::new("/");
+    let check = cfg!(windows).then(|| modes::judge(&here.db, "run_command", &call, root));
+    call["cwd"] = json!(folder);
+    let actual = modes::judge(&here.db, "run_command", &call, root);
+    match check {
+        Some(check) if check.kind == eva_approvals::Kind::Check && check.findings.is_empty()
+            && actual.findings.iter().all(|f| f.reason == eva_approvals::reason::WORK_OUTSIDE) => check,
+        _ => actual,
+    }
 }
 
-fn shell(command: &str) -> Value {
-    json!({"program": "sh", "args": ["-c", command]})
+/// The same shell must read the command during both checks and execution.
+/// Use the system binary on Windows so a project cannot supply its own.
+pub(in crate::other_evas) fn shell(command: &str, windows: bool) -> Value {
+    if windows {
+        json!({"program": "powershell.exe", "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]})
+    } else {
+        json!({"program": "sh", "args": ["-c", command]})
+    }
 }
 
 fn mode(here: &Here, actor: &str) -> Mode {
@@ -168,7 +186,15 @@ fn carry_out(command: &str, folder: &Path, seconds: u32) -> Result<Ran, No> {
     let folder = Workspace::new(folder).map_err(|_| No::NoFolder)?;
     let (stop, time) = (AtomicBool::new(false), Duration::from_secs(seconds.into()));
     let limits = ToolContext { command_timeout: time, command_timeout_max: time, output_limit: OUTPUT, ..ToolContext::new(&folder, &stop) };
-    let ran = eva_harness::tools::RunCommandTool.run(shell(command), &limits);
+    let call = shell(command, cfg!(windows));
+    #[cfg(windows)]
+    let call = {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|dir| dir.is_absolute()).ok_or(No::NoProgram)?;
+        let mut full = call;
+        full["program"] = json!(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        full
+    };
+    let ran = eva_harness::tools::RunCommandTool.run(call, &limits);
     if !eva_harness::tools::is_from_a_program(&ran.content) {
         return Err(No::NoProgram);
     }

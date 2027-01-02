@@ -8,7 +8,7 @@ use eva_machines::other_eva::work::{self, Done, Work, CAN_CHAT, CAN_WHOLE};
 #[cfg(test)]
 mod tests;
 
-/// Sessions and single commands need macOS or Linux on the other computer.
+/// Backward-compatible refusal for a Windows host without an active Work channel.
 pub(super) const NOT_ON_WINDOWS: &str = "not_on_windows";
 
 /// Why something was not done: a response for a page, words for an agent.

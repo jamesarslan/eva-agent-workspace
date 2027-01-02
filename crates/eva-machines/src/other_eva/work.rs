@@ -561,6 +561,16 @@ impl Work {
         "chat_attach",
     ];
 
+    /// The only requests sent over the Windows peer Work pipe. Keep this
+    /// explicit so that a new verb never acquires local authority by default.
+    pub fn uses_work_pipe(verb: &str) -> bool {
+        matches!(
+            verb,
+            "work_options" | "session_start" | "session_continue" | "session_say"
+                | "session_read" | "session_answer" | "session_interrupt" | "run_ask" | "run"
+        )
+    }
+
     /// The word that the other Eva has to name in `Overview::can` before this is sent.
     pub fn word(&self) -> &'static str {
         match self {

@@ -53,6 +53,19 @@ pub(crate) struct ThisEva;
 
 impl LocalEva for ThisEva {
     fn call(&self, method: &str, path: &str, body: Option<&Value>, wait: Duration) -> Result<Value, Failure> {
+        // A remote session or command needs an OS-verified local caller.
+        // A missing pipe never authorizes a retry with the HTTP sign-in.
+        #[cfg(windows)]
+        if let ("POST", "/api/local/other-eva", Some(ask)) = (method, path, body) {
+            if ask["do"].as_str().is_some_and(eva_machines::other_eva::work::Work::uses_work_pipe) {
+                let data = crate::setup_cmd::daemon_data_dir(&eva_setup::SetupHost::home_dir(&eva_setup::RealHost::new()));
+                return match eva_local::windows_projects::work(&data, ask, wait) {
+                    Ok(Some((status, text))) => read(status, serde_json::from_str(&text).unwrap_or(Value::Null)),
+                    Ok(None) => Ok(json!({"no": "only_by_command"})),
+                    Err(_) => Err(Failure::unanswered()),
+                };
+            }
+        }
         if let Some(socket) = local_socket_path() {
             match socket_request_within(&socket, method, path, body, wait) {
                 Ok((status, text)) => return read(status, serde_json::from_str(&text).unwrap_or(Value::Null)),

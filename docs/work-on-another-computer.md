@@ -69,7 +69,7 @@ On the page the other computer has its own group in the side bar. The **plus** t
 
 **A step there needs a yes.** Eva tells you in the chat. Answer on the page of this computer: the question stands on top of the side bar, under **Needs you**.
 
-**The other computer runs Windows.** Work sessions cannot be started there from here. `eva machines open gpu-box` and then **Open** brings its own Eva into your browser instead.
+**Only Chat is available on Windows.** Follow the [Windows Work checks](other-computers.md#windows), then refresh the computer. A current Windows installation with its local Work channel enabled supports remote sessions and Windows PowerShell commands. `eva machines open gpu-box` and then **Open** brings its own Eva into your browser.
 
 **Pairing fails.** Look whether SSH is on at the other computer. [What each message means](machines.md#when-it-does-not-work).
 

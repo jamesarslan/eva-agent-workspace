@@ -13,16 +13,12 @@ use crate::other_evas::here::Here;
 use crate::work_sessions::WorkSessionError;
 use eva_machines::other_eva::work::{self, Done, No, Work};
 pub(in crate::other_evas) use chats::Mine;
-pub(in crate::other_evas) use run::Runs;
+pub(in crate::other_evas) use run::{shell, Runs};
 pub(in crate::other_evas) use tickets::{init_schema, Turns};
 
-/// What of [`Work`] this Eva does. Sessions and commands need the socket of this computer, which
-/// Windows does not have.
-pub(in crate::other_evas) const CAN: &[&str] = if cfg!(unix) {
-    &[work::CAN, work::CAN_RUN, work::CAN_WHOLE, work::CAN_CHAT, work::CAN_CHAT_PLACE, work::CAN_MODELS, work::CAN_CHAT_ATTACH]
-} else {
-    &[work::CAN_CHAT, work::CAN_CHAT_PLACE, work::CAN_MODELS, work::CAN_CHAT_ATTACH]
-};
+/// Sessions and commands need the owner-only socket or Windows Work pipe.
+pub(in crate::other_evas) const LOCAL: &[&str] = &[work::CAN, work::CAN_RUN, work::CAN_WHOLE];
+pub(in crate::other_evas) const CHAT: &[&str] = &[work::CAN_CHAT, work::CAN_CHAT_PLACE, work::CAN_MODELS, work::CAN_CHAT_ATTACH];
 
 /// `actor` is [`ACTOR`](super::ACTOR) for another Eva. Only then does it count what the owner allowed
 /// their other Evas here. For an agent on this computer it is the person of its chat.

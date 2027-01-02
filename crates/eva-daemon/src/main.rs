@@ -2591,8 +2591,11 @@ async fn serve_daemon() {
     if projects_api::windows_pipe::enabled(&cfg) {
         let projects = projects_api::ProjectsState::new(cfg.clone(), state.db.clone(), true);
         let door = caller::Door::new(Arc::clone(&state.terminal));
-        if let Err(e) = projects_api::windows_pipe::start(projects, door) {
+        if let Err(e) = projects_api::windows_pipe::start(projects, door.clone()) {
             eprintln!("Windows project channel unavailable ({e}). Projects inside home still work over HTTP.");
+        }
+        if let Err(e) = projects_api::windows_pipe::start_work(state.clone(), door) {
+            eprintln!("Windows Work channel unavailable ({e}). Paired computers can still use Chat.");
         }
     }
     let sessions = state.work_sessions.clone();

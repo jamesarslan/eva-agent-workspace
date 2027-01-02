@@ -98,8 +98,13 @@ async fn the_order_and_the_folding_are_kept_for_every_page() {
 /// An Eva 0.26.0 on Windows names work that it refuses.
 #[tokio::test]
 async fn an_eva_promises_only_what_it_does() {
-    assert_eq!(can().iter().any(|word| word == "work"), cfg!(unix));
-    assert!(["chat", "line"].iter().all(|word| can().iter().any(|can| can == word)));
+    for local in [true, false] {
+        let said = can(local);
+        for word in ["work", "run", "work_whole"] {
+            assert_eq!(said.iter().any(|can| can == word), local);
+        }
+        assert!(["chat", "line"].iter().all(|word| said.iter().any(|can| can == word)));
+    }
     let (_dir, st) = eva();
     connect(&st, Arc::new(Fake::default()));
     let there = Computers::of(&st.db);

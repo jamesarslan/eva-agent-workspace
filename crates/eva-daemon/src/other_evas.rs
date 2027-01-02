@@ -543,6 +543,16 @@ async fn asked(State(f): State<Fleet>, headers: HeaderMap, body: Result<Json<Val
     fresh(answer::received(f.st, body, f.computer).await)
 }
 
+/// Only the owner-only Windows pipe can call this, after checking the
+/// connecting process. Never give that pipe access to unrelated requests.
+#[cfg(windows)]
+pub(crate) async fn work_from_pipe(st: AppState, body: Value) -> Value {
+    if !body["do"].as_str().is_some_and(Work::uses_work_pipe) {
+        return json!({"no": No::Unreadable});
+    }
+    answer::received(st, body, true).await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AskNow {
