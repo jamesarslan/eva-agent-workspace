@@ -268,11 +268,92 @@ async fn access_changes_while_a_session_runs_and_never_above_the_level() {
     let changes = all_events(&db, &sid).into_iter().filter(|e| e.payload["state"] == "access_changed").count();
     assert_eq!(changes, 2);
 
+    eva_worklevel::set(&db.data_dir(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+    let before = crate::work_sessions::db_get_profile(&db, &id).unwrap();
+    let request = CreateWorkSessionRequest { trust_mode: Some("turbo".into()), session_only: false, ..native_request(&id) };
+    let other = mgr.create_session("owner", request).await.unwrap().id;
+    assert_eq!(crate::work_sessions::db_get_profile(&db, &id).unwrap(), before);
+    assert_eq!(mgr.session_access(&other).unwrap()["everything"], true);
+    assert_eq!(mgr.mode_label(&other), Some("Allow everything"));
+    db.open_conn().unwrap().execute_batch(
+        "CREATE TRIGGER reject_change BEFORE UPDATE OF trust_mode ON work_sessions
+         BEGIN SELECT RAISE(ABORT,'storage unavailable'); END;"
+    ).unwrap();
+    assert!(mgr.change_access("owner", &other, "strict").is_err());
+    assert_eq!(mgr.mode_label(&other), Some("Allow everything"), "neither half of a failed change may take effect");
+    db.open_conn().unwrap().execute_batch("DROP TRIGGER reject_change").unwrap();
+    eva_worklevel::set(&db.data_dir(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+    assert_eq!(mgr.session_access(&other).unwrap()["everything"], false);
+    assert_eq!(mgr.mode_label(&other), Some("Smart"));
+    eva_worklevel::set(&db.data_dir(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+    assert!(db.ask_again(&Scope::Work(other.clone())));
+    assert_eq!(mgr.mode_label(&other), Some("Smart"), "a revoked grant cannot fall back to Turbo");
+    mgr.end_session("owner", &other).await.unwrap();
+
     let plain = CreateWorkSessionRequest { native_tools: false, ..native_request(&id) };
     let plain = mgr.create_session("owner", plain).await.unwrap().id;
     assert!(mgr.change_access("owner", &plain, "ask").is_err(), "a session without tools has nothing to change");
     mgr.end_session("owner", &sid).await.unwrap();
     assert!(mgr.change_access("owner", &sid, "ask").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_read_only_runs_project_readers_and_blocks_every_action_even_at_turbo() {
+    use crate::harness_chat::tests::{spawn_scripted_openai, sse_text, sse_tool_call};
+    let home = TestHome::new("project-reader");
+    let (_, db, project_id) = native_manager(&home);
+    let project = home.0.join("example-project");
+    std::fs::write(project.join("notes.txt"), "A blue folder").unwrap();
+    eva_worklevel::set(&db.data_dir(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+    let (url, requests) = spawn_scripted_openai(vec![
+        sse_tool_call("a", "read_file", r#"{"path":"notes.txt"}"#),
+        sse_tool_call("b", "write_file", r#"{"path":"wrong.txt","content":"unexpected"}"#),
+        sse_tool_call("c", "run_command", r#"{"program":"echo","args":["unexpected"]}"#),
+        sse_text("A blue folder."),
+        sse_text("This turn can make changes."),
+    ]);
+    let lane = format!("[[lanes]]\nid = \"desk\"\nkind = \"openai\"\nbase_url = \"{url}\"\nmodel = \"demo-model\"\n");
+    let mgr = Arc::new(WorkSessionManager::new(Arc::new(toml::from_str(&lane).unwrap()), db.clone()));
+    let request = || CreateWorkSessionRequest { trust_mode: Some("read_only".into()), ..native_request(&project_id) };
+    for bad in [
+        CreateWorkSessionRequest { allow_everything: crate::asking_off::Everything(Some(Default::default())), ..request() },
+        CreateWorkSessionRequest { native_tools: false, ..request() },
+        CreateWorkSessionRequest { native_tools: false, harness: Some("omp".into()), ..request() },
+    ] {
+        assert!(mgr.create_session("owner", bad).await.is_err());
+    }
+    let sid = mgr.create_session("owner", request()).await.unwrap().id;
+    let live = mgr.get_live(&sid).unwrap();
+    assert_eq!(mgr.session_access(&sid).unwrap()["access"], "Read only");
+    assert_eq!(mgr.mode_label(&sid), Some("Read only"));
+    assert!(mgr.cannot_stop_asking(&sid).is_some());
+    assert!(mgr.allow_for_session("owner", &sid, Default::default()).is_err());
+    assert!(!db.asking_is_off(&live.scope()));
+    assert_eq!(mgr.session_apps(&sid).unwrap()["apps"]["can_add"], false);
+    assert_eq!(mgr.session_apps(&sid).unwrap()["apps"]["apps"], json!([]));
+    // Even an obsolete grant in storage cannot turn a read into an edit.
+    db.stop_asking(&live.scope(), "owner", Default::default()).unwrap();
+    assert!(live.everything().is_none());
+    mgr.send_input("owner", &sid, "send", "Read notes.txt", None).await.unwrap();
+    super::conversation::idle_after(&mgr, &db, &sid, 1).await;
+    assert!(!project.join("wrong.txt").exists());
+    assert!(!all_events(&db, &sid).iter().any(|e| e.kind == "approval_request"));
+    {
+        let calls = requests.lock().unwrap();
+        let tools = calls[0]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+        assert!(tools.contains(&"read_file"));
+        assert!(tools.iter().all(|tool| matches!(*tool, "list_dir" | "search_files" | "read_file")), "{tools:?}");
+        assert!(calls[1]["messages"].to_string().contains("A blue folder"));
+    }
+    live.inner.lock().unwrap().running_turn = true;
+    assert!(mgr.change_access("owner", &sid, "smart").is_err());
+    live.inner.lock().unwrap().running_turn = false;
+    mgr.change_access("owner", &sid, "strict").unwrap();
+    assert!(!db.asking_is_off(&live.scope()));
+    mgr.send_input("owner", &sid, "send", "What can you do now?", None).await.unwrap();
+    super::conversation::idle_after(&mgr, &db, &sid, 2).await;
+    assert!(requests.lock().unwrap().last().unwrap()["tools"].to_string().contains("write_file"));
+    mgr.end_session("owner", &sid).await.unwrap();
 }
 
 /// Reading keys with Eva's own tool, and a file that git starts later on, wait for the person.

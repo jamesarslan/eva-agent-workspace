@@ -4,10 +4,17 @@
 mod api;
 mod conversation;
 mod existing;
+mod photo;
+mod phone_notes;
+mod visual;
+use photo::Photo;
+pub(crate) use visual::PhoneTurn;
 mod text;
 mod transport;
 pub(crate) use text::text_turn;
 mod whatsapp;
+#[cfg(unix)]
+pub(crate) mod linked;
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +51,21 @@ pub(crate) fn init_schema(c: &Connection) -> std::result::Result<(), String> {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS one_selected_chat ON messaging_chats(link)
             WHERE selected=1;
+        -- Disconnecting a messenger removes its routing records, not its
+        -- history. Keep only the thread ID so a guest's words cannot later
+        -- become the owner's memories. Include chats paired before upgrade.
+        CREATE TABLE IF NOT EXISTS messaging_threads(thread TEXT PRIMARY KEY NOT NULL);
+        INSERT OR IGNORE INTO messaging_threads SELECT thread FROM messaging_chats;
+        CREATE TRIGGER IF NOT EXISTS messaging_origin AFTER INSERT ON messaging_chats BEGIN
+            INSERT OR IGNORE INTO messaging_threads(thread) VALUES(NEW.thread);
+        END;
+        CREATE TRIGGER IF NOT EXISTS messaging_forget AFTER DELETE ON threads BEGIN
+            DELETE FROM messaging_threads WHERE thread=OLD.id;
+        END;
+        CREATE TABLE IF NOT EXISTS phone_notes(
+            link TEXT NOT NULL, number INTEGER NOT NULL, note TEXT NOT NULL,
+            PRIMARY KEY(link, number)
+        );
         CREATE TABLE IF NOT EXISTS messaging_receipts(
             link TEXT NOT NULL, event TEXT NOT NULL, received INTEGER NOT NULL,
             PRIMARY KEY(link, event)
@@ -317,6 +339,7 @@ pub(crate) struct Hub {
     listener: Arc<Mutex<Option<watch::Sender<bool>>>>,
     port: u16,
     failed: Arc<AtomicBool>,
+    linked: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl Hub {
@@ -331,6 +354,7 @@ impl Hub {
             listener: Default::default(),
             port,
             failed: Default::default(),
+            linked: Default::default(),
         }
     }
 
@@ -424,6 +448,10 @@ impl Hub {
         }
         if hub.can_connect() && hub.restore().is_err() {
             hub.failed.store(true, Ordering::Release);
+        }
+        #[cfg(unix)]
+        if hub.can_connect() {
+            linked::start(&hub);
         }
         hub
     }

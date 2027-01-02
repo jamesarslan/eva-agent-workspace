@@ -32,8 +32,9 @@ pub(super) const WHOLE: &str = "whole";
 pub(super) const ASKS_FIRST: &str = "asks_first";
 
 /// The words of [`Overview::can`](eva_machines::other_eva::Overview::can) that are true of this Eva.
-pub(super) fn can() -> Vec<String> {
-    look::CAN.iter().chain(work::CAN).chain(&[line::CAN]).map(|word| word.to_string()).collect()
+pub(super) fn can(local_work: bool) -> Vec<String> {
+    let local = if local_work { work::LOCAL } else { &[] };
+    look::CAN.iter().chain(local).chain(work::CHAT).chain(&[line::CAN]).map(|word| word.to_string()).collect()
 }
 
 /// A request from another Eva, read and checked.
@@ -112,7 +113,9 @@ impl Ask {
 /// Everything that arrives from another Eva. `by_command` says that it came through the `eva`
 /// command of this computer and not with the sign-in token.
 pub(super) async fn received(st: AppState, mut body: Value, by_command: bool) -> Value {
-    let mut says = |word| body.as_object_mut().is_some_and(|ask| ask.remove(word).is_some());
+    // Only an explicit true carries the other owner's free-work choice.
+    // A false value or a malformed field must never grant it by its presence.
+    let mut says = |word| body.as_object_mut().is_some_and(|ask| ask.remove(word) == Some(Value::Bool(true)));
     let (freely, whole) = (says(FREELY), says(WHOLE));
     let ask = match Asked::read(body) {
         Ok(ask) => ask,

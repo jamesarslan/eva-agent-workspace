@@ -78,6 +78,10 @@ pub struct AccountEnabled {
     /// or silently extend it when more tools are approved for Eva later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omp_chat_tools: Vec<String>,
+    /// Also discover the shared OMP tools in any trusted Workbench folder.
+    /// An empty project list alone is never permission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omp_all_folders: bool,
     /// Native Pi Chat only. Neither OMP nor a Pi project preference grants access.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pi_chat_tools: Vec<String>,
@@ -176,6 +180,7 @@ impl AccountEnabled {
 
     /// Take every program its tools.
     fn close_programs(&mut self) {
+        self.omp_all_folders = false;
         self.chat_grants().into_iter().for_each(Vec::clear);
         self.follows.clear();
     }
@@ -251,6 +256,23 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
+    /// What an ordinary OMP launch may pick up without an explicit account
+    /// selection. Project launches and all-folder Chat sharing are separate.
+    /// Removing the last project must never turn a project grant into a global one.
+    pub fn automatic_omp(&self, folder: &Path) -> bool {
+        let enabled = &self.enabled;
+        if !enabled.open_to_all() || enabled.omp_chat_tools.is_empty()
+            || !self.allows_chat_project(Some(folder))
+        {
+            return false;
+        }
+        if enabled.projects.is_empty() {
+            enabled.omp_all_folders
+        } else {
+            enabled.harnesses.get("omp") == Some(&true)
+        }
+    }
+
     /// Who may use the app as Eva 0.24.1 reads it. It ignores a limit that it has no word for, so
     /// an app with such a limit is closed there, and it never hands over a server that only reads.
     fn enabled_before(&self) -> AccountEnabled {
@@ -939,6 +961,9 @@ impl<V: Vault> PluginStore<V> {
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         if let Some(h) = harness {
+            if on && !record.enabled.open_to_all() {
+                return Err(Error::validation("Use an active account available to all agents before sharing with another program."));
+            }
             // An empty map after a CLI disable is an explicit choice.
             record.enabled.eva.get_or_insert(true);
             if h == Harness::Freehand {
@@ -1093,6 +1118,7 @@ impl<V: Vault> PluginStore<V> {
             return Ok(());
         }
         if only_for.is_some() {
+            record.enabled.omp_all_folders = false;
             record.enabled.freehand_chat_only = record.enabled.freehand_chat_enabled();
             record.enabled.harnesses.clear();
         }
@@ -1194,6 +1220,21 @@ impl<V: Vault> PluginStore<V> {
         }).collect())
     }
 
+    /// Opt in separately from Chat. Connecting a project later cancels this grant.
+    pub fn set_omp_all_folders(&self, account_id: &str, on: bool) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(account_id).ok_or_else(Error::no_account)?;
+        if on && (!record.enabled.open_to_all() || record.enabled.omp_chat_tools.is_empty()) {
+            return Err(Error::validation("Choose an active account shared with OMP and available to all agents."));
+        }
+        if on && !record.enabled.projects.is_empty() {
+            return Err(Error::validation("This account is limited to connected projects."));
+        }
+        record.enabled.omp_all_folders = on;
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
     /// Let the chats of a program use every tool that runs without a question, or none.
     pub fn set_program(&self, account_id: &str, program: Program, on: bool) -> Result<(), Error> {
         let (_guard, mut store) = self.load_for_update()?;
@@ -1204,6 +1245,9 @@ impl<V: Vault> PluginStore<V> {
         } else {
             record.enabled.follows.remove(&program);
             record.enabled.program_tools_mut(program).clear();
+            if program == Program::Omp {
+                record.enabled.omp_all_folders = false;
+            }
         }
         record.updated = now_utc();
         self.write_store_atomic(&store)
@@ -1899,6 +1943,9 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
         native_only,
         codex_chat_tools: cli_names("codex_chat_tools"),
         claude_chat_tools: cli_names("claude_chat_tools"),
+        omp_all_folders: raw_projects.and_then(Value::as_object).is_some_and(|p| p.is_empty())
+            && !omp_chat_tools.is_empty()
+            && enabled_obj.and_then(|e| e.get("omp_all_folders")).and_then(Value::as_bool) == Some(true),
         omp_chat_tools,
         pi_chat_tools,
         eva: if native_only { Some(true) } else { enabled_obj.and_then(|e| e.get("eva")).and_then(Value::as_bool) },
@@ -2357,6 +2404,7 @@ fn set_project(record: &mut AccountRecord, root: &Path, on: bool) {
         .collect();
     if on {
         projects.insert(root.to_string_lossy().into_owned(), true);
+        record.enabled.omp_all_folders = false;
     }
     // Adding another linked project or removing the last restriction must
     // never extend a saved Chat grant to new folders.

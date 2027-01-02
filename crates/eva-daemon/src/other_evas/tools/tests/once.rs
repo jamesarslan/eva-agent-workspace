@@ -51,7 +51,6 @@ fn count(chat: &Chat) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn one_yes_counts_at_both_computers_for_exactly_this_command() {
     for in_chat in [true, false] {
         let there = there(Vec::new());
@@ -65,7 +64,12 @@ async fn one_yes_counts_at_both_computers_for_exactly_this_command() {
         assert!(!ran.is_error && one.is_dir(), "{}", ran.content);
         assert_eq!(count(&chat), 1, "one question for both computers");
         let step = chat.asked.lock().unwrap()[0].1.saved()["reasons"].clone();
-        assert_eq!(step, json!(["WRITE_OUTSIDE", "WORK_OUTSIDE", "EVERY_TIME", "REMOTE"]), "the reasons of both");
+        let expected = if cfg!(windows) {
+            json!(["WRITE_OUTSIDE", "WORK_OUTSIDE", "WINDOWS_SHELL", "EVERY_TIME", "REMOTE"])
+        } else {
+            json!(["WRITE_OUTSIDE", "WORK_OUTSIDE", "EVERY_TIME", "REMOTE"])
+        };
+        assert_eq!(step, expected, "the reasons of both");
 
         // The next command has a question of its own, and so has the same one again.
         for folder in [&two, &one] {
@@ -73,7 +77,8 @@ async fn one_yes_counts_at_both_computers_for_exactly_this_command() {
         }
         assert_eq!((count(&chat), two.is_dir()), (3, true));
         // To look asks nobody, unless this chat asks for everything.
-        for look in ["echo hi", "df -h", "ls", "git log --oneline"] {
+        let looks = if cfg!(windows) { ["echo hi", "pwd", "ls", "echo hello"] } else { ["echo hi", "df -h", "ls", "git log --oneline"] };
+        for look in looks {
             chat.call_of(offer(), WORK, on_the_box("run", json!({"command": look}))).await;
         }
         assert_eq!((count(&chat), way.sent("run").len()), (3, 7));
@@ -111,6 +116,25 @@ async fn only_what_the_rules_here_know_as_a_look_asks_nobody() {
         let chat = smart(fake.clone(), true);
         chat.work(on_the_box("run", json!({"command": command}))).await;
         assert_eq!(count(&chat), asked, "{command}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hub_checks_a_windows_command_as_powershell_before_sending_it() {
+    for (command, asked) in [("Get-Location", 0), ("Set-Content notes.txt hello", 1)] {
+        let fake = fake(vec![says(json!({"state": "free"})), done()]);
+        fake.overviews.lock().unwrap()[0].as_mut().unwrap().can.push("chat".into());
+        let chat = smart(fake, true);
+        let file = chat.st.db.data_dir().join("machine-systems.json");
+        let mut systems: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        systems[BOX]["os"] = json!("windows");
+        std::fs::write(&file, systems.to_string()).unwrap();
+        chat.work(on_the_box("run", json!({"command":command, "shell":"sh"}))).await;
+        assert_eq!(count(&chat), asked, "{command}");
+        if asked > 0 {
+            let request = &chat.asked.lock().unwrap()[0].0;
+            assert_eq!(request.arguments["shell"], "Windows PowerShell");
+        }
     }
 }
 
@@ -173,7 +197,6 @@ async fn a_real_key_leaves_this_computer_only_after_the_yes() {
 
 /// The yes there was taken back, so the free way ends and one question comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_yes_that_was_taken_back_there_leads_to_one_question_for_a_risky_command() {
     let there = there(Vec::new());
     let chat = smart(there.way(), true);
@@ -193,7 +216,6 @@ async fn session(own: &There, command: &str, turn: u8) -> Arc<crate::work_sessio
 
 /// The whole way of a Work session: its turn, its card and its page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_work_session_asks_once_and_hears_of_the_other_computer_before_that() {
     let there = there(Vec::new());
     let made = there.home.join("made");
@@ -207,7 +229,11 @@ async fn a_work_session_asks_once_and_hears_of_the_other_computer_before_that() 
     let live = session(&own, &command, 1).await;
     let waiting = live.snapshot_details().0;
     assert_eq!((waiting.len(), waiting[0].title.as_str(), made.exists()), (1, "Work on gpu-box", false));
-    let both = [reason::WRITE_OUTSIDE, reason::WORK_OUTSIDE].join(" ");
+    let mut both = vec![reason::WRITE_OUTSIDE, reason::WORK_OUTSIDE];
+    if cfg!(windows) {
+        both.push(reason::WINDOWS_SHELL);
+    }
+    let both = both.join(" ");
     assert_eq!(waiting[0].reason, both, "all the reasons of the computer where it runs");
     own.sessions().decide_approval("local-owner", &live.id, &waiting[0].request_id, "allow").await.unwrap();
     for _ in 0..400 {
@@ -222,7 +248,7 @@ async fn a_work_session_asks_once_and_hears_of_the_other_computer_before_that() 
     // The owner says yes there, after this Eva looked last. Nothing is asked.
     std::fs::remove_dir(&made).unwrap();
     free::tests::allow_here(&own.st.db, BOX, Boxes::default());
-    free::tests::allow_others(&there.st.db, Boxes::default());
+    free::tests::allow_others(&there.st.db, allow_outside());
     let live = session(&own, &command, 2).await;
     assert_eq!((live.snapshot_details().0.len(), made.is_dir()), (0, true));
 

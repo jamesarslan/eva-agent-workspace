@@ -115,6 +115,8 @@ const ALL: &[(&str, &str, &[&str])] = &[
     ("reading", "Web pages", &["web", "web-reading"]),
     ("documents", "Documents", &["pdf", "office"]),
     ("pictures", "Pictures", &["images"]),
+    ("visuals", "Charts, pictures and PDFs", &["charts", "drawing", "pdf-creation"]),
+    ("image-generation", "AI images", &["ai-images", "image-gen"]),
     ("video", "Video", &["videos"]),
     ("code-search", "Code search", &["code"]),
     ("memory", "Memory", &[]),

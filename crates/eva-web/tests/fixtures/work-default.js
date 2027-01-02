@@ -79,7 +79,8 @@ await visit();
 await openLauncher("Demo · Low");
 query("[data-launcher-submit]").click();
 got = await now(4);
-expect(got === "eva lane:demo thinking:low", "the launcher of the project asked for " + got);
+expect(got === "eva lane:demo thinking:low" && creates.at(-1).trust_mode === "strict" &&
+  creates.every(body => body.session_only === true), "quick start or the launcher changed project defaults: " + got);
 query(dialog).close();
 
 // A project without settings of its own starts with files and commands, and asks first. Never as "Messages only".

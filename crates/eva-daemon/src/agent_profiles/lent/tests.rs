@@ -75,6 +75,18 @@ async fn a_sign_in_answers_when_nothing_else_is_set_up() {
 
     let own: EvaConfig = toml::from_str("[[lanes]]\nid = \"desk\"\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"demo\"").unwrap();
     assert_eq!(first(&own).as_deref(), Some("desk"));
+    let mut broken = own.clone();
+    broken.lanes[0].enabled = false;
+    assert!(crate::local::native_lanes(&broken, db).iter().all(|l| !l.enabled));
+    broken.lanes[0].enabled = true;
+    broken.lanes[0].api_key_env = "DEMO_KEY".into();
+    broken.resolve_lane_keys_with(|_| None, &eva_plugins::MemoryVault::new());
+    assert_eq!(first(&broken), None, "a missing model key must not enlist the signed-in subscription");
+    let mut collision = own.clone();
+    collision.lanes[0].id = "codex".into();
+    collision.lanes[0].enabled = false;
+    assert!(crate::local::named_native_lane(&collision, db, "lane:codex:high").is_err());
+    assert!(crate::work_sessions::chosen_lanes(&collision, db, "lane:codex").is_err());
     // It can still be chosen by name, for a message or for good.
     let named = |choice: &str| crate::local::named_native_lane(&own, db, choice).unwrap();
     assert_eq!(model(&named("lane:codex/demo-small:low")), "demo-small");
@@ -84,6 +96,14 @@ async fn a_sign_in_answers_when_nothing_else_is_set_up() {
         "INSERT INTO settings (key, value, updated_at, updated_by) VALUES ('harness.defaults', ?1, '', 'test')", [default],
     ).unwrap();
     assert_eq!(first(&own), Some(format!("{SAVED}/demo-small")));
+    let preset = eva_helpers::presets::Preset {
+        name: "daily".into(), primary: "desk".into(), worker: None, routes: Default::default(),
+    };
+    use eva_helpers::presets::{update, Change};
+    update(&db.data_dir(), Change::Add { preset }, |_| Ok(())).unwrap();
+    update(&db.data_dir(), Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
+    let lanes = crate::work_sessions::native_chat_default_lanes(&own, db).unwrap();
+    assert_eq!(lanes[0].id, format!("{SAVED}/demo-small"), "the chosen sign-in must not be replaced by a preset");
 }
 
 #[test]

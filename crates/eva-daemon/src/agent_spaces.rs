@@ -749,7 +749,7 @@ pub(crate) struct NotebookOwner {
     hub: bool,
 }
 
-/// Only Usage and the two notebook fields may use the hub identity. Agent
+/// Usage, notebook fields and draft review may use the hub identity. Agent
 /// configuration still requires same_desktop, even for the verified owner.
 pub(crate) async fn notebook_owner(
     st: &AppState,

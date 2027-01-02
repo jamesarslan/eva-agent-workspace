@@ -19,11 +19,18 @@ impl WorkPlugins {
         notices: &Arc<Mutex<Vec<MessageNotice>>>,
         (agent, folder): (&str, &Path),
         failures: eva_mcp::FailureMemory,
+        (mark, mode): (String, impl Fn() -> Mode + Send + Sync + 'static),
         ask: impl Fn(&ApprovalRequest, &AppCall, &AtomicBool) -> ApprovalOutcome + Send + Sync + 'static,
     ) -> Option<Self> {
         let asks = Asks::Work { agent: agent.into(), folder: folder.into(), ask: Arc::new(ask) };
         let mut work = Self::with_loader(default_plugin_loader(data_dir)?, policy, scope, notices, asks)?;
-        Arc::get_mut(&mut work.0)?.failures = failures;
+        let session = Arc::get_mut(&mut work.0)?;
+        session.failures = failures;
+        session.work_browser = Some(playwright::WorkBrowser {
+            mode: Box::new(mode),
+            serves: Box::new(move |port| eva_webtools::served::by_mark(port, &mark)),
+            files: Default::default(),
+        });
         Some(work)
     }
 
@@ -37,7 +44,11 @@ impl WorkPlugins {
     }
 
     pub(crate) fn prompt(&self) -> String {
-        self.0.system_prompt_block()
+        let mut words = self.0.system_prompt_block();
+        if self.0.candidates.iter().any(|a| a.consent.playwright) {
+            words.push_str("\nFor a static project HTML preview use Playwright browser_navigate with its file URL. Eva serves the page privately for this turn. For a live app use the loopback server started by a command of this Work session.");
+        }
+        words
     }
 
     pub(crate) fn names(&self) -> Vec<String> {

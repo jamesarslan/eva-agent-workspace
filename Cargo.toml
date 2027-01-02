@@ -49,6 +49,8 @@ members = [
     "crates/eva-pair",
     "crates/eva-control",
     "crates/eva-video",
+    "crates/eva-visuals",
+    "crates/eva-images",
     "crates/eva-voice",
     "crates/eva-files",
     "crates/eva-ears",

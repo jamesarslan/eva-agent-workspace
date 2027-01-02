@@ -81,6 +81,7 @@ Every page of `docs/` is listed here. For Eva in two minutes, see the [front pag
 
 - [Why she asks, and the mode that asks less](why-she-asks.md): Smart, full access, and one tool for good.
   - [Safety](safety.md): what Eva does by herself, what she asks, and what no level can promise.
+  - [Agent permissions](agent-permissions.md) compares approval modes, tools and handoffs across six agents.
 - [Privacy and security](privacy-and-security.md): where your data lies and what leaves the computer.
 - [How well does Eva solve?](results.md): what we measured, how, and what it does not show.
 

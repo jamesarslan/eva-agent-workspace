@@ -1076,14 +1076,43 @@ impl<V: Vault> PluginStore<V> {
         wanted: &[String],
         eva: &Path,
     ) -> Result<BTreeMap<String, McpServerEntry>, Error> {
-        let shared = self.omp_chat_accounts()?;
+        self.omp_entries(wanted, eva, None)
+    }
+
+    /// Normal interactive launch in an already trusted folder. Discover
+    /// accounts in Eva's store even when the project has no MCP settings.
+    pub fn omp_folder_entries(
+        &self,
+        project: &Path,
+        eva: &Path,
+    ) -> Result<BTreeMap<String, McpServerEntry>, Error> {
+        let root = canonical_dir(project)?;
+        self.omp_entries(&[], eva, Some(&root))
+    }
+
+    fn omp_entries(
+        &self,
+        wanted: &[String],
+        eva: &Path,
+        folder: Option<&Path>,
+    ) -> Result<BTreeMap<String, McpServerEntry>, Error> {
+        let mut shared = self.omp_chat_accounts()?;
+        shared.retain(|account| account.enabled.open_to_all());
+        let selected;
+        let wanted = if let Some(folder) = folder {
+            shared.retain(|account| account.automatic_omp(folder));
+            selected = shared.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+            &selected[..]
+        } else {
+            wanted
+        };
         let mut entries = BTreeMap::new();
         let mut added = BTreeSet::new();
         for name in wanted {
             let same = |value: &str| value.eq_ignore_ascii_case(name.trim());
             let matches: Vec<&AccountRecord> = shared
                 .iter()
-                .filter(|a| a.id == name.trim() || same(&a.name) || same(&a.label) || same(&a.service))
+                .filter(|a| a.id == name.trim() || folder.is_none() && (same(&a.name) || same(&a.label) || same(&a.service)))
                 .collect();
             if matches.is_empty() {
                 return Err(Error::not_shared(name));
@@ -1102,12 +1131,19 @@ impl<V: Vault> PluginStore<V> {
                     ("EVA_OMP_CHAT_RUN".to_string(), run),
                 ]);
                 env.extend(crate::vendor_cli::helper_profile(&account.service).map(|(k, v)| (k.to_string(), v)));
+                let mut args = ["mcp", "serve", "--plugins-only", &account.id].map(str::to_string).to_vec();
+                if let Some(folder) = folder {
+                    args.push(format!("--omp-folder={}", folder.display()));
+                    if account.reads_only_elsewhere() {
+                        args.push("--read-only".into());
+                    }
+                }
                 entries.insert(
                     key,
                     McpServerEntry {
                         transport: Some(Transport::Stdio),
                         command: Some(eva.to_string_lossy().into_owned()),
-                        args: ["mcp", "serve", "--plugins-only", &account.id].map(str::to_string).to_vec(),
+                        args,
                         env,
                         cwd: None,
                         url: None,

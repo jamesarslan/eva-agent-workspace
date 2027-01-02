@@ -262,6 +262,12 @@ impl EvaDb {
             params![id, dot, title, now, from.project_id, from.asks],
         )
         .map_err(text)?;
+        // A branch copies the messages, not the phone's right to reply.
+        tx.execute(
+            "INSERT INTO messaging_threads(thread) SELECT ?2 FROM messaging_threads WHERE thread=?1",
+            params![thread, id],
+        )
+        .map_err(text)?;
         let reset: Option<i64> = tx
             .query_row("SELECT plugin_reset_through FROM threads WHERE id=?1", [thread], |r| r.get(0))
             .map_err(text)?;

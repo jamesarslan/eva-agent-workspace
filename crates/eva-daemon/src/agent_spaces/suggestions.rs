@@ -738,15 +738,16 @@ fn apply_setup(
 
 #[cfg(test)]
 pub(super) fn review(db: &EvaDb, id: &str, request: Request, loader: &Loader) -> Result<Value, String> {
-    review_with_cfg(None, db, id, request, loader)
+    review_with_cfg(None, db, id, request, loader, false)
 }
 
-pub(super) fn review_with_cfg(
+fn review_with_cfg(
     cfg: Option<&EvaConfig>,
     db: &EvaDb,
     id: &str,
     request: Request,
     loader: &Loader,
+    hosted: bool,
 ) -> Result<Value, String> {
     let mut c = db.open_conn()?;
     let t = c.transaction().map_err(|_| STORE)?;
@@ -764,9 +765,13 @@ pub(super) fn review_with_cfg(
             return Err("Select the suggestions to discard.".into());
         }
         for item in ids {
+            // A hosted browser may dismiss only pending drafts it can see.
+            // A setup also records what it created after the card was used.
             t.execute(
-                "DELETE FROM agent_suggestions WHERE dot_id=?1 AND id=?2",
-                params![id, item],
+                "DELETE FROM agent_suggestions WHERE dot_id=?1 AND id=?2
+                 AND (NOT ?3 OR (done IS NULL AND created>=unixepoch('now','-30 days')
+                     AND json_extract(data,'$.kind')<>'setup'))",
+                params![id, item, hosted],
             )
             .map_err(|_| STORE)?;
         }
@@ -777,15 +782,15 @@ pub(super) fn review_with_cfg(
         let mut stmt = c.prepare(
             "SELECT s.id,s.message_id,s.project,s.created,s.data,m.thread_id,s.done FROM agent_suggestions s
              JOIN messages m ON m.id=s.message_id AND s.dot_id=m.dot_id
-             WHERE s.dot_id=?1 AND CASE WHEN ?3 IS NULL
-                THEN s.done IS NULL AND s.created>=unixepoch('now','-30 days') ELSE s.message_id=?3 END
+             WHERE s.dot_id=?1 AND (?3 IS NULL OR s.message_id=?3)
+                AND ((?3 IS NOT NULL AND NOT ?4) OR (s.done IS NULL AND s.created>=unixepoch('now','-30 days')))
              ORDER BY s.created DESC,s.rowid DESC LIMIT ?2").map_err(|_|STORE)?;
         let rows = stmt
-            .query_map(params![id, KEEP + KEEP_LEARNED, message], |r| {
+            .query_map(params![id, KEEP + KEEP_LEARNED, message, hosted], |r| {
                 let raw = r.get::<_, String>(4)?;
                 let Some(draft) = serde_json::from_str::<Draft>(&raw)
                     .ok()
-                    .filter(|d| d.valid(db))
+                    .filter(|d| (!hosted || d.setup.is_none()) && d.valid(db))
                 else {
                     return Ok(None);
                 };
@@ -804,17 +809,17 @@ pub(super) fn review_with_cfg(
             .collect::<Result<Vec<Value>, _>>()
             .map_err(|_| STORE)?
     };
-    Ok(json!({"items":items}))
+    Ok(json!({"items":items,"hosted":hosted}))
 }
 
-// A hosted review can see only lessons for the assistant's own workspace.
+// The Dream mode card can see only lessons for the assistant's own workspace.
 // It cannot apply a setup, edit files, run a job or load any plugin preview.
 pub(super) fn dreams(db: &EvaDb, id: &str, dismiss: Option<String>) -> Result<Value, String> {
     let prefs = load(db, id)?;
     let dot = db.get_dot(id)?.filter(|d| d.enabled).ok_or(STALE)?;
     let c = db.open_conn()?;
     let last = c.query_row(
-        "SELECT model,created FROM learning_runs WHERE dot_id=?1 ORDER BY id DESC LIMIT 1", [id],
+        "SELECT model,created FROM learning_runs WHERE dot_id=?1 AND through_message>0 ORDER BY id DESC LIMIT 1", [id],
         |r| Ok(json!({"model":r.get::<_,String>(0)?, "created":r.get::<_,i64>(1)?})),
     ).optional().map_err(|_| STORE)?;
     let Some(prefs) = prefs.filter(|p| p.custom && !p.archived && dot.capability == "read_only") else {
@@ -857,19 +862,23 @@ pub(crate) async fn handle(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<Request>,
 ) -> Response {
-    let actor = match crate::check_cf_access(&st.cfg, &headers) {
-        Ok(actor) => actor,
-        Err(e) => return e.into_response(),
+    let owner = match notes::editor(&st, peer, &headers).await {
+        Ok(owner) => owner,
+        Err(_) => return crate::asking_off::refuse(
+            StatusCode::FORBIDDEN, "suggestions_owner",
+            "Sign in as the hub owner with Chat or Work access, or open Eva on the computer running it.",
+        ),
     };
-    if !same_desktop(peer, &headers) || !crate::memory::memory_owner(&st.cfg, &actor) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Review suggestions on the computer running Eva."})),
-        )
-            .into_response();
+    if owner.hub && matches!(body, Request::Apply { .. }) {
+        return crate::asking_off::refuse(
+            StatusCode::FORBIDDEN, "setup_desktop",
+            "Open this reply on the computer running Eva to review and apply the setup.",
+        );
     }
     let result = tokio::task::spawn_blocking(move || {
-        let loader = crate::harness_chat::default_plugin_loader(&st.db.data_dir());
+        let loader = if owner.hub { None } else {
+            crate::harness_chat::default_plugin_loader(&st.db.data_dir())
+        };
         match body {
             Request::Apply { id: key, was, setup } => {
                 let limit = st.cfg.routines.max_custom;
@@ -877,7 +886,7 @@ pub(crate) async fn handle(
                 apply_setup(&st.db, &id, &key, &was, setup, &loader, limit)
             }
             // Reading and discarding never change anything else.
-            body => review_with_cfg(Some(&st.cfg), &st.db, &id, body, &loader)
+            body => review_with_cfg(Some(&st.cfg), &st.db, &id, body, &loader, owner.hub)
                 .map_err(|_| "Could not read the suggestions. Refresh and retry.".into()),
         }
     })
@@ -1116,6 +1125,27 @@ mod tests {
     }
     fn brief() -> Value {
         json!({"title":"Brief","routine":{"name":"Brief","request":"Write five lines.","schedule":"daily","time":"16:00"}})
+    }
+
+    #[test]
+    fn hosted_suggestions_never_preview_or_discard_a_setup_or_its_receipt() {
+        let chat = Chat::new();
+        let message = chat.ask(brief());
+        let hosted = |op| review_with_cfg(None, &chat.db, "eva", op, &None, true).unwrap();
+        for done in [false, true] {
+            if done {
+                chat.press(message).unwrap();
+            }
+            let card = chat.card(message).unwrap();
+            assert!(card["preview"].is_object());
+            assert_eq!(card["done"].is_object(), done);
+            for scope in [None, Some(message)] {
+                assert_eq!(hosted(Request::List { message: scope })["items"], json!([]));
+            }
+            let key = card["id"].as_str().unwrap().to_owned();
+            assert_eq!(hosted(Request::Dismiss { ids: vec![key] })["items"], json!([]));
+            assert_eq!(chat.card(message).unwrap(), card);
+        }
     }
 
     #[test]

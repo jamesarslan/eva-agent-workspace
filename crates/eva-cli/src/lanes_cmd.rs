@@ -458,7 +458,7 @@ impl RawLaneEntry {
     pub(crate) fn lane_policy(&self) -> LanePolicy {
         let sources = [&self.api_key, &self.api_key_env, &self.api_key_vault, &self.api_key_file];
         let preset_eligible = self.vault_key.trim().is_empty() && eva_helpers::presets::eligible(
-            &self.id, &self.kind, sources.iter().filter(|s| !s.trim().is_empty()).count(),
+            &self.id, &self.kind, &self.model, sources.iter().filter(|s| !s.trim().is_empty()).count(),
             !self.credentials_file.trim().is_empty(),
         );
         LanePolicy { preset_eligible, ..self.policy.clone() }

@@ -333,6 +333,12 @@ pub(super) fn put_question<K: Keys, W: Write>(
             }
         }
         match screen.decide_card_with_mode(&title, &body, &ways, &foot, &mut approval.gone, capped, mode_at.is_some())? {
+            // A Work mode change can answer the pending step. Apply the same
+            // visibility rule as a direct yes, but always let /ask revoke grants.
+            Decide::Mode(command) if goes_on && command != "/ask" && approval.cut => {
+                screen.say(NOT_SHOWN, Paint::warn)?;
+            }
+            Decide::Mode(command) if goes_on && command != "/ask" && capped => expanded = true,
             Decide::Mode(command) => {
                 if let Some(spot) = mode_at {
                     super::show_own(screen, &command)?;

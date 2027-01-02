@@ -616,12 +616,12 @@ impl LocalAsking {
     }
 
     /// Why a step does not run while Eva only plans. This holds in every mode.
-    pub(crate) fn plan_refuses(&self, kind: ToolKind, step: impl FnOnce() -> Step) -> Option<&'static str> {
+    pub(crate) fn plan_refuses(&self, name: &str, kind: ToolKind, step: impl FnOnce() -> Step) -> Option<&'static str> {
         let changes = || {
             let step = step();
             !matches!(step.kind, eva_approvals::Kind::Look | eva_approvals::Kind::Web | eva_approvals::Kind::Check) || !step.findings.is_empty()
         };
-        (self.plans() && kind != ToolKind::ReadOnly && changes()).then_some(ONLY_PLANS)
+        (self.plans() && (name == eva_images::NAME || (kind != ToolKind::ReadOnly && changes()))).then_some(ONLY_PLANS)
     }
 
     /// From now on this holds, whenever the person did not choose another mode.
@@ -1138,11 +1138,12 @@ mod tests {
         let (asking, data) = local("plans", WorkLevel::Balanced);
         asking.give_full_access();
         let acts = || step(None);
-        assert_eq!(asking.plan_refuses(ToolKind::FileWrite, acts), None);
+        assert_eq!(asking.plan_refuses("test", ToolKind::FileWrite, acts), None);
         asking.plan(true);
         assert_eq!(asking.now(), Allowed::named("Plans only"));
-        assert!(asking.plan_refuses(ToolKind::FileWrite, acts).is_some() && asking.plan_refuses(ToolKind::ReadOnly, acts).is_none());
-        assert!(asking.plan_refuses(ToolKind::Command, || Step::new(eva_approvals::Kind::Check)).is_none(), "a test may run");
+        assert!(asking.plan_refuses("test", ToolKind::FileWrite, acts).is_some() && asking.plan_refuses("test", ToolKind::ReadOnly, acts).is_none());
+        assert!(asking.plan_refuses(eva_images::NAME, ToolKind::Command, || Step::new(eva_approvals::Kind::Web)).is_some());
+        assert!(asking.plan_refuses("test", ToolKind::Command, || Step::new(eva_approvals::Kind::Check)).is_none(), "a test may run");
         std::fs::remove_dir_all(data).unwrap();
     }
 

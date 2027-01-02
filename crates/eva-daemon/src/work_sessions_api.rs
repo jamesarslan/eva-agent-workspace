@@ -271,6 +271,7 @@ fn launch_access(manager: &WorkSessionManager) -> Value {
     json!({
         "trust_modes": crate::work_policy::trust_mode_options(level),
         "agent_access": {
+            "eva": of(HarnessKind::Eva),
             "codex": of(HarnessKind::Codex),
             "claude": of(HarnessKind::Claude),
             "freehand": of(HarnessKind::Freehand),
@@ -280,6 +281,7 @@ fn launch_access(manager: &WorkSessionManager) -> Value {
         "session_choice": true,
         "agent_model": true,
         "session_only_launch": true,
+        "session_turbo": true,
         "omp_preset_tools": true,
         "omp_full_tools": true,
         "omp_skills": true,
@@ -334,29 +336,35 @@ async fn api_presets(
             let prefer_eva = !(report.omp.installed && (omp_chosen || crate::model_catalog::omp_usable(&report.omp)))
                 && (!native.is_empty() || default.is_some())
                 && st.cfg.effective_chat_engine() == ChatEngine::Harness;
-            let lineup = eva_helpers::presets::selected(&st.manager.db.data_dir(), None).ok().flatten();
+            let lineup = eva_helpers::presets::selected(&st.manager.db.data_dir(), None).ok().flatten()
+                .filter(|_| crate::local::native_lane_default(&st.manager.db).is_none());
             let native_local_uses_preset = lineup.is_some()
                 && matches!(crate::local::checked_provider_default(&st.manager.db, "eva"), Ok(None));
             let mut native_default_tools = false;
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
-                auto.label = "Default model, then the next one".into();
+                let choices = native_chat_default_lanes(&st.cfg, &st.manager.db);
+                let has_backup = default.is_none() && choices.as_ref().is_ok_and(|lanes| {
+                    lanes.iter().filter(|l| l.enabled && l.matches_purpose(eva_router::ModelPurpose::Reasoning)).nth(1).is_some()
+                });
+                auto.label = if has_backup { "Default model, then the next one" } else { "Default model" }.into();
                 auto.ready = !connections.as_ref().is_some_and(|c| c["native_work_configured"] == false);
                 auto.detail = if !auto.ready {
                     "Choose a model preset or connect a model before starting.".into()
                 } else if let Some(rec) = &default {
                     format!("Uses the default account, {}.", rec.label_with_model())
-                } else {
+                } else if has_backup {
                     "Eva’s default model answers. If it cannot, the next one takes over.".into()
+                } else {
+                    "Only Eva’s default model answers.".into()
                 };
                 let mut agent = auto.clone();
                 agent.name = NATIVE_CHAT_DEFAULT.into();
                 agent.id = format!("eva:{NATIVE_CHAT_DEFAULT}");
                 agent.label = "Agent default from Chat".into();
                 agent.active = false;
-                let choices = native_chat_default_lanes(&st.cfg, &st.manager.db);
-                native_default_tools = choices.as_ref().is_ok_and(|lanes|
-                    lanes.iter().any(crate::work_sessions::native_tool_lane));
                 agent.ready = choices.is_ok();
+                native_default_tools = !connections.as_ref().is_some_and(|c| c["native_default_configured"] == false)
+                    && choices.as_ref().is_ok_and(|lanes| lanes.iter().any(crate::work_sessions::native_tool_lane));
                 agent.detail = "Uses Eva Native’s configured models without a shared API account.".into();
                 if let Some(p) = &lineup {
                     agent.label = format!("Native preset · {}", p.name);
@@ -630,7 +638,9 @@ async fn api_create_work_session(
         && headers.get("x-eva-agent").is_some_and(|v| v == "active")
         && crate::work_access::verified(&st.cfg, level, peer.clone(), &headers, true).await;
     body.written_elsewhere = !hub && written_elsewhere(peer.clone(), &headers);
-    if body.allow_everything.0.is_some() && !hub {
+    let turbo = body.trust_mode.as_deref().and_then(|mode| crate::work_sessions::TrustMode::parse(mode).ok())
+        == Some(crate::work_sessions::TrustMode::Turbo);
+    if (body.allow_everything.0.is_some() || turbo) && !hub {
         if let Some(why) = crate::asking_off::why_not(&st.cfg, level, peer, &headers, &actor) {
             return crate::asking_off::refuse(StatusCode::FORBIDDEN, "cannot_stop_asking", why);
         }

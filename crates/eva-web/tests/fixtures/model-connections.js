@@ -74,7 +74,7 @@ window.fetch = async (input, options = {}) => {
   if (path === workPath && method === "POST") {
     const payload = JSON.parse(options.body);
     creates.push(payload);
-    saved = payload.model_connection;
+    if (!payload.session_only) saved = payload.model_connection;
   }
   const response = await browserFetch(input, options);
   if (path === "/api/local/work-level" && method === "GET") {

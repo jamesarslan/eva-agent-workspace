@@ -202,6 +202,7 @@ input[type="text"],
 input[type="url"],
 input[type="password"],
 input[type="search"],
+#models-image-limit,
 select,
 textarea {
   display: block;

@@ -47,10 +47,12 @@ pub(crate) fn elsewhere(mode: Mode, folder: &Path, real: &Path) -> bool {
     }
 }
 
-/// The reading steps that are judged like a change: files that may hold passwords or keys.
+/// Reading steps that still need a decision include sensitive files and
+/// prompts to an image provider that may spend quota.
 pub(crate) fn asked_reads(folder: &Path) -> impl Fn(&ApprovalRequest) -> bool + Send + Sync + 'static {
     let folder: PathBuf = folder.into();
-    move |request| eva_approvals::reads_secret_in(&request.tool_name, &request.arguments, &folder)
+    move |request| request.tool_name == eva_images::NAME
+        || eva_approvals::reads_secret_in(&request.tool_name, &request.arguments, &folder)
 }
 
 /// The note of a chat, a task and a routine: a line in the activity log.
@@ -66,7 +68,8 @@ impl TrustMode {
     /// everything" with both groups left on.
     pub(crate) fn mode(self) -> Mode {
         match self {
-            Self::Strict => Mode::Strict,
+            // Read only also removes the action tools before the turn starts.
+            Self::ReadOnly | Self::Strict => Mode::Strict,
             Self::Ask => Mode::Changes,
             Self::Edits => Mode::Edits,
             Self::ExperiencedEngineer => Mode::Smart,

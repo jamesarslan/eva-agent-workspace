@@ -28,8 +28,6 @@ const boxKit = {
   async pick(id, ...path) {
     await boxKit.open(id);
     for (const entry of path) {
-      // Modes that ask more often stand one list further.
-      if (!boxKit.row(id, entry) && ["strict", "ask"].includes(entry)) boxKit.row(id, "more-modes")?.click();
       await boxKit.until(() => boxKit.row(id, entry), "no entry " + entry + " in " + id + ": " + boxKit.entries(id));
       if (boxKit.off(id, entry)) throw new Error(entry + " is off: " + boxKit.row(id, entry).textContent);
       boxKit.row(id, entry).click();

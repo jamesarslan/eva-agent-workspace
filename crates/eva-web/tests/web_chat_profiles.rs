@@ -114,6 +114,16 @@ fn openrouter_nitro_warns_and_chooses_only_the_selected_account() {
 }
 
 #[test]
+fn checking_one_model_requires_review_and_keeps_the_default() {
+    check_viewports(include_str!("fixtures/model-check.js"), "Check a model");
+}
+
+#[test]
+fn image_models_keep_the_daily_limit_and_audiences_and_reject_stale_saves() {
+    check_viewports(include_str!("fixtures/image-models.js"), "Image model settings");
+}
+
+#[test]
 fn the_model_menu_searches_filters_and_works_from_the_keyboard() {
     check_viewports(include_str!("fixtures/model-menu.js"), "The menu of models");
 }
@@ -495,6 +505,11 @@ fn agent_hub_finds_pending_agents_opens_their_chat_and_refreshes_in_place() {
 }
 
 #[test]
+fn hosted_suggestions_explain_access_and_keep_drafts_until_notes_are_saved() {
+    check_viewports(include_str!("fixtures/agent-suggestions.js"), "Hosted suggestion review");
+}
+
+#[test]
 fn agent_workspace_preserves_permissions_skills_and_model_order() {
     check_viewports(include_str!("fixtures/agent-workspaces.js"), "Agent project and model settings");
 }
@@ -695,8 +710,8 @@ fn side_list_archive_projects_search_and_menus_work_from_a_non_chat_start_page()
 }
 
 #[test]
-fn the_chosen_mode_carries_over_to_new_chats_and_work_and_allow_everything_boxes_start_off() {
-    check_viewports(include_str!("fixtures/mode-carry-over.js"), "mode carry-over and boxes off");
+fn new_chats_and_work_ignore_other_sessions_modes_and_allow_everything_boxes_start_off() {
+    check_viewports(include_str!("fixtures/mode-carry-over.js"), "isolated access and boxes off");
 }
 
 #[test]

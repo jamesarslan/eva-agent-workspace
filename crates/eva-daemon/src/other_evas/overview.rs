@@ -131,6 +131,11 @@ fn hidden_keys(db: &db::EvaDb, mut line: OtherLine) -> OtherLine {
 
 /// `others` are the agents that work here without Eva.
 pub(super) fn own(st: &AppState, others: Vec<OtherLine>) -> Result<Overview, String> {
+    #[cfg(windows)]
+    let local_work = crate::projects_api::windows_pipe::enabled(&st.cfg)
+        && st.db.data_dir().join(eva_local::windows_projects::WORK_LOCATOR).is_file();
+    #[cfg(not(windows))]
+    let local_work = st.local_socket;
     Ok(Overview {
         format: OVERVIEW_FORMAT.into(),
         version: VERSION.into(),
@@ -141,7 +146,7 @@ pub(super) fn own(st: &AppState, others: Vec<OtherLine>) -> Result<Overview, Str
         sessions: sessions(st)?,
         needs_you: needs_you(st),
         left_out: LeftOut::default(),
-        can: answer::can(),
+        can: answer::can(local_work),
         level: Some(eva_worklevel::current_level(&st.db.data_dir()).as_str().into()),
         free_work: free::here(&st.db).is_some(),
         tools: tools(),

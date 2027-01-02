@@ -101,6 +101,7 @@ fn tool_def(
 
 fn eva_tool_catalog() -> Vec<McpToolDef> {
     vec![
+        eva_mcp::visuals::definition(),
         tool_def("eva_work_plan", "Draft a Work plan", eva_kits::brief::DESCRIPTION, eva_kits::brief::schema(), true, false),
         tool_def(
             "eva_ask_user",
@@ -813,10 +814,10 @@ impl McpServerHandler for EvaMcpHandler {
 
     fn instructions(&self) -> Option<String> {
         if self.chat_core.is_some() {
-            return Some("Use eva_ask_user for questions, eva_todo_update for checklists and eva_send_file to deliver files. Use the separate approved servers for plugin tools.".into());
+            return Some("Use eva_create_visual for charts, pictures and PDFs, eva_ask_user for questions, eva_todo_update for checklists and eva_send_file to deliver files. Use the separate approved servers for plugin tools.".into());
         }
         Some(
-            "Eva unified MCP server: use eva_ask_user for structured clarifying questions, \
+            "Use eva_create_visual for charts, pictures and PDFs, eva_ask_user for structured clarifying questions, \
              eva_todo_update for live checklists, eva_send_file to embed rendered images or \
              deliverable files inline in Web Chat, eva_runs_* / eva_projects_list / eva_memory_* / \
              eva_spaces_save for workspace batteries, and eva_plugins_list / eva_plugin_load / \
@@ -828,6 +829,9 @@ impl McpServerHandler for EvaMcpHandler {
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDef>, McpServerError>> {
         Box::pin(async move {
             let mut tools = eva_tool_catalog();
+            if self.chat_core.is_none() && eva_images::enabled(&self.db.data_dir(), eva_images::Audience::Mcp) {
+                tools.push(eva_mcp::visuals::image_definition());
+            }
             if let Some(chat) = self.chat_core {
                 tools.retain(|tool| chat.hides(&tool.name).is_none());
             }
@@ -845,6 +849,23 @@ impl McpServerHandler for EvaMcpHandler {
                 return Err(McpServerError::method_not_found(reason));
             }
             match name.as_str() {
+                eva_images::NAME if self.chat_core.is_none() => {
+                    if crate::secret_values::in_call(&self.db, &name, &arguments) {
+                        return Ok(ServerToolResult::error_text("Leave secrets out of the image description."));
+                    }
+                    let data = self.db.data_dir();
+                    tokio::task::spawn_blocking(move || eva_mcp::visuals::image_reply(&data, &arguments))
+                        .await
+                        .map_err(|_| McpServerError::internal("Eva could not make the image."))
+                }
+                eva_mcp::visuals::NAME => {
+                    if crate::secret_values::in_call(&self.db, &name, &arguments) {
+                        return Ok(ServerToolResult::error_text("Leave secrets out of the attachment."));
+                    }
+                    tokio::task::spawn_blocking(move || eva_mcp::visuals::reply(&arguments))
+                        .await
+                        .map_err(|_| McpServerError::internal("Eva could not make the attachment."))
+                }
                 "eva_work_plan" => Ok(match eva_kits::brief::command(arguments) {
                     Ok(command) => ServerToolResult::text(command),
                     Err(message) => ServerToolResult::error_text(message),
@@ -1352,6 +1373,7 @@ mod tests {
                 .map(|t| t["name"].as_str().unwrap())
                 .collect();
             for expected in [
+                "eva_create_visual",
                 "eva_ask_user",
                 "eva_todo_update",
                 "eva_projects_list",
@@ -1381,6 +1403,10 @@ mod tests {
             };
             let chat = |method: &str, params: Value| chat_at("chat", method, params);
             let core = chat("tools/list", json!({}));
+            let chart = chat("tools/call", json!({"name":"eva_create_visual","arguments":{
+                "kind":"chart","title":"Study","labels":["Mon","Tue"],"values":[3,4]
+            }}));
+            assert_eq!(chart["result"]["content"][1]["mimeType"], "image/png");
             let core_names: Vec<_> = core["result"]["tools"].as_array().unwrap().iter()
                 .map(|tool| tool["name"].as_str().unwrap()).collect();
             for name in names {

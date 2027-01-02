@@ -45,6 +45,7 @@ mod offline;
 pub(crate) mod omp_work;
 mod openrouter_catalog;
 pub(crate) mod menu;
+mod image_models;
 mod setup_package;
 mod native_presets;
 mod sign_ins;
@@ -2844,11 +2845,13 @@ async fn api_model_router(
         let active_api = default_shared_id
             .as_deref()
             .and_then(|did| api_connections.iter().find(|p| p["id"] == did));
-        let active_lane = lanes_report
-            .lanes
-            .iter()
-            .find(|l| l.enabled && l.reachable)
-            .cloned();
+        // A reachability check describes a lane, not the owner's choice.
+        // A pinned or first-only model can be offline and still be the default.
+        let active_lane = if db.is_some() {
+            order["chats"]["id"].as_str().and_then(|id| lanes_report.lanes.iter().find(|l| l.id == id))
+        } else {
+            lanes_report.lanes.iter().find(|l| l.enabled && l.reachable)
+        };
 
         let cfg_lanes = cfg.effective_lanes();
         provider.learn_efforts(crate::server_effort::places(&cfg_lanes, &shared_providers));
@@ -2962,7 +2965,7 @@ async fn api_model_router(
                 .is_some_and(|f| f == lane.id);
             let is_default = preferred_vendor.is_none()
                 && active_shared.is_none() && active_api.is_none()
-                && active_lane.as_ref().is_some_and(|a| a.id == lane.id);
+                && active_lane.is_some_and(|a| a.id == lane.id);
             let cfg_lane = cfg_lanes.iter().find(|l| l.id == lane.id);
             let (category, category_label, auth_source, thinking_levels, default_thinking, free_only) =
                 if let Some(l) = cfg_lane {
@@ -3063,7 +3066,7 @@ async fn api_model_router(
                 "kind": "api_connection", "id": conn["id"], "label": conn["label"],
                 "provider": conn["provider"], "model": conn["model"], "shared": true
             })
-        } else if let Some(lane) = &active_lane {
+        } else if let Some(lane) = active_lane {
             json!({
                 "kind": "lane",
                 "id": lane.id,
@@ -3785,6 +3788,8 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             get(menu::get).post(menu::post).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
         .route("/api/local/sign-ins", get(sign_ins::list))
+        .route("/api/local/image-models",
+            get(image_models::get).post(image_models::post).layer(axum::extract::DefaultBodyLimit::max(2048)))
         .route(
             "/api/local/sign-ins/check",
             post(sign_ins::check).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
@@ -4475,6 +4480,26 @@ mod tests {
         assert_eq!(list.machines.len(), 1);
         assert_eq!(list.machines[0].target, "build-box");
         assert!(list.machines[0].last_check.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_an_owner_can_check_image_accounts_or_change_the_image_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let state = LocalState { cfg: Arc::new(cfg), provider: Arc::new(FakeProvider::new()), db: Some(db) };
+        let put = |headers, body: Value| image_models::post(State(state.clone()), headers, Bytes::from(body.to_string()));
+        let mut headers = HeaderMap::new();
+        let edit = json!({"action":"save","choice":eva_images::Choice::default()});
+        assert_eq!(image_models::get(State(state.clone()), headers.clone()).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(put(headers.clone(), json!({"action":"check"})).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(put(headers.clone(), edit.clone()).await.status(), StatusCode::FORBIDDEN);
+        assert!(!dir.path().join(eva_images::CONFIG).exists());
+        headers.insert("cf-access-authenticated-user-email", "owner@example.com".parse().unwrap());
+        assert_eq!(put(headers.clone(), edit.clone()).await.status(), StatusCode::OK);
+        assert_eq!(put(headers, edit).await.status(), StatusCode::CONFLICT);
+        assert_eq!(eva_images::current(dir.path()).revision, 1);
     }
 
     #[tokio::test]

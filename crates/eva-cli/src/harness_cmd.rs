@@ -441,6 +441,16 @@ pub(crate) fn configure_harness(
     }
 
     if !args.sandbox_commands {
+        harness.register_tool(Box::new(crate::mcp_cmd::visuals::Terminal(eva_data_dir())));
+        if !args.no_web && eva_images::enabled(&eva_data_dir(), eva_images::Audience::Native) {
+            use crate::mcp_cmd::visuals::{Image, Terminal};
+            harness.register_tool(Box::new(Image(Terminal(eva_data_dir()))));
+        }
+        if args.system_prompt.is_none() {
+            harness = harness.with_standing_note(
+                "Use eva_create_visual for PDF documents, PNG charts, tables and drawings. It returns a local attachment path. Include it in your answer.",
+            );
+        }
         for dir in eva_harness::project_skill_dirs(harness.workspace().root()) {
             harness.add_skill_dir_if_new(dir);
         }
@@ -1766,7 +1776,7 @@ fn approval_for_project(
     };
 
     let gate = ApprovalGate::with_outcome(policy, move |req: &ApprovalRequest| {
-        if let Some(why) = asking.plan_refuses(req.kind, || eva_approvals::judge_call(&req.tool_name, &req.arguments, &folder)) {
+        if let Some(why) = asking.plan_refuses(&req.tool_name, req.kind, || eva_approvals::judge_call(&req.tool_name, &req.arguments, &folder)) {
             return ApprovalOutcome::RefusedByRule(Some(why.into()));
         }
         // The workspace is already confined. Owner bans still run first via with_never.

@@ -67,7 +67,7 @@
     return Response.json(body.op === "input" || body.op === "look" ? { ok:true } : state);
   };
   const quiet = { state:null, busy:false, error:"", started:false, start:() => { quiet.started = true; }, end:() => {},
-    offered:() => Boolean(quiet.state?.offered && !quiet.state.asking_off) };
+    scope:() => chat.thread, offered:() => Boolean(quiet.state?.offered && !quiet.state.asking_off) };
   const chat = { thread:"t1", canGrant:true, means:"Demo asks before it types.", asking:quiet, decide:async (...a) => { decided.push(a); } };
   let shown = null;
   const open = async () => {
@@ -155,6 +155,12 @@
     check(q(".screen-ask").textContent.includes("This opens another page."), "no reason");
     button("Allow everything for this session").click();
     check(!quiet.started && document.querySelector("#allow-all-dialog").textContent.includes("It can delete things."), "no second question");
+    chat.thread = "t2";
+    document.querySelector("#allow-all-confirm").click();
+    await wait(() => !document.querySelector("#allow-all-dialog"), "the old warning closed");
+    check(!quiet.started, "the warning for a different chat gave this one control");
+    chat.thread = "t1";
+    button("Allow everything for this session").click();
     document.querySelector("#allow-all-confirm").click();
     check(quiet.started, "not started");
     Object.assign(quiet.state, { offered:false, asking_off:true, confirmed:true, allowed_count:1, allowed:[{ tool:"open_page", what:"Open www.example.com", at:"2026-12-22T12:00:00Z" }] });

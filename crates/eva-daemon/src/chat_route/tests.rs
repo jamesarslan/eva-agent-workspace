@@ -45,7 +45,7 @@ fn host(confirm_history: bool) -> Route {
     Route {
         selected: None,
         api: None,
-        messenger: false, implicit: false, plugins: None, lent: None, absent: None,
+        messenger: false, phone: None, implicit: false, plugins: None, lent: None, absent: None,
         expected_project_id: None, project_tools: false,
         confirm_history,
     }
@@ -417,7 +417,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let select = |id: &'static str| {
             let result = agent_profiles::acquire(&cfg, db, id, "pi", Some(bin.clone()));
             async move {
-                Route { expected_project_id: None, project_tools: false, api: None, messenger: false, implicit: false, plugins: None, lent: None, absent: None, selected: Some(result.await.unwrap()), confirm_history: false }
+                Route { expected_project_id: None, project_tools: false, api: None, messenger: false, phone: None, implicit: false, plugins: None, lent: None, absent: None, selected: Some(result.await.unwrap()), confirm_history: false }
             }
         };
         let initial = select(first).await;
@@ -507,7 +507,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
                 };
                 let selected = agent_profiles::acquire(&cfg, db, id, "pi", Some(helper(&f,"pi",&cli))).await.unwrap();
                 let route = Route {
-                    expected_project_id: None, project_tools: false, api: None, messenger: false, implicit: false,
+                    expected_project_id: None, project_tools: false, api: None, messenger: false, phone: None, implicit: false,
                     plugins: None, lent: None, absent: None, selected: Some(selected), confirm_history: false,
                 };
                 let result = turn(&f, ChatEngine::Pi, route, "Test prompt").await;
@@ -532,7 +532,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         ).await.unwrap();
         let route = Route {
             expected_project_id: None, project_tools: false,
-            api: None, messenger: false, implicit: false, plugins: None, lent: None, absent: None, selected: Some(selected), confirm_history: false,
+            api: None, messenger: false, phone: None, implicit: false, plugins: None, lent: None, absent: None, selected: Some(selected), confirm_history: false,
         };
         let conn = db.open_conn().unwrap();
         for i in 0..=MAX_MESSAGES / 2 {
@@ -599,7 +599,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let initial = Route {
             expected_project_id: None, project_tools: false,
             api: None,
-            messenger: false, implicit: false, plugins: None, lent: None, absent: None,
+            messenger: false, phone: None, implicit: false, plugins: None, lent: None, absent: None,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, first, "omp", Some(omp.clone()))
                     .await
@@ -610,7 +610,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let mut next = Route {
             expected_project_id: None, project_tools: false,
             api: None,
-            messenger: false, implicit: false, plugins: None, lent: None, absent: None,
+            messenger: false, phone: None, implicit: false, plugins: None, lent: None, absent: None,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, second, "codex", Some(codex))
                     .await

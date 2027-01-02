@@ -14,13 +14,20 @@ export function renderConnections(host) {
   const guide = action("Setup guide", toolGuide, "", "library");
   guide.setAttribute("aria-haspopup", "dialog");
   const header = el("header", { class:"studio-mast" },
-    el("h1",{ text:"Tools" }), row(link("Connectors", "#/connectors", "primary"), guide));
+    el("h1", { class:"sr-only", text:"Tools" }),
+    row(link("Connectors", "#/connectors", "primary"), link("Models", "#/models", "quiet"),
+      action("Link assistant", connectPlanner, "quiet")), guide);
   const native = stack();
   const yours = el("div", { class:"tools-apps", tabIndex:-1 }, native);
-  const refresh = action("Refresh", () => load(true), "quiet", "refresh");
-  refresh.id = "refresh-connections";
-  root.append(header, toolsFront(), yours, row(link("Agent access", "#/agents", "quiet"),
-    link("Models", "#/models", "quiet"), action("Connect an assistant", connectPlanner, "quiet"), refresh));
+  let tools = toolsFront();
+  root.addEventListener("eva:refresh-tools", () => {
+    if (root.querySelector("#enable-native:disabled") || tools.querySelector(".tool-switch[aria-busy]")) return;
+    const updated = toolsFront();
+    tools.replaceWith(updated);
+    tools = updated;
+    load(true);
+  });
+  root.append(header, tools, yours);
   host.replaceChildren(root);
 
   function offerNative(report) {
@@ -48,8 +55,8 @@ export function renderConnections(host) {
       }
     });
     button.id = "enable-native";
-    native.append(sub("Also use " + choices.map(a => a.label || a.name).join(", ") +
-      " in Eva Native? Agent limits and tool rules stay in place."), row(button), status);
+    native.append(sub("Use " + choices.map(a => a.label || a.name).join(", ") +
+      " in Eva Native? Existing permissions still apply."), row(button), status);
   }
 
   async function load(fresh = false) {

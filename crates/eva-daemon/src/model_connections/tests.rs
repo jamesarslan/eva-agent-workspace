@@ -253,7 +253,7 @@ fn native_availability_uses_configured_routes_without_probing_them() {
         ("", false, false),
         ("kind='openai'\nenabled=false", false, false),
         ("kind='openai'\napi_key_env='MISSING_FIXTURE_KEY'", false, false),
-        ("kind='openai'\npurposes=['fast_tool']", true, false),
+        ("kind='openai'\npurposes=['fast_tool']", false, false),
         ("kind='openai'\nmodel='test'\nbase_url='http://127.0.0.1:1/v1'", true, true),
         ("kind='cli'\nbin='fixture-only'", true, true),
     ] {
@@ -283,6 +283,47 @@ fn native_availability_uses_configured_routes_without_probing_them() {
         assert_eq!(view["native_work_configured"], selected);
         assert_eq!(view["native_default_configured"], false);
     }
+    assert_eq!(fixture.calls(), 0);
+}
+
+#[test]
+fn native_availability_does_not_count_an_unapproved_backup() {
+    let scratch = Scratch::new();
+    let (mut accounts, fixture) = scratch.accounts(0);
+    let mut cfg: EvaConfig = toml::from_str(r#"
+        [[lanes]]
+        id = "desk"
+        kind = "openai"
+        base_url = "http://127.0.0.1:8080/v1"
+        model = "demo-local"
+        api_key_env = "MISSING_FIXTURE_KEY"
+        [[lanes]]
+        id = "hosted"
+        kind = "vertex"
+        model = "gemini-4-carbon"
+        project_id = "demo-project"
+    "#).unwrap();
+    cfg.resolve_lane_keys_with(|_| None, &MemoryVault::default());
+    Arc::get_mut(&mut accounts).unwrap().cfg = Arc::new(cfg);
+    let report = || accounts.report().unwrap();
+    let view = report();
+    assert_eq!(view["native_first"], "desk");
+    assert_eq!(view["native_default_configured"], false);
+    assert_eq!(view["native_work_configured"], false);
+    accounts.cfg.lane_choice.set(Some(crate::config::LaneChoice { takes_over: Some(true), ..Default::default() }));
+    let view = report();
+    assert_eq!(view["native_first"], "hosted");
+    assert_eq!(view["native_default_configured"], true);
+    use eva_helpers::presets::{update, Change, Preset};
+    let data = accounts.db.data_dir();
+    let preset = Preset {
+        name: "daily".into(), primary: "hosted".into(), worker: Some("desk".into()), routes: Default::default(),
+    };
+    update(&data, Change::Add { preset }, |_| Ok(())).unwrap();
+    update(&data, Change::Use { name: "daily".into() }, |_| Ok(())).unwrap();
+    let view = report();
+    assert_eq!(view["native_default_configured"], false, "tool sessions need the preset's worker too");
+    assert_eq!(view["native_work_configured"], true, "text-only Work needs only the primary");
     assert_eq!(fixture.calls(), 0);
 }
 

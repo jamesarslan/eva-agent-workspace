@@ -97,4 +97,10 @@ A request that starts something carries a number of its own. When the answer get
 
 ## Windows
 
-The chats of a Windows computer are in the side bar like all others. Sessions and commands need macOS or Linux there: asking for them says so and points to **Open its Eva** in the menu of that computer (not to an update). Its own Eva opens here, and a session started there runs on that computer.
+Choose **+** beside the Windows computer and then **Separate Work session**. Pick a visible project or enter a folder under your home folder, such as `projects\demo-repo`. Eva can start, read, continue, interrupt and end sessions there. The programs, models and projects come from Windows.
+
+For a single command, ask Eva Native to run a Windows PowerShell command such as `Get-Location` in the project. PowerShell starts without a profile or an interactive prompt. Both computers check the command. A command that Eva cannot fully check can still require approval, including a write outside a project when either approval group remains on. A project that requires an OS sandbox stays unavailable when the computer has no supported sandbox.
+
+The local `eva` command reached over SSH talks to the Windows service through a separate named pipe. Only the owner on that computer can open it. Eva checks which process connected and rejects programs started by agents. A browser sign-in alone cannot use that pipe.
+
+If only Chat is available, update both Eva and its command on Windows, check that `server.local_socket` is enabled and restart the service. An installation configured with an email allowlist for Cloudflare Access keeps this local channel off. Refresh the computer under **Computers**. **Open its Eva** still opens the other computer’s own interface.

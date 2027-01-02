@@ -24,7 +24,7 @@ const ENABLED: [&str; 8] = [
 /// Later names. Each says less in 0.24.1 than here, or `AccountRecord::enabled_before` closes the
 /// app there for it. A new name needs the same thought before it is added.
 const LATER_ACCOUNT: [&str; 2] = ["access", "direct_read_only"];
-const LATER_ENABLED: [&str; 4] = ["follows", "native_only", "only_for", "paused"];
+const LATER_ENABLED: [&str; 5] = ["follows", "native_only", "omp_all_folders", "only_for", "paused"];
 
 /// An app that Eva, Claude Code and a project launch may use.
 fn fixture() -> (TempDir, Store, String) {
@@ -148,6 +148,7 @@ fn every_name_that_is_saved_was_thought_through_for_0_24_1() {
         native_only: true,
         freehand_chat_only: true,
         omp_chat_tools: names(),
+        omp_all_folders: true,
         pi_chat_tools: names(),
         codex_chat_tools: names(),
         claude_chat_tools: names(),

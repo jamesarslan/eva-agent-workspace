@@ -84,3 +84,9 @@
   .msg-projects label, .msg-access summary { min-height: 44px; }
   .msg-practice .msg-bar { gap: var(--space-2); }
 }
+.msg-qr {
+  width: min(100%, 20rem);
+  height: auto;
+  image-rendering: pixelated;
+  justify-self: center;
+}

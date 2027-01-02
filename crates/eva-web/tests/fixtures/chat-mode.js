@@ -21,6 +21,8 @@
     if (/\/chat(\/routed)?\/stream$/.test(url.pathname)) sent.push(new Headers(opts.headers).get("X-Eva-Project-Access"));
     if (url.pathname === "/api/asking-off" && opts.method === "POST") asked.push(body);
     if (hosted && url.pathname === "/api/asking-off" && opts.method === "GET") {
+      if (hosted === "owner") return Response.json({ chat_mode_here:false, hosted_full:true, asking_off:false,
+        offered:true, confirmed:false, boxes:[], warning:"Review this chat", allowed:[], allowed_count:0 });
       return Response.json({ chat_mode_here:false, asking_off:true, offered:false, confirmed:true, allowed:[], allowed_count:0 });
     }
     if (url.pathname === "/api/chat-mode") {
@@ -52,7 +54,7 @@
     check(mode().closest(".box-row"), "not in the message box");
     await boxKit.open(ID);
     await wait(() => boxKit.row(ID, "everything"), "four modes");
-    check(boxKit.entries(ID).join() === "smart,edits,everything,more-modes", "modes: " + boxKit.entries(ID));
+    check(boxKit.entries(ID).join() === "plan,strict,ask,edits,smart,everything", "modes: " + boxKit.entries(ID));
     await boxKit.pick(ID, "ask");
     await shows("Ask for changes");
     check(chosen.at(-1).mode === "ask" && chosen.at(-1).thread_id === "th-main", "Eva does not hear the choice: " + JSON.stringify(chosen));
@@ -79,7 +81,7 @@
     await send("Look at the folder.");
     check(sent.at(-1) === "ask", "the mode did not go with the message: " + sent);
 
-    // A new chat takes the last chosen mode. What is allowed before the first message goes with it.
+    // A new chat starts independently. What is allowed before its first message goes with it.
     answerMode = () => new Promise(resolve => { reply = resolve; });
     await boxKit.pick(ID, "edits");
     await openRail();
@@ -88,7 +90,7 @@
     reply(Response.json({ mode: "edits" }));
     await new Promise(resolve => setTimeout(resolve, 0));
     check(saved() === before, "a late reply changed the mode of a different chat");
-    await shows("Ask for changes");
+    await shows("Smart");
     await boxKit.pick(ID, "everything");
     (await wait(() => q('#allow-all-dialog input[data-box="deletes"]'), "the warning")).click();
     check(!mode().classList.contains("is-warning") && !asked.length, "on before the yes");
@@ -111,11 +113,18 @@
     await shows("Extra checks");
     await boxKit.close(ID);
     await boxKit.open(ID);
-    check(boxKit.entries(ID).join() === "ask,turn-off", "hosted modes: " + boxKit.entries(ID));
+    check(boxKit.entries(ID).join() === "plan,ask,work,turn-off", "hosted modes: " + boxKit.entries(ID));
     check(boxKit.row(ID, "ask")?.textContent.includes("similar reads"), "hosted checks and read choice");
     await boxKit.close(ID);
     await send("Read this page.");
     check(sent.at(-1) === "ask" && saved() === kept, "remote access replaced the selected local mode");
+    hosted = "owner";
+    await boxKit.open(ID);
+    await wait(() => boxKit.row(ID, "everything"), "signed owner choice");
+    await boxKit.pick(ID, "everything");
+    await wait(() => q("#allow-all-confirm"), "review before granting");
+    q("#allow-all-dialog").close();
+    check(asked.length === 1, "closing the warning granted access");
     return "ok";
   } finally {
     window.fetch = prior;

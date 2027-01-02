@@ -101,6 +101,8 @@ import {
   resumeLocalSession,
   fetchCustomMcpServers,
   createCustomMcpServer,
+  editCustomMcpServer,
+  setCustomMcpCommandApproval,
   setCustomMcpServerEnabled,
   validateCustomMcpServer,
   deleteCustomMcpServer,
@@ -209,7 +211,7 @@ import { announceFiles, copiesOf, goodFiles, keepOut, prepareFiles, sameFiles, s
 import { videoProblem } from "./video-watch.js";
 import { pageCommand } from "./chat-commands.js";
 import { ALLOW_ALL_LABEL, boxesFor, followAskingOff } from "./approval-session.js";
-import { chatModes, lastChosenMode, modeLabel, rememberMode, usualMode } from "./box-mode.js";
+import { chatModes, modeLabel, usualMode } from "./box-mode.js";
 import { createChatHistory } from "./chat-history.js";
 import { createAnswer } from "./chat-streams.js";
 import { chatModelName } from "./chat-model-name.js";
@@ -729,21 +731,7 @@ const state = {
   pluginTogglingHarnessId: "",
   pluginAccountActionErrors: {},
   // Custom MCP servers
-  mcpLoading: false,
-  mcpUnavailable: false,
-  mcpError: "",
-  mcpServers: null,
-  mcpForm: { kind: "stdio", id: "", name: "", command: "", args: "", url: "" },
-  mcpAdding: false,
-  mcpFormError: "",
-  mcpNotice: "",
-  mcpTogglingId: "",
-  mcpDeletingId: "",
-  mcpConfirmValidateId: "",
-  mcpValidatingId: "",
-  mcpValidationById: {},
-  mcpValidationErrorById: {},
-  mcpActionErrorById: {},
+  ...emptyMcpSettings(),
   // Coding sessions
   sessionsLoading: false,
   sessionsError: "",
@@ -1611,7 +1599,7 @@ function refreshCurrentView() {
   } else if (state.route.name === "usage") {
     document.getElementById("refresh-usage")?.click();
   } else if (state.route.name === "connections") {
-    document.getElementById("refresh-connections")?.click();
+    document.querySelector(".connections-page")?.dispatchEvent(new Event("eva:refresh-tools"));
   } else if (state.route.name === "templates") {
     loadTemplates();
     if (state.templateSelectedId && !state.templateDetail) openTemplateDetail(state.templateSelectedId);
@@ -2915,6 +2903,14 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
           return;
         }
         state.chatComposers.delete(target);
+        // Keep this draft’s ordinary mode, not a choice left behind in the target folder.
+        const from = chatModeKey();
+        if (from !== target) {
+          const mode = state.chatAccess.get(from);
+          state.chatAccess.delete(from);
+          if (mode) state.chatAccess.set(target, mode);
+          else state.chatAccess.delete(target);
+        }
         resetProjectPlugins(id);
         state.chatNewDraft = true;
         state.chatNewProjectId = id || "";
@@ -3830,8 +3826,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         renderCurrentRoute();
       },
       onRetry: () => {
-        if (state.pluginsTab === "kits") loadKits({ fresh: true });
-        else loadPlugins({ fresh: true });
+        if (state.pluginsTab === "kits") return loadKits({ fresh: true });
+        return loadPlugins({ fresh: true });
       },
       ...customMcpSectionProps(),
     });
@@ -3916,6 +3912,16 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     if (viewHost) viewHost.scrollTop = prevHostScroll;
   }
   if (name === "chat") placeConversation(moveFocus);
+  if (name === "models" && params.focus === "images") {
+    const images = host.querySelector("#models-images");
+    if (images) {
+      // Inventory and account rows arrive asynchronously. Keep the requested
+      // controls first so they stay visible while the rest of the page settles.
+      images.parentElement.prepend(images);
+      images.open = true;
+      if (moveFocus) images.querySelector("summary").focus({ preventScroll: true });
+    }
+  }
   // Follow a Today link once, when its panel exists. Never steal focus again on refresh.
   if (name === "factories" && params.focus === "proofs" && !state.proofsLoading && !state.factoriesLoading) {
     const ledger = $("factory-proof-ledger");
@@ -6324,7 +6330,7 @@ async function openChatTask(rawText, project, rendered) {
   const files = state.chatFiles;
   const source = composerKey();
   const revision = currentSessionRevision();
-  if (movingChat() || draft !== rawText || state.chatConnection || state.chatStreaming || state.chatCreatingThread ||
+  if (chatAsking().busy || movingChat() || draft !== rawText || state.chatConnection || state.chatStreaming || state.chatCreatingThread ||
       state.needsSignIn || state.chatRetry || state.route.name !== "chat") return;
   const explain = message => {
     state.chatSendIssue = message;
@@ -6342,7 +6348,8 @@ async function openChatTask(rawText, project, rendered) {
     const now = chatDestination();
     return revision === currentSessionRevision() && source === composerKey() && draft === state.chatDraft &&
       !state.needsSignIn && !state.chatRetry && !state.chatConnection && !state.chatStreaming &&
-      !state.chatCreatingThread && !movingChat() && project === now.project && rendered.agent === now.agent && rendered.profile === now.profile;
+      !state.chatCreatingThread && !movingChat() && project === now.project && rendered.agent === now.agent && rendered.profile === now.profile &&
+      !chatAsking().busy && (rendered.checking || (rendered.selector === now.selector && rendered.mode === now.mode));
   };
   const stillHere = () => state.route.name === "chat" && current();
   if (!stillHere()) return;
@@ -6354,7 +6361,9 @@ async function openChatTask(rawText, project, rendered) {
   const dest = chatDestination();
   const agent = rendered.agent;
   const profile = rendered.profile;
-  const route = (d = dest) => routeFromChat(agent, profile, state.chatAccounts, d.projectPolicy === "full" ? "smart" : d.projectPolicy);
+  const planning = agent === "harness" && dest.mode === "plan";
+  const route = (d = dest) => routeFromChat(agent, profile, state.chatAccounts,
+    planning ? "read_only" : d.projectPolicy === "full" ? "smart" : d.projectPolicy, d.selector);
   if (dest.issue && !dest.pluginIssue) {
     explain(dest.issue);
     return;
@@ -6380,7 +6389,7 @@ async function openChatTask(rawText, project, rendered) {
     } else if (CLI_MODEL_AGENTS.includes(match.harness) && refreshed.selector) {
       match.sourceProfile.agent_model = refreshed.selector;
     }
-    const allowEverything = refreshed.accessOptions && chatAsking().isOff()
+    const allowEverything = planning ? null : refreshed.accessOptions && chatAsking().isOff()
       ? boxesFor(chatAsking().state)
       : refreshed.accessOptions && refreshed.projectPolicy === "full"
         ? { in_my_name: false, deletes: false }
@@ -7294,7 +7303,7 @@ const askingOff = followAskingOff(() => {
 });
 const chatAskingWatch = Object.assign(Object.create(askingOff), {
   // A grant made at the computer does not cover messages sent through a hosted page.
-  isOff: () => askingOff.state?.chat_mode_here !== false && askingOff.isOff(),
+  isOff: () => (askingOff.state?.hosted_full || askingOff.state?.chat_mode_here !== false) && askingOff.isOff(),
   start: async (boxes) => {
     if (!await askingOff.start(boxes)) return false;
     void refreshWaitingCards();
@@ -7347,7 +7356,6 @@ async function chooseMode(id) {
   }
   // Drafts and older servers still send the choice with the first message.
   keepMode(key, id);
-  rememberMode(id);
   renderKeepingFocus();
   if (draft && askingOff.isOff()) void askingOff.end();
   if (live) {
@@ -7364,7 +7372,7 @@ function enterCreatedThread(from, created) {
     throw new Error("Could not verify the new chat.");
   }
   const key = chatModeKey();
-  const mode = state.chatAccess.get(key) || (chatDestination().modeChosen ? lastChosenMode() : "");
+  const mode = state.chatAccess.get(key);
   const followsWork = linkedWork();
   state.chatThreadId = created.id;
   state.chatNewDraft = false;
@@ -9890,16 +9898,16 @@ function chatDestination() {
   const isNewChat = state.chatNewDraft || !state.chatThreadId;
   // Eva keeps the mode of a chat, also one that was chosen in a terminal.
   const kept = !isNewChat && state.chatThreads.find((chat) => chat?.id === state.chatThreadId)?.asks;
-  const access = kept || state.chatAccess.get(chatModeKey()) || (isNewChat ? lastChosenMode() : "");
+  const access = kept || state.chatAccess.get(chatModeKey());
   const modeChosen = Boolean(choices?.some(o => o.id === access && o.allowed));
   const projectPolicy = !choices ? "" : modeChosen ? access
     : !hosted && trusted && !space.options.ask_changes ? "full" : usualMode(choices);
   // Keep the requested mode on the wire. The daemon restricts non-local turns
   // and distinguishes a deliberate Strict choice (also asks before each page).
   const accessOptions = hosted && choices ? [{
-    id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
+    hosted: true, level, canAllow: !space?.options?.ask_changes, id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
     description: "Hosted Chat checks changes and commands. You can allow similar reads in this chat when offered.",
-  }] : choices;
+  }] : choices?.map(option => ({ ...option, level })) || null;
   return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview, profileModel, switchKey };
 }
@@ -11056,6 +11064,26 @@ async function loadTerminalView({ preset = "", refresh = false } = {}) {
   }
 }
 
+function emptyMcpSettings() {
+  return {
+    mcpLoading: false,
+    mcpUnavailable: false,
+    mcpError: "",
+    mcpServers: null,
+    mcpForm: { kind: "stdio", id: "", name: "", command: "", args: "", url: "" },
+    mcpAdding: false,
+    mcpFormError: "",
+    mcpNotice: "",
+    mcpTogglingId: "",
+    mcpDeletingId: "",
+    mcpConfirmValidateId: "",
+    mcpValidatingId: "",
+    mcpValidationById: {},
+    mcpValidationErrorById: {},
+    mcpActionErrorById: {},
+  };
+}
+
 function customMcpSectionProps() {
   return {
     mcpLoading: state.mcpLoading,
@@ -11075,14 +11103,37 @@ function customMcpSectionProps() {
     mcpActionErrorById: state.mcpActionErrorById,
     onMcpFormChange: (field, val) => {
       state.mcpForm = { ...state.mcpForm, [field]: val };
+      if (field === "command" || field === "args") {
+        state.mcpForm.passEnv = false;
+        const box = $("mcp-pass-env");
+        if (box) box.checked = false;
+      }
     },
     onMcpKindChange: (kind) => {
-      state.mcpForm = { ...state.mcpForm, kind: kind === "http" ? "http" : "stdio" };
+      state.mcpForm = { ...state.mcpForm, passEnv: false, kind: kind === "http" ? "http" : "stdio" };
       state.mcpFormError = "";
       renderCurrentRoute();
     },
     onMcpAddSubmit: () => handleAddCustomMcpServer(),
+    onMcpRefresh: () => {
+      loadCustomMcpServers();
+      loadPlugins({ fresh:true, silent:true });
+    },
+    onMcpEdit: server => {
+      if (state.mcpAdding) return;
+      const previous = state.mcpForm.previous || state.mcpForm;
+      if (server) {
+        const { id, name, revision, transport } = server;
+        state.mcpForm = { id, name, revision, kind: transport.kind, previous, command: transport.command || "",
+          args: JSON.stringify(transport.args || []), url: transport.url || "", envKeys:transport.env_keys || [] };
+        state.mcpConfirmValidateId = "";
+      } else state.mcpForm = previous;
+      state.mcpFormError = state.mcpNotice = "";
+      renderCurrentRoute();
+      $(server ? "mcp-server-name" : "mcp-server-id")?.focus();
+    },
     onMcpToggleEnabled: (id, enabled) => handleToggleCustomMcpServer(id, enabled),
+    onMcpCommandApproval: (id, approved) => handleToggleCustomMcpServer(id, approved, true),
     onMcpRequestValidate: (id) => {
       state.mcpConfirmValidateId = id;
       state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
@@ -11100,7 +11151,7 @@ function customMcpSectionProps() {
 function rerenderPluginsMcpSection() {
   if (state.needsSignIn || state.route.name !== "plugins" || state.pluginsTab !== "plugins") return;
   const host = $("main-content");
-  const slot = host && host.querySelector(".mcp-section");
+  const slot = host && host.querySelector(".mcp-custom");
   if (slot) {
     renderCustomMcpSection(slot, customMcpSectionProps());
     requestAnimationFrame(focusPluginSettings);
@@ -11109,6 +11160,7 @@ function rerenderPluginsMcpSection() {
 
 async function loadCustomMcpServers({ silent = false } = {}) {
   if (state.needsSignIn) return;
+  const session = currentSessionRevision();
   if (!silent) {
     state.mcpLoading = true;
     state.mcpError = "";
@@ -11116,25 +11168,32 @@ async function loadCustomMcpServers({ silent = false } = {}) {
   }
   try {
     const report = await fetchCustomMcpServers();
+    if (session !== currentSessionRevision()) return;
     const list = Array.isArray(report && report.servers)
       ? report.servers
       : Array.isArray(report)
         ? report
         : [];
     state.mcpServers = list;
+    state.mcpValidationById = {};
+    state.mcpActionErrorById = {};
+    state.mcpValidationErrorById = {};
+    state.mcpConfirmValidateId = "";
+    state.mcpNotice = "";
     state.mcpUnavailable = false;
     state.mcpError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     if (err && err.status === 404) {
       state.mcpUnavailable = true;
       state.mcpServers = [];
       state.mcpError = "";
     } else {
       state.mcpUnavailable = false;
-      state.mcpError = err && err.message ? err.message : "Could not load custom MCP servers.";
+      state.mcpError = err?.serverError || err?.message || "Could not load custom MCP servers.";
     }
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpLoading = false;
     rerenderPluginsMcpSection();
   }
@@ -11142,6 +11201,7 @@ async function loadCustomMcpServers({ silent = false } = {}) {
 
 async function handleAddCustomMcpServer() {
   if (state.needsSignIn || state.mcpAdding) return;
+  const session = currentSessionRevision();
   const f = state.mcpForm;
   const id = String(f.id || "").trim();
   const name = String(f.name || "").trim();
@@ -11166,11 +11226,17 @@ async function handleAddCustomMcpServer() {
       renderCurrentRoute();
       return;
     }
-    const args = String(f.args || "")
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    transport = { kind: "stdio", command, args, env_keys: [] };
+    const raw = String(f.args || "").trim();
+    let args;
+    try {
+      args = raw.startsWith("[") ? JSON.parse(raw) : raw.split(/\s+/).filter(Boolean);
+      if (!Array.isArray(args) || args.some(item => typeof item !== "string")) throw new Error();
+    } catch {
+      state.mcpFormError = 'Use a list of strings such as ["--root", "Demo folder"].';
+      renderCurrentRoute();
+      return;
+    }
+    transport = { kind: "stdio", command, args, env_keys: f.passEnv ? f.envKeys : [] };
   }
 
   state.mcpAdding = true;
@@ -11178,17 +11244,23 @@ async function handleAddCustomMcpServer() {
   state.mcpNotice = "";
   renderCurrentRoute();
   try {
-    const created = await createCustomMcpServer({ id, name, transport });
+    const created = f.revision ? await editCustomMcpServer(id, f.revision, {name, transport})
+      : await createCustomMcpServer({ id, name, transport });
+    if (session !== currentSessionRevision()) return;
     const server = created && created.server ? created.server : created;
     const current = Array.isArray(state.mcpServers) ? state.mcpServers : [];
     state.mcpServers = [...current.filter((s) => s && s.id !== server.id), server];
-    state.mcpForm = { kind: f.kind, id: "", name: "", command: "", args: "", url: "" };
-    state.mcpNotice = "Added \"" + (server.name || server.id) + "\" (starts disabled).";
+    state.mcpForm = f.previous || { kind: f.kind, id: "", name: "", command: "", args: "", url: "" };
+    delete state.mcpValidationById[id];
+    delete state.mcpValidationErrorById[id];
+    delete state.mcpActionErrorById[id];
+    state.mcpNotice = (f.revision ? "Updated " : "Added ") + (server.name || server.id) + ". It starts disabled.";
     announce(state.mcpNotice);
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.mcpFormError = err && err.message ? err.message : "Could not add custom MCP server.";
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
+    state.mcpFormError = err.serverError || err.message || "Could not save this server.";
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpAdding = false;
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -11196,27 +11268,34 @@ async function handleAddCustomMcpServer() {
   }
 }
 
-async function handleToggleCustomMcpServer(id, enabled) {
+const serverRevision = id => state.mcpServers?.find(server => server.id === id)?.revision;
+
+async function handleToggleCustomMcpServer(id, enabled, commandApproval = false) {
   if (!id || state.needsSignIn) return;
+  const session = currentSessionRevision();
   state.mcpTogglingId = id;
   state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
   state.mcpNotice = "";
   renderCurrentRoute();
   try {
-    const resp = await setCustomMcpServerEnabled(id, enabled);
+    const change = commandApproval ? setCustomMcpCommandApproval : setCustomMcpServerEnabled;
+    const resp = await change(id, enabled, serverRevision(id));
+    if (session !== currentSessionRevision()) return;
     const updated = resp && resp.server ? resp.server : resp;
-    const nextEnabled = updated && typeof updated.enabled === "boolean" ? updated.enabled : Boolean(enabled);
+    const nextEnabled = updated?.enabled ?? (commandApproval ? state.mcpServers.find(s => s.id === id)?.enabled : enabled);
     state.mcpServers = (state.mcpServers || []).map((s) =>
       s && s.id === id ? { ...s, ...(updated || {}), enabled: nextEnabled } : s,
     );
-    announce((nextEnabled ? "Enabled " : "Disabled ") + id + ".");
+    announce(commandApproval ? (enabled ? "Approved " : "Stopped sharing ") + id + " for terminal use."
+      : (nextEnabled ? "Enabled " : "Disabled ") + id + ".");
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     state.mcpActionErrorById = {
       ...state.mcpActionErrorById,
-      [id]: err && err.message ? err.message : "Could not update server state.",
+      [id]: err?.serverError || err?.message || "Could not update server state.",
     };
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpTogglingId = "";
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -11226,23 +11305,28 @@ async function handleToggleCustomMcpServer(id, enabled) {
 
 async function handleValidateCustomMcpServer(id) {
   if (!id || state.needsSignIn) return;
+  const session = currentSessionRevision();
   state.mcpValidatingId = id;
+  delete state.mcpValidationById[id];
   state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
   state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
   renderCurrentRoute();
   try {
-    const report = await validateCustomMcpServer(id, { commandApproved: true });
+    const revision = serverRevision(id);
+    const report = await validateCustomMcpServer(id, { commandApproved: true, revision });
+    if (session !== currentSessionRevision() || revision !== serverRevision(id)) return;
     state.mcpConfirmValidateId = "";
     state.mcpValidationById = { ...state.mcpValidationById, [id]: report };
     const count = Array.isArray(report && report.tools) ? report.tools.length : 0;
-    announce("Sandbox test finished with " + count + " discovered tools.");
+    announce("Connection test finished with " + count + " discovered tools.");
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     state.mcpValidationErrorById = {
       ...state.mcpValidationErrorById,
-      [id]: err && err.message ? err.message : "Sandbox test failed.",
+      [id]: err?.serverError || err?.message || "Connection test failed.",
     };
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpValidatingId = "";
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -11252,12 +11336,15 @@ async function handleValidateCustomMcpServer(id) {
 
 async function handleDeleteCustomMcpServer(id) {
   if (!id || state.needsSignIn) return;
+  const session = currentSessionRevision();
   state.mcpDeletingId = id;
   state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
   state.mcpNotice = "";
   renderCurrentRoute();
   try {
-    await deleteCustomMcpServer(id);
+    await deleteCustomMcpServer(id, serverRevision(id));
+    if (session !== currentSessionRevision()) return;
+    if (state.mcpForm.revision && state.mcpForm.id === id) state.mcpForm = state.mcpForm.previous;
     state.mcpServers = (state.mcpServers || []).filter((s) => s && s.id !== id);
     if (state.mcpConfirmValidateId === id) state.mcpConfirmValidateId = "";
     const nextVal = { ...state.mcpValidationById };
@@ -11266,12 +11353,13 @@ async function handleDeleteCustomMcpServer(id) {
     state.mcpNotice = "Removed \"" + id + "\".";
     announce(state.mcpNotice);
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (session !== currentSessionRevision() || err?.unauthorized) return;
     state.mcpActionErrorById = {
       ...state.mcpActionErrorById,
-      [id]: err && err.message ? err.message : "Could not remove server.",
+      [id]: err?.serverError || err?.message || "Could not remove server.",
     };
   } finally {
+    if (session !== currentSessionRevision()) return;
     state.mcpDeletingId = "";
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -12289,7 +12377,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
   // project path belongs in the Models link. Preserve it across its tabs.
   if (state.needsSignIn || state.route.name !== "models") state.modelsReturn = null;
   else if (previous.name === "chat") state.modelsReturn = { text: "Back to Chat", href: "#/" };
-  else if (previous.name === "connections") state.modelsReturn = { text: "Back to Connections", href: "#/connections" };
+  else if (previous.name === "connections") state.modelsReturn = { text: "Back to Tools", href: "#/connections" };
   else if (previous.name === "work") {
     const { project, session, launch } = previous.params;
     const suffix = session ? "/s/" + encodeURIComponent(session) : project ? "/p/" + encodeURIComponent(project) : "";
@@ -12883,6 +12971,7 @@ function performSignOut({ expired = false } = {}) {
   state.pluginCatalogueRequest = null;
   state.pluginsLoading = false;
   state.pluginsData = null;
+  Object.assign(state, emptyMcpSettings());
   state.kitsData = null;
   state.pluginsSearch = "";
   state.transferredPlugins = null;

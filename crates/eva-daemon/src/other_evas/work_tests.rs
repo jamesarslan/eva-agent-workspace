@@ -4,6 +4,8 @@ use eva_machines::other_eva::work::Work;
 
 mod before;
 pub(super) mod kit;
+#[cfg(windows)]
+mod windows;
 
 #[tokio::test]
 async fn work_is_written_down_there_and_comes_only_through_the_command() {
@@ -18,6 +20,19 @@ async fn work_is_written_down_there_and_comes_only_through_the_command() {
     let read = json!({"do": "session_read", "id": "ws_1", "after": 0, "wait": 0});
     assert_eq!(socket.call("POST", "/api/local/other-eva", read).await.1, json!({"no": "gone"}));
     assert_eq!(socket.audit().matches("other_eva_work").count(), 1, "a question changes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_false_or_malformed_free_work_flag_never_enables_free_work() {
+    let there = kit::there(vec![]);
+    let ask = |flag| answer::received(there.st.clone(),
+        json!({"do":"run_ask", "command":"mkdir demo", "freely":flag, "whole":true}), true);
+    assert_eq!(ask(json!(true)).await["no"], "asks_first");
+    free::tests::allow_others(&there.st.db, eva_approvals::Boxes { in_my_name:false, deletes:false });
+    for flag in [json!(false), json!("yes"), json!(null)] {
+        assert_eq!(ask(flag).await["answer"]["state"], "asks");
+    }
+    assert_eq!(ask(json!(true)).await["answer"]["state"], "free");
 }
 
 #[test]

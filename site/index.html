@@ -17,17 +17,17 @@
   <link rel="sitemap" type="application/xml" href="sitemap.xml">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Eva">
-  <meta property="og:title" content="Eva · Let your tests decide when it’s fixed">
-  <meta property="og:description" content="Three tests passed. A separate check caught a one-cent bug. Watch Eva fix it with a local model.">
+  <meta property="og:title" content="Eva 0.32.0 · Choose access for one session">
+  <meta property="og:description" content="Ask Eva to inspect a project without edits, then start a separate session for the fix. Your test decides whether it worked.">
   <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/">
   <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="A terminal: the project’s tests pass, the check fails with exit code 1, Eva goes on, and the check passes on the second run.">
+  <meta property="og:image:alt" content="Eva 0.32.0 public beta: Choose access for one session. In Work, access is set to Smart and Allow everything for this session is unchecked.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Eva · Let your tests decide when it’s fixed">
-  <meta name="twitter:description" content="Watch a local model fix the one-cent bug that three tests missed.">
-  <meta name="twitter:image:alt" content="The project tests pass, an independent check fails, and Eva fixes the rounding on the next attempt.">
+  <meta name="twitter:title" content="Eva 0.32.0 · Choose access for one session">
+  <meta name="twitter:description" content="Start with a read-only review. Give the next session permission to fix the bug, then check it with your own test.">
+  <meta name="twitter:image:alt" content="Eva 0.32.0 public beta: Choose access for one session. In Work, access is set to Smart and Allow everything for this session is unchecked.">
   <meta name="twitter:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
   <link rel="icon" type="image/svg+xml" href="assets/eva-app-dark.svg">
   <link rel="apple-touch-icon" href="assets/eva-180.png">
@@ -37,12 +37,12 @@
 </head>
 <body class="home" itemscope itemtype="https://schema.org/SoftwareApplication">
   <meta itemprop="name" content="Eva">
-  <meta itemprop="softwareVersion" content="0.31.0">
+  <meta itemprop="softwareVersion" content="0.32.0">
   <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
   <meta itemprop="applicationCategory" content="DeveloperApplication">
   <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
-  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/LICENSE">
-  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0">
+  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/LICENSE">
+  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.32.0">
   <a class="skip" href="#main">Skip to content</a>
   <header class="wrap nav">
     <a class="brand" href="#top"><img width="36" height="36" alt="" src="assets/eva-app-dark.svg">Eva</a>
@@ -60,16 +60,16 @@
   <main id="main">
     <section class="wrap intro" aria-labelledby="headline">
       <div class="pitch">
-        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.31.0 · MIT</div>
+        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.32.0 · MIT</div>
         <h1 id="headline">Let your tests decide <em>when it’s fixed.</em></h1>
         <p itemprop="description">Eva is an open-source coding agent for your terminal and browser. Give Eva a bug and a check to run. If it fails, Eva reads the error and tries again. Use a local model, an API key or a ChatGPT plan.</p>
         <div class="buttons">
           <a class="button solid" id="get" href="#install"><span>Get Eva</span> <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
           <a class="more" href="#install" id="other" hidden>Other systems</a>
-          <a class="more" href="#new">New in 0.31.0 →</a>
+          <a class="more" href="#new">New in 0.32.0 →</a>
         </div>
         <pre class="copyable"><code>eva run --check "npm test" "Fix the bug that makes the test fail. Leave the test unchanged."</code></pre>
-        <p class="meta">macOS, Linux and Windows · No Eva account needed.<br>Eva runs with your permissions and has no sandbox. <a href="#before">Read the safety notes</a>.</p>
+        <p class="meta">macOS, Linux and Windows · No Eva account needed.<br>Eva runs as you. Sandboxing is optional. <a href="#before">Read the safety notes</a>.</p>
       </div>
       <div class="stage">
         <figure id="film" class="film" itemprop="video" itemscope itemtype="https://schema.org/VideoObject">
@@ -108,17 +108,16 @@
     <section class="band" id="new" aria-labelledby="new-title">
       <div class="wrap split">
         <div>
-          <div class="eyebrow"><i aria-hidden="true"></i>New in 0.31.0</div>
-          <h2 id="new-title">Choose what your bot remembers.</h2>
-          <p>Want future answers to include a test you can run? Open the menu on your message and choose <strong>Remember this message</strong>. Edit the note before saving. It can apply across that bot’s chats and projects.</p>
-          <a class="more" href="docs/web/#review-a-bots-memory">Review or remove a note →</a>
+          <div class="eyebrow"><i aria-hidden="true"></i>New in 0.32.0</div>
+          <h2 id="new-title">Choose access for one session.</h2>
+          <p>“Where does the shop round the discount?” Choose <strong>Read only</strong> with Eva Native project tools. Eva can look through the code without editing files or running commands.</p>
+          <p>Ready for a fix? Start another Work session. Leave <strong>Save as project defaults</strong> off to try new settings. You can turn off <strong>Allow everything</strong> at any time. It can’t become a project default.</p>
+          <a class="more" href="docs/work/#starting-a-session">Choose access in Work or the terminal →</a>
         </div>
-        <div>
-          <h2>Follow a job back to Chat.</h2>
-          <p>Open a job from its conversation to check progress. When Eva can match the job to a single chat, <strong>Back to chat</strong> takes you straight to the original request.</p>
-          <p>If Eva Native can’t read a file, attach it or choose a folder beside the answer.</p>
-          <a class="more" href="docs/web/#runs">See how to follow a job →</a>
-        </div>
+        <figure>
+          <a href="assets/screens/work-start.png"><img src="assets/screens/work-start.png" width="1280" height="800" loading="lazy" alt="The Work launcher shows Smart access. Allow everything for this session and Save as project defaults are both unchecked."></a>
+          <figcaption>One task in a sample project. Open the full screenshot to see the settings.</figcaption>
+        </figure>
       </div>
     </section>
 
@@ -143,7 +142,7 @@
         <div>
           <h2>One GPU, 56 tasks, two tries each.</h2>
           <p>Eva and Goose ran the same public tasks with the same 30B model on one RTX 5090. The people working on Eva had not read the tasks beforehand.</p>
-          <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.31.0 itself has not run these tasks yet.</p>
+          <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.32.0 itself has not run these tasks yet.</p>
           <a class="more" href="docs/results/">Every task, and how it was measured ↗</a>
         </div>
         <dl class="panel rows numbers">
@@ -158,15 +157,15 @@
       <div class="wrap split">
         <div>
           <h2>Your model, your key or your plan.</h2>
-          <p>With a model of your own, your words and files go to no model service. Web search still sends its search words out; <code>--no-web</code> turns it off.</p>
+          <p>Run a model on your computer or choose a provider. Check the account before switching: a plan and an API key can have different costs. Web search sends queries out even with a local model. <code>--no-web</code> turns it off.</p>
           <p><code>eva run</code> takes the model that you chose last in this folder, and says which one it is.</p>
           <a class="more" href="guide/#model">Connect a model →</a>
         </div>
         <dl class="panel rows">
           <div><dt>Your own server</dt><dd>llama.cpp, vLLM, LM Studio, Ollama. She finds it by herself</dd></div>
           <div><dt>An API key</dt><dd>The service charges you</dd></div>
-          <div><dt>A ChatGPT plan</dt><dd>Through the Codex program</dd></div>
-          <div><dt>A Claude plan</dt><dd>Claude Code does the work, Eva starts it and shows its steps</dd></div>
+          <div><dt>A ChatGPT plan</dt><dd>Sign in with ChatGPT in Eva or use Codex</dd></div>
+          <div><dt>Claude or Grok</dt><dd>Use the provider’s own program: <a href="docs/agent-sign-ins/">Claude Code or Grok Build</a></dd></div>
           <div><dt>None of these</dt><dd>Eva can download a model, from 2.7 GB. How well a small one repairs bugs was not measured</dd></div>
         </dl>
       </div>
@@ -183,7 +182,9 @@
         <div><dt><a href="docs/other-computers/#choose-a-model-on-another-computer">Switch computers</a></dt><dd>Pick a model and account on the machine doing the work</dd></div>
         <div><dt><a href="docs/why-she-asks/#let-eva-repeat-a-read">Review access</a></dt><dd>Let Eva repeat specific reads in one chat</dd></div>
         <div><dt><a href="docs/web/#find-archive-and-delete-chats">Find a chat</a></dt><dd>Copy its link or search by ID</dd></div>
-        <div><dt><a href="docs/messaging/">Message an agent</a></dt><dd>Set up Telegram or WhatsApp Business</dd></div>
+        <div><dt><a href="docs/web/#project-assistants-and-dream-mode">Try Dream mode</a></dt><dd>Let a bot review preferences while idle. See the source and undo a change.</dd></div>
+        <div><dt><a href="docs/batteries/#make-a-chart-picture-or-pdf">Make a chart or PDF</a></dt><dd>Render a schedule or chart locally from your conversation.</dd></div>
+        <div><dt><a href="docs/messaging/#use-a-linked-whatsapp-device">Link WhatsApp</a></dt><dd>Use a dedicated number and a local bridge on Unix. Each approved sender gets a separate chat.</dd></div>
       </dl>
     </section>
 
@@ -216,7 +217,7 @@
             <a lang="sv" hreflang="sv" href="assets/choose-a-machine-sv.mp4">Se filmen på svenska</a>
             <a lang="sv" hreflang="sv" href="assets/choose-a-machine-sv.txt">Steg för steg</a>
           </div>
-          <p class="machine-note"><a href="assets/computers.png">See connected computers</a>. Use Eva and SSH to chat on Windows, macOS or Linux. Starting a remote Work session or running a remote command requires macOS or Linux on that computer.</p>
+          <p class="machine-note"><a href="assets/computers.png">See connected computers</a>. Start Work over SSH on macOS, Linux or <a href="docs/other-computers/#windows">Windows</a>. For a PowerShell command, both computers check what will run.</p>
         </div>
         <figure class="phone" id="phone"><a href="assets/phone.png"><img src="assets/phone.png" width="780" height="1688" loading="lazy" alt="Eva’s page at the size of a phone. She wants to run git push in demo-shop and says: Pushing to a remote repository needs your approval. Below are the buttons Allow once, Allow everything for this session and Deny."></a><figcaption>In the phone’s browser: read along, answer her question, stop her.</figcaption></figure>
       </div>
@@ -255,15 +256,15 @@
       </div>
       <div class="panel">
         <div class="platforms">
-          <a data-system="windows" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-windows-x86_64-setup.exe">Windows <span>x64</span></a>
-          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-macos-aarch64.dmg">Mac <span>Apple silicon</span></a>
-          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-macos-x86_64.dmg">Mac <span>Intel</span></a>
-          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva_0.31.0_amd64.deb">Debian, Ubuntu <span>x86_64</span></a>
-          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-1.x86_64.rpm">Fedora <span>x86_64</span></a>
+          <a data-system="windows" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/Eva-0.32.0-windows-x86_64-setup.exe">Windows <span>x64</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/Eva-0.32.0-macos-aarch64.dmg">Mac <span>Apple silicon</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/Eva-0.32.0-macos-x86_64.dmg">Mac <span>Intel</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva_0.31.0_amd64.deb">Debian, Ubuntu <span>x86_64</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-1.x86_64.rpm">Fedora <span>x86_64</span></a>
           <a href="guide/#install">Other ways <span>ARM64, archive, Docker, source</span></a>
         </div>
         <p><a href="docs/hosting/#native-installers--packages">Homebrew, Scoop and WinGet files →</a></p>
-        <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS">Checksums ↗</a></div>
+        <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.32.0">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS">Checksums ↗</a></div>
       </div>
     </section>
 
@@ -284,7 +285,7 @@
       </div>
       <div class="questions">
         <details id="safety" open><summary>What may she do on my computer?</summary>
-          <p>She works as you, without a sandbox. In a project she edits files and runs tests without asking, and asks before steps that look risky (without a measured judge, a new install asks before other commands too). Her rules miss things: on 25 December 2026 with the current rules, 60 of 254 known dangerous steps and 7 of 40 unseen ones ran without a question by the rules alone. <code>eva level safe</code> makes her ask before every change and command.</p>
+          <p>Eva runs as you. In Smart mode she can edit files and run tests without asking. Access rules are not a sandbox. In a test on 25 December 2026, the rules alone missed 60 of 254 known dangerous steps and 7 of 40 unseen ones. Review the <a href="docs/safety/">safety settings</a> before working on an unfamiliar project.</p>
           <p>When a program that her agents started wants to change her settings or answer her questions, she refuses. There are <a href="docs/safety/#only-a-person-changes-eva">known ways around it</a>. She never updates herself, and Esc stops her. <a href="docs/maintenance/#windows-installer-and-linux-packages">How to remove her</a></p></details>
         <details id="limits"><summary>What do the test and /undo not cover?</summary>
           <p>Your test decides only what it tests. The model can change tests inside the project, so keep an important one outside. The test runs without a question and with your permissions, also when it runs files that the model wrote. Without <code>--check</code>, “done” is the model’s word.</p>
@@ -292,11 +293,11 @@
         <details id="privacy"><summary>What leaves my computer?</summary>
           <p>With a hosted model, your words and the files she reads. Web search is on and sends its words to DuckDuckGo, Parallel, Keenable or Exa: <a href="docs/web-reading/#web-search">use your own, or turn it off</a>. With an OpenRouter account or Google Vertex AI via the Google Cloud sign-in (not an API key of Google), a small second model there also sees your words and a command before some steps, unless your own model does the work. <a href="docs/privacy-and-security/">Everything else</a></p></details>
         <details id="not-for-you"><summary>When is Eva not for me?</summary>
-          <p>You have no key, and your computer is too small for a model of its own. You need signed programs, or a sandbox around the agent.</p></details>
+          <p>You need signed downloads or a guaranteed sandbox on every platform, or you have neither a local model nor access to a model provider.</p></details>
         <details id="licence"><summary>What does the licence say?</summary>
-          <p>Eva is open source under the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/LICENSE">MIT license</a>. You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.</p></details>
+          <p>Eva is open source under the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/LICENSE">MIT license</a>. You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.</p></details>
         <details id="inside-eva"><summary>What does she look like in the browser?</summary>
-          <p>Nine pages, with sample data. Each opens as a picture. The pictures are older than 0.27.</p>
+          <p>Nine screenshots with sample data. Start shows the 0.32.0 launcher. The other screens come from earlier versions.</p>
           <ul>
           <li><a href="assets/screens/agents-dark.png">Agents</a> Give each agent its own instructions, skills and project. Choose when it can act.</li>
           <li><a href="assets/screens/market-dark.png">Market</a> Read a skill, check the source and choose which agents can use it.</li>

@@ -38,6 +38,7 @@ use crate::settings_cmd::{load_settings, SettingsOverrides};
 use crate::eva_data_dir;
 
 mod add;
+pub(crate) mod visuals;
 pub(crate) use add::opened;
 #[cfg(feature = "full")]
 mod one_run;
@@ -78,6 +79,12 @@ pub(crate) enum McpAction {
     FirecrawlLocal,
     /// Give Eva's tools and connected plugins to another program over MCP (stdio).
     Serve(McpServeArgs),
+    /// Serve local PNG and PDF creation, with optional AI images.
+    Visuals {
+        /// Offer AI images if the owner enabled an image provider for MCP.
+        #[arg(long)]
+        images: bool,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -94,6 +101,11 @@ pub(crate) struct McpServeArgs {
     /// Serve only the tools explicitly shared with OMP Chat for one exact plugin account ID.
     #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace"])]
     pub(crate) plugins_only: Option<String>,
+
+    #[cfg(feature = "full")]
+    /// Recheck automatic OMP sharing for this trusted launch folder on each call.
+    #[arg(long, requires = "plugins_only", value_name = "FOLDER")]
+    pub(crate) omp_folder: Option<PathBuf>,
 
     #[cfg(feature = "full")]
     /// Serve only the tools explicitly shared with native Pi Chat for one exact account ID.
@@ -177,7 +189,16 @@ impl PluginFilter {
     }
 }
 
+#[derive(PartialEq)]
+enum Connection {
+    Account(Option<String>),
+    Custom(Box<CustomMcpServer>),
+}
+
+const CHANGED: &str = "The connection changed. Load its tools again.";
+
 struct LoadedFederated {
+    connection: Connection,
     label: String,
     client: Arc<McpClient>,
     defs: BTreeMap<String, McpToolDef>,
@@ -224,6 +245,7 @@ impl EvaMcpServer {
 
     fn tool_defs(&self) -> Vec<McpToolDef> {
         let mut tools = vec![
+            eva_mcp::visuals::definition(),
             #[cfg(feature = "full")]
             planner::definition(),
             #[cfg(feature = "full")]
@@ -585,6 +607,9 @@ impl EvaMcpServer {
             ),
         ];
 
+        if !self.read_only && eva_images::enabled(&self.data_dir, eva_images::Audience::Mcp) {
+            tools.push(eva_mcp::visuals::image_definition());
+        }
         if self.read_only {
             tools.retain(|t| t.is_reads_only_hint());
         }
@@ -852,6 +877,22 @@ impl EvaMcpServer {
         }
     }
 
+    // A name can be reused after a disconnect. Never reuse the previous process
+    // or send a pending call to a different account behind the same name.
+    fn cached_tools(&self, key: &str, connection: &Connection, label: &str, app: Option<&App>) -> Result<Option<Value>, String> {
+        let mut guard = self.federated.lock().map_err(|_| "Plugin state lock poisoned.".to_string())?;
+        let Some(existing) = guard.get(key) else { return Ok(None) };
+        if &existing.connection == connection {
+            return Ok(Some(format_federated_tools(label, app, &existing.defs)));
+        }
+        let old = guard.remove(key);
+        drop(guard);
+        if let Some(old) = old {
+            let _ = old.client.shutdown();
+        }
+        Err(CHANGED.to_string())
+    }
+
     fn resolve_and_load_federated(&self, query: &str) -> Result<(String, Value), String> {
         let needle = query.trim();
         if needle.is_empty() {
@@ -867,15 +908,13 @@ impl EvaMcpServer {
 
         if let Some(acc) = matched_account {
             let key = format!("plugin:{}", acc.id);
-            {
-                let guard = self
-                    .federated
-                    .lock()
-                    .map_err(|_| "Plugin state lock poisoned.".to_string())?;
-                if let Some(existing) = guard.get(&key) {
-                    let app = store.app(&acc.id).map_err(|e| e.to_string())?;
-                    return Ok((key, format_federated_tools(&acc.name, Some(&app), &existing.defs)));
-                }
+            let app = store.app(&acc.id).map_err(|e| e.to_string())?;
+            if !app.account.open_to_programs() || app.account.native_revision != acc.native_revision {
+                return Err(CHANGED.to_string());
+            }
+            let connection = Connection::Account(acc.native_revision);
+            if let Some(tools) = self.cached_tools(&key, &connection, &acc.name, Some(&app))? {
+                return Ok((key, tools));
             }
 
             let config = store
@@ -901,6 +940,10 @@ impl EvaMcpServer {
                 let _ = client.shutdown();
                 e.to_string()
             })?;
+            if !app.account.open_to_programs() || connection != Connection::Account(app.account.native_revision.clone()) {
+                let _ = client.shutdown();
+                return Err(CHANGED.to_string());
+            }
             let defs = defs_vec.into_iter().map(|def| (def.name.clone(), def)).collect();
             let payload = format_federated_tools(&acc.name, Some(&app), &defs);
             let mut guard = self
@@ -910,6 +953,7 @@ impl EvaMcpServer {
             guard.insert(
                 key.clone(),
                 LoadedFederated {
+                    connection,
                     label: acc.name,
                     client,
                     defs,
@@ -934,14 +978,9 @@ impl EvaMcpServer {
         };
 
         let key = format!("custom:{}", srv.id);
-        {
-            let guard = self
-                .federated
-                .lock()
-                .map_err(|_| "Plugin state lock poisoned.".to_string())?;
-            if let Some(existing) = guard.get(&key) {
-                return Ok((key, format_federated_tools(&srv.id, None, &existing.defs)));
-            }
+        let connection = Connection::Custom(Box::new(srv.clone()));
+        if let Some(tools) = self.cached_tools(&key, &connection, &srv.id, None)? {
+            return Ok((key, tools));
         }
 
         let config = custom_server_to_plugin_config(&srv)?;
@@ -970,6 +1009,7 @@ impl EvaMcpServer {
         guard.insert(
             key.clone(),
             LoadedFederated {
+                connection,
                 label: srv.id,
                 client,
                 defs,
@@ -998,13 +1038,21 @@ impl EvaMcpServer {
 
     /// Why this call may not run. What the person chose is read again for every call. A server from
     /// the older list of own MCP servers has no such choice.
-    fn refuses(&self, key: &str, label: &str, def: &McpToolDef, arguments: &Value) -> Option<String> {
+    fn refuses(&self, key: &str, loaded: &LoadedFederated, def: &McpToolDef, arguments: &Value) -> Option<String> {
+        let label = &loaded.label;
         let app = match key.strip_prefix("plugin:") {
             Some(id) => match PluginStore::open_default(&self.data_dir).and_then(|store| store.app(id)) {
-                Ok(app) => Some(app),
+                Ok(app) if loaded.connection == Connection::Account(app.account.native_revision.clone()) => Some(app),
+                Ok(_) => return Some(CHANGED.into()),
                 Err(err) => return Some(err.to_string()),
             },
-            None => None,
+            None => {
+                let Connection::Custom(saved) = &loaded.connection else { return Some(CHANGED.into()) };
+                if !CustomMcpStore::new(&self.data_dir).list().is_ok_and(|servers| servers.contains(saved)) {
+                    return Some(CHANGED.into());
+                }
+                None
+            }
         };
         if self.read_only && !surely_reads(service_of(app.as_ref()), def) {
             return Some(format!("Refused in read-only mode: '{}' of plugin '{label}' may do more than read.", def.name));
@@ -1057,7 +1105,7 @@ impl EvaMcpServer {
                     loaded.label
                 ));
             };
-            if let Some(reason) = self.refuses(&key, &loaded.label, def, &tool_args) {
+            if let Some(reason) = self.refuses(&key, loaded, def, &tool_args) {
                 return ServerToolResult::error_text(reason);
             }
             (Arc::clone(&loaded.client), loaded.label.clone())
@@ -1096,7 +1144,7 @@ impl McpServerHandler for EvaMcpServer {
             ""
         };
         Some(format!(
-            "Eva workspace batteries and lazy federated plugins. Use eva_plugins_list, eva_plugin_load, and eva_plugin_call to invoke connected plugins while keeping credentials inside Eva.{mode}"
+            "Use eva_create_visual for charts, pictures and PDFs. Use eva_plugins_list to discover shared connections even outside this folder, then eva_plugin_load and eva_plugin_call. Credentials stay in Eva.{mode}"
         ))
     }
 
@@ -1408,6 +1456,8 @@ impl EvaMcpServer {
                 });
                 Ok(self.call_daemon("POST", "/api/spaces", Some(&body)))
             }
+            eva_images::NAME if !self.read_only => Ok(eva_mcp::visuals::image_reply(&self.data_dir, &args)),
+            eva_mcp::visuals::NAME => Ok(eva_mcp::visuals::reply(&args)),
             "eva_web_read" => Ok(self.run_web_tool(false, args)),
             "eva_web_search" => Ok(self.run_web_tool(true, args)),
             "eva_skills_list" => Ok(self.handle_skills_list(&args)),
@@ -1434,6 +1484,7 @@ pub(crate) fn run_mcp(action: McpAction, json: bool) -> io::Result<ExitCode> {
         McpAction::Add(args) => add::run(args, json),
         McpAction::Remove { name } => add::remove(&name, json),
         McpAction::Serve(args) => run_mcp_serve(args),
+        McpAction::Visuals { images } => visuals::serve(images),
         #[cfg(feature = "full")]
         McpAction::Browser => crate::browser_mcp::serve(),
         McpAction::Inbox { provider } => crate::vendor_mcp::inbox(&provider),
@@ -1674,6 +1725,30 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn image_calls_require_a_current_mcp_grant_and_a_writable_server() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().to_path_buf();
+        let server = EvaMcpServer::new(dir.clone(), dir.clone(), &[], false);
+        let read_only = EvaMcpServer::new(dir.clone(), dir.clone(), &[], true);
+        let listed = |s: &EvaMcpServer| eva_mcp::block_on(s.list_tools()).unwrap()
+            .into_iter().any(|t| t.name == eva_images::NAME);
+        assert!(!listed(&server));
+        let grant = eva_images::Choice {
+            model: eva_images::Model::Automatic, mcp: true, ..Default::default()
+        };
+        let mut saved = eva_images::save(&dir, grant, None, None).unwrap();
+        assert!(listed(&server));
+        assert!(!listed(&read_only));
+        let args = json!({"prompt":"A pear"});
+        assert!(read_only.dispatch_tool(eva_images::NAME, args.clone()).is_err());
+        saved.mcp = false;
+        eva_images::save(&dir, saved, None, None).unwrap();
+        assert!(!listed(&server));
+        assert!(server.dispatch_tool(eva_images::NAME, args).unwrap().is_error);
+        assert!(!dir.join("image-usage").exists());
+    }
+
+    #[test]
     fn stdio_initialize_and_tools_list_roundtrip() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1747,6 +1822,7 @@ mod tests {
                 "missing tool '{expected}' in {names:?}"
             );
         }
+        assert!(names.contains(&eva_mcp::visuals::NAME));
 
         let skills_resp: Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(skills_resp["result"]["isError"], false);

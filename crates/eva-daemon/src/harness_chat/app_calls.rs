@@ -193,7 +193,15 @@ impl PluginSession {
         };
         let mut answer = app.decide(def, arguments, folder, &Caller { who, only_reads: self.lane_read_only.load(Ordering::Relaxed) });
         if account.consent.playwright {
-            playwright::navigation(&mut answer, def, arguments, &app, who, &eva_webtools::SystemResolver);
+            // Only the bundled browser gets Work's live mode. Other app
+            // tools still go through the ordinary per-call Work decision.
+            let who = match (&self.asks, &self.work_browser) {
+                (Asks::Work { agent, .. }, Some(browser)) =>
+                    Who::Agent { id: agent, chat: None, mode: (browser.mode)() },
+                _ => who,
+            };
+            playwright::navigation(&mut answer, def, arguments, &app, who, &eva_webtools::SystemResolver,
+                |raw| self.work_browser.as_ref().is_some_and(|browser| browser.owns(raw, folder)));
         }
         if answer.says == Says::Off { Err(self.refused(account, &answer)) } else { Ok(answer) }
     }

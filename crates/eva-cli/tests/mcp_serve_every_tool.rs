@@ -203,6 +203,31 @@ impl Place {
 }
 
 #[test]
+fn replacing_a_connection_never_calls_the_old_process() {
+    let place = Place::new("");
+    let store = eva_mcp::CustomMcpStore::new(&place.data);
+    let install = |name: &str| {
+        let plugin = place.root.join(name);
+        script(&plugin, &PLUGIN.replace("front door, back door", name));
+        let mut server = eva_mcp::CustomMcpServer::new_stdio("doors", "Doors", plugin.display().to_string(), Vec::new(), Vec::new());
+        (server.enabled, server.approved_command) = (true, true);
+        store.add(server).unwrap();
+    };
+    install("first");
+    let mut client = place.connected();
+    let args = json!({"account":"doors","tool":"list_doors","arguments":{}});
+    assert_eq!(client.call("eva_plugin_call", &args), (true, "first".into()));
+    store.set_enabled("doors", false).unwrap();
+    assert!(!client.call("eva_plugin_call", &args).0);
+    store.remove("doors").unwrap();
+    install("second");
+    let (ok, reason) = client.call("eva_plugin_call", &args);
+    assert!(!ok && reason.contains("changed"), "{reason}");
+    assert!(client.call("eva_plugin_load", &json!({"account":"doors"})).0);
+    assert_eq!(client.call("eva_plugin_call", &args), (true, "second".into()));
+}
+
+#[test]
 fn every_tool_for_connected_programs_works_with_a_real_eva() {
     let place = Place::new("");
     let web = small_web();
@@ -220,6 +245,7 @@ fn every_tool_for_connected_programs_works_with_a_real_eva() {
     // The arguments of each tool, and a part of what it says then. The later ones look at what the
     // earlier ones did.
     let calls = [
+        ("eva_create_visual", json!({"kind":"chart","title":"Doors","labels":["Blue"],"values":[2]}), "chart.png"),
         ("eva_work_plan", json!({"title": "Doors", "jobs": [{"task": "Paint the door", "purpose": "Colour"}]}), "Paint the door"),
         ("eva_projects_list", json!({}), "projects"),
         ("eva_runs_list", json!({"scope": "active", "limit": 100}), WAITING),

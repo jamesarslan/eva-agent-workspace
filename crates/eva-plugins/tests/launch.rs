@@ -257,6 +257,42 @@ fn omp_launch_entries_run_evas_server_for_shared_accounts_without_a_key() {
 }
 
 #[test]
+fn omp_finds_shared_computer_and_project_tools_and_honors_revocation() {
+    let ctx = HarnessCtx::new();
+    let token = work_token();
+    let (project, _) = ctx.account("gitlab", "Project", &token, &[Harness::Omp], true);
+    let (global, _) = ctx.account("github", "Shared", &hub_token(), &[], true);
+    let other = ctx.data.canonicalize().unwrap();
+    let launch = |folder: &Path| ctx.store.omp_folder_entries(folder, Path::new("/home/user/bin/eva")).unwrap();
+    assert!(launch(&ctx.work).is_empty());
+    ctx.store.set_read_only(&project.id, true).unwrap();
+    for account in [&project, &global] {
+        ctx.store.set_allowed_tools(&account.id, &["list_issues"]).unwrap();
+        ctx.store.set_program(&account.id, eva_plugins::Program::Omp, true).unwrap();
+    }
+    assert_eq!(launch(&ctx.work).len(), 1);
+    assert!(ctx.store.set_omp_all_folders(&project.id, true).is_err());
+    ctx.store.set_omp_all_folders(&global.id, true).unwrap();
+    let entries = launch(&ctx.work);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries["gitlab"].args[4], format!("--omp-folder={}", ctx.work.display()));
+    assert!(entries["gitlab"].args.contains(&"--read-only".into()));
+    assert!(!serde_json::to_string(&entries).unwrap().contains(&token));
+    assert_eq!(launch(&other).keys().collect::<Vec<_>>(), ["github"]);
+    ctx.store.set_enabled(&project.id, Some(Harness::Omp), Some(&ctx.work), false, false).unwrap();
+    ctx.store.set_paused(&global.id, true).unwrap();
+    assert!(launch(&ctx.work).is_empty());
+    assert!(launch(&other).is_empty());
+    ctx.store.set_paused(&global.id, false).unwrap();
+    ctx.store.toggle_project(&global.id, &ctx.work, true).unwrap();
+    ctx.store.toggle_project(&global.id, &ctx.work, false).unwrap();
+    assert!(launch(&other).is_empty());
+    assert_eq!(ctx.store.omp_chat_accounts().unwrap().len(), 2);
+    ctx.store.set_only_for(&global.id, Some(eva_plugins::OnlyFor::Agents(vec!["demo".into()]))).unwrap();
+    assert!(ctx.store.omp_launch_entries(&[global.id], Path::new("/home/user/bin/eva")).is_err());
+}
+
+#[test]
 fn omp_session_carries_values_apart_from_its_entries() {
     let ctx = HarnessCtx::new();
     let wt = work_token();

@@ -78,6 +78,11 @@ impl Chat {
             .map_err(|_| NO_STORAGE)
     }
     fn context(&self, st: &AppState, l: &Link) -> Result<(DotProfile, Option<Project>)> {
+        if l.id.starts_with("linked-")
+            && (!self.project.is_empty() || self.agent != "eva" && !bots(st, l))
+        {
+            return Err("This chat is unavailable. Use /new for a personal chat.");
+        }
         if !self.thread.is_empty() {
             let t = st
                 .db
@@ -180,13 +185,27 @@ fn projects(db: &EvaDb, link: &Link) -> Result<Vec<Project>> {
         .filter(|p| link.project_ids.contains(&p.id) && available(p))
         .collect())
 }
-fn agents(st: &AppState) -> Result<Vec<DotProfile>> {
+fn bots(st: &AppState, l: &Link) -> bool {
+    if !l.id.starts_with("linked-") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        st.db.whatsapp.can_choose_bots(l)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = st;
+        false
+    }
+}
+fn agents(st: &AppState, link: &Link) -> Result<Vec<DotProfile>> {
     Ok(st
         .db
         .list_dots()
         .map_err(|_| NO_STORAGE)?
         .into_iter()
-        .filter(|a| enabled(&st.cfg, a))
+        .filter(|a| enabled(&st.cfg, a) && (a.id == "eva" || bots(st, link)))
         .collect())
 }
 fn parse<'a>(input: &'a str, link: &Link) -> (&'a str, &'a str) {
@@ -221,6 +240,22 @@ enum Action {
 }
 fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action> {
     let (cmd, arg) = parse(text, link);
+    if link.id.starts_with("linked-")
+        && matches!(
+            cmd,
+            "/project" | "/projects" | "/workspaces" | "/workspace" | "/watch"
+        )
+    {
+        return Err("Your personal chats have no workspace access.".into());
+    }
+    if link.id.starts_with("linked-") && matches!(cmd, "/start" | "/help") {
+        let more = if bots(st, link) {
+            " Use /agents to choose an assistant."
+        } else {
+            ""
+        };
+        return Ok(Action::Answer(format!("Ask me a question or send a photo with an optional caption. I can reply here with a chart, picture or PDF. /remember followed by a note saves it for this number. Use /memory to review or /forget 1 to remove a note.\n/new, /chats, /switch 1, /where, /stop.{more}\nPhotos and chat messages go to the model. The dashboard owner can see conversations. Use /pdfs if sending is enabled.")));
+    }
     let answer = |text: String| Ok(Action::Answer(text));
     let mut chat = Chat::current(&st.db, &link.id)?.unwrap_or_else(|| Chat {
         number: 0,
@@ -267,8 +302,13 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
         }
         "/where" | "/status" => {
             return answer(format!(
-                "{}\nPlan · {}",
+                "{}\n{} · {}",
                 chat.describe(st, link)?,
+                if link.id.starts_with("linked-") {
+                    "WhatsApp"
+                } else {
+                    "Plan"
+                },
                 if busy {
                     if link.existing {
                         "Answering. /chat /stop to interrupt."
@@ -283,7 +323,7 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
         "/agents" => {
             return answer(format!(
                 "Choose an assistant\n{}",
-                agents(st)?
+                agents(st, link)?
                     .iter()
                     .map(|a| format!("/agent {}  ·  {}", a.id, a.name))
                     .collect::<Vec<_>>()
@@ -348,7 +388,7 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
             chat = Chat::all(&st.db, &link.id, Some(n))?.pop().ok_or(why)?;
         }
         "/agent" => {
-            let list = agents(st)?;
+            let list = agents(st, link)?;
             let dot = exact(
                 list.iter()
                     .filter(|a| a.id.eq_ignore_ascii_case(arg) || a.name.eq_ignore_ascii_case(arg)),
@@ -426,6 +466,7 @@ pub(super) fn dispatch(
     session: &Arc<Session>,
     link: &Link,
     text: &str,
+    photo: Option<Photo>,
 ) -> Option<String> {
     if parse(text, link) == ("/stop", "") {
         return Some(
@@ -437,7 +478,18 @@ pub(super) fn dispatch(
             .into(),
         );
     }
-    let busy = session.lock().active.is_some();
+    let busy = {
+        // Closing a session waits for an already-started note update before
+        // retiring that number's notes. A late command cannot recreate them.
+        let live = session.lock();
+        if session.closed() {
+            return None;
+        }
+        if let Some(note) = phone_notes::command(&hub.st.db, link, text) {
+            return Some(note.unwrap_or_else(String::from));
+        }
+        live.active.is_some()
+    };
     let chat = match command(&hub.st, link, text, busy) {
         Ok(Action::Answer(output)) => return Some(output),
         Ok(Action::Progress(project)) => {
@@ -464,15 +516,20 @@ pub(super) fn dispatch(
     let hub = hub.clone();
     let link = link.clone();
     let question = text.to_string();
+    let phone = (link.kind == Kind::Whatsapp && link.id.starts_with("linked-")).then(|| {
+        let clients = hub.clients.clone();
+        let target = link.clone();
+        PhoneTurn::new(photo, &link.id, move || clients.authorized(&target))
+    });
     tokio::spawn(async move {
-        let out = ask(&hub.st, &chat, &link, question, cancel.clone()).await;
+        let out = ask(&hub.st, &chat, &link, question, cancel.clone(), phone).await;
         if !session.closed() {
-            let answer = if cancel.is_stopped() {
-                STOPPED.into()
+            if cancel.is_stopped() {
+                transport::reply(hub, session.clone(), link, STOPPED.into()).await;
             } else {
-                out.unwrap_or_else(|e| e.into())
-            };
-            transport::reply(hub, session.clone(), link, answer).await;
+                let (answer, attachment) = out.unwrap_or_else(|e| (e.into(), None));
+                transport::answer(hub, session.clone(), link, answer, attachment, Some(cancel)).await;
+            }
         }
         session.lock().active = None;
     });
@@ -509,7 +566,8 @@ async fn ask(
     link: &Link,
     input: String,
     cancel: eva_harness::Cancel,
-) -> Result<String> {
+    phone: Option<PhoneTurn>,
+) -> Result<(String, Option<visual::Attachment>)> {
     let (dot, _) = chat.context(st, link)?;
     let engine = match st.cfg.chat_engine_for(&dot.id) {
         ChatEngine::Classic => ChatEngine::Harness,
@@ -528,9 +586,11 @@ async fn ask(
             |r| r.get(0),
         )
         .map_err(|_| NO_STORAGE)?;
-    let route = crate::chat_route::channel(st, engine, &chat.project)
+    let mut route = crate::chat_route::channel(st, engine, &chat.project)
         .await
         .map_err(|_| NO_ROUTE)?;
+    let picture = phone.as_ref().is_some_and(|turn| turn.photo.is_some());
+    route.phone = phone.clone();
     let cfg = st.cfg.clone();
     let db = st.db.clone();
     let thread = chat.thread.clone();
@@ -568,6 +628,10 @@ async fn ask(
         let (m, _) = result.map_err(|e| {
             if e == crate::db::CHAT_CHANGED || e == crate::db::CHAT_BUSY {
                 CHANGED
+            } else if picture {
+                "This model could not analyze your photo. Try a smaller picture or ask the owner to check the selected vision model."
+            } else if e == "No model answered." || e == "No answer was produced." {
+                "I couldn’t finish that reply. Please try again here in a moment."
             } else {
                 NO_ROUTE
             }
@@ -576,7 +640,7 @@ async fn ask(
         if m.turn_outcome.as_deref() != Some("done") || m.content.trim().is_empty() {
             return Err("No answer was produced. Check the chat in Eva before trying again.");
         }
-        Ok(m.content)
+        Ok((m.content, phone.and_then(|turn| turn.take(m.id))))
     })
     .await
     .map_err(|_| NO_ROUTE)??;

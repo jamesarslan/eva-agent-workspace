@@ -314,6 +314,11 @@
     await wait(notion, "Notion CLI form");
     const ncheck = () => query("[data-check-notion-login]");
     const ninput = key => query("#plugin-form-notion-cli-f-" + key + "_id");
+    check(!ninput("workspace").required && !ninput("connection").required && ninput("page").required &&
+      !notion().querySelector('label[for$="workspace_id"] .plugin-req-mark') &&
+      notion().querySelector('label[for$="page_id"] .plugin-req-mark'), "default workspace check requires manual IDs");
+    notion().requestSubmit();
+    check(document.activeElement === ncheck() && notion().innerText.includes("before saving"), "saved an unbound workspace");
     check(!notionChecks.length && !notion().querySelector('[type="password"]') &&
       notion().querySelector(".native-access input:checked") && !notion().querySelector("input:checked:not(.native-access input)"), "Notion checked or shared without a request");
     ncheck().click();

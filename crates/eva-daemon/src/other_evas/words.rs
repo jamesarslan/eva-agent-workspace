@@ -56,9 +56,9 @@ pub(super) fn only_by_command(place: &str) -> String {
     format!("The Eva on {place} takes this from another computer only on macOS and Linux.")
 }
 
-/// Sessions and single commands need macOS or Linux there; chats work on Windows too.
+/// Older Windows versions and computers without a local Work channel.
 pub(super) fn not_on_windows(place: &str) -> String {
-    format!("Sessions and commands on {place} need macOS or Linux there. Choose Open its Eva in the menu of {place} and start the work there.")
+    format!("Windows on {place} has no local Work channel. Update both Eva and its command there, check that local access is on and restart Eva. You can also choose Open its Eva in the menu of {place}.")
 }
 
 pub(super) fn not_added(place: &str) -> String {

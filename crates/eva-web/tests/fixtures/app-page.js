@@ -23,9 +23,10 @@
   const rules = { reads: "allow", changes: "ask", danger: "ask" };
   const tools = [["list_items", "List items", "reads", ""], ["count_items", "Count items", "reads", "new"], ["create_item", "Create item", "changes", ""],
     ["add_comment", "Add comment", "changes", ""], ["delete_item", "Delete item", "danger", ""]];
-  const own = {}, programs = { claude: false, codex: false };
+  const own = {}, programs = { claude: false, codex: false, omp: false };
+  const sharing = {unrestricted:true, projects:0, omp_tools:0, direct:{}, omp_all_folders:false};
   const report = () => ({ account_id: id, label: account.label, service: "demo-shop", service_label: "Demo shop", on: true, listed: "2026-12-20T09:00:00Z",
-    looks_only: false, fixed: "",
+    looks_only: false, fixed: "", sharing,
     groups: [["reads", "Reads"], ["changes", "Changes"], ["danger", "Deletes, sends or pays"]].map(([key, label]) => {
       const rows = tools.filter(t => t[2] === key).map(([name, title, , fresh]) => ({ name, title, summary: "What " + title + " does.", own: own[name] || null,
         rule: own[name] || (fresh ? "ask" : rules[key]), follows: rules[key], note: name === "add_comment" ? "Others can see what it writes." : "", fresh, print: "p-" + name }));
@@ -48,7 +49,19 @@
     }
     if (part === "who" && method === "GET") return Response.json({ agents: agents.map(a => ({ ...a, can_use: true })), only_for: account.only_for });
     if (part === "who") { account.enabled_harnesses = ["eva"]; account.only_for = body.who === "everyone" ? null : body.who; return Response.json({ ok: true }); }
-    if (part === "program") { programs[body.program] = body.on; return Response.json(report()); }
+    if (part === "program") {
+      programs[body.program] = body.on;
+      if (body.program === "omp") {
+        sharing.omp_tools = body.on ? 2 : 0;
+        if (!body.on) sharing.omp_all_folders = false;
+      }
+      return Response.json(report());
+    }
+    if (part === "sharing") {
+      if (body.scope === "omp_folders") sharing.omp_all_folders = body.on;
+      else if (body.scope === "direct") sharing.direct[body.program] = body.on;
+      return Response.json(report());
+    }
     if (part === "switch") { account.paused = !body.on; return Response.json({ ok: true }); }
     if (part === "check") account.tested = { ok: true, at: "2026-12-20T10:00:00Z" };
     if (part === "check") return Response.json({ ok: true, app: report() });
@@ -145,6 +158,21 @@
     await wait(() => programs.codex, "one program on");
     check(last() === '["POST","program",{"program":"codex","on":true}]' && !programs.claude, "program: " + last());
     check(text(sheet()).includes("Eva cannot ask there"), "a program that starts the app itself needs a word");
+    const share = key => sheet().querySelector('[data-share="' + key + '"]');
+    await wait(() => !sheet().querySelector("[inert]"), "program saved");
+    check(share("omp-folders").disabled, "empty account can be auto-discovered");
+    share("chat-omp").click();
+    await wait(() => !share("omp-folders").disabled, "OMP Chat enabled");
+    check(!share("omp-folders").checked && !share("direct-omp").checked, "implicit project grant");
+    share("omp-folders").click();
+    await wait(() => sharing.omp_all_folders && !sheet().querySelector("[inert]"), "trusted folders enabled");
+    check(last() === '["POST","sharing",{"scope":"omp_folders","on":true}]', "wrong folder grant");
+    share("direct-claude").click();
+    await wait(() => sharing.direct.claude && !sheet().querySelector("[inert]"), "one direct program");
+    check(last() === '["POST","sharing",{"scope":"direct","program":"claude","on":true}]' && programs.codex, "stale engine update");
+    share("chat-omp").click();
+    await wait(() => !share("omp-folders").checked && share("omp-folders").disabled, "folder grant revoked");
+    check(share("direct-claude").checked && fits(), "program choice lost or overflowed");
     button("Done", sheet()).click();
     await wait(() => !sheet(), "close other programs");
     await pick("In the terminal");

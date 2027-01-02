@@ -9,15 +9,30 @@ const endpoint = id => "/api/agents/" + encodeURIComponent(id) + "/suggestions";
 export const listSuggestions = (id, message) => send(endpoint(id),{op:"list",...(message ? {message} : {})});
 export const discardSuggestions = (id, ids) => send(endpoint(id),{op:"dismiss",ids});
 export const isNote = draft => ["preference","fact","instructions"].includes(draft?.kind);
+export const suggestionAccessError = e => e?.status === 401
+  ? "Sign in to Eva again, then reopen Suggestions."
+  : e?.status === 403
+    ? "Sign in as the hub owner with Chat or Work access, or open Eva on the computer running it."
+    : "";
 
 export function reviewSuggestions(agent, {message, edit} = {}) {
   const panel = sheet("Suggestions for " + agent.name, {size:"wide"});
-  const prompt = sub("Review each draft before using it. Eva keeps up to 16 suggestions for this agent for 30 days, and up to 6 from looking back at finished work. Discarding a draft leaves the chat intact.");
   const workspace = stack(), status = stack();
-  let requests = 0, folders = [];
-  panel.body.append(prompt,status,workspace);
-  const close = action("Done",panel.close);
+  let requests = 0, folders = [], hosted = false;
+  panel.body.append(status,workspace);
+  const close = action("Close",panel.close);
   panel.foot.append(close);
+  function problem(e, canRetry) {
+    const denied = suggestionAccessError(e);
+    if (denied) {
+      workspace.replaceChildren();
+      panel.foot.replaceChildren(close);
+      status.replaceChildren(head("Owner access required"),note(denied, "error"));
+      return;
+    }
+    status.replaceChildren(note(failure(e),"error"));
+    if (canRetry) status.append(row(action("Try again",refresh)));
+  }
   function openEditor(item) {
     panel.close();
     if (edit) return edit(item);
@@ -30,16 +45,19 @@ export function reviewSuggestions(agent, {message, edit} = {}) {
     workspace.inert=true;
     try {
       const result = await discardSuggestions(agent.id, ids);
-      if (n===requests && panel.dialog.open) draw(result.items);
+      if (n===requests && panel.dialog.open) draw(result);
     } catch (e) {
-      if(n===requests) status.replaceChildren(note(failure(e),"error"));
+      if(n===requests && panel.dialog.open) problem(e,false);
     } finally { if(n===requests) workspace.inert=false; }
   }
   const done = item => async () => {
     try {
       await discardSuggestions(agent.id,[item.id]);
       if (panel.dialog.open) void refresh();
-    } catch { flash("The draft is still in Suggestions. You can discard it there."); }
+    } catch (e) {
+      if (panel.dialog.open && suggestionAccessError(e)) problem(e,false);
+      else flash("Check Suggestions to see if the original draft still needs to be discarded.");
+    }
   };
   async function accept(item) {
     try {
@@ -77,25 +95,31 @@ export function reviewSuggestions(agent, {message, edit} = {}) {
       container.append(el("ol",{},...d.jobs.map(job=>el("li",{},el("strong",{text:job.purpose}),
         sub([job.project,job.agent,job.preset].filter(Boolean).join(" · ")),el("p",{text:job.task})))));
     } else container.append(el("p",{text:d.text}));
-    container.append(row(action(label,()=>accept(item),"primary"),action("Discard",()=>remove([item.id]),"quiet")));
+    const discard = action("Discard",()=>remove([item.id]),"quiet");
+    if (hosted && !["fact","preference"].includes(d.kind)) {
+      container.append(row(sub("Open Eva on the computer running it to use this draft."),discard));
+    } else container.append(row(action(label,()=>accept(item),"primary"),discard));
     return container;
   }
-  function draw(all) {
+  function draw(result) {
+    hosted = result.hosted === true;
     // A setup has its own card under the reply that prepared it.
-    const items = all.filter(i => i.draft.kind !== "setup");
+    const items = result.items.filter(i => i.draft.kind !== "setup");
     workspace.replaceChildren();
     status.replaceChildren();
     panel.foot.replaceChildren(close);
     if (!items.length) {
       workspace.append(head("No pending suggestions"),
-        sub("Ask Eva Native to remember a useful correction, turn a procedure into a skill or plan Work across folders."));
+        sub("When Eva drafts a note, skill or Work plan, you can review it here."));
       return;
     }
+    workspace.append(sub("Review each draft before using it. Discarding a draft keeps the original chat."));
     const here = items.filter(i=>i.message===message), others=items.filter(i=>i.message!==message);
     if (message && !here.length) workspace.append(note("There are no pending suggestions from that answer."));
     workspace.append(...here.map(card));
     if (message && others.length) workspace.append(head("Other suggestions"));
     workspace.append(...others.map(card));
+    workspace.append(sub("Drafts expire after 30 days. Each agent keeps up to 16 drafts plus 6 from reviews of finished work."));
     if(items.length>1) panel.foot.prepend(action("Discard all · "+items.length,()=>{
       const check=sheet("Discard these drafts?",{center:true});
       check.body.append(sub("Remove the "+items.length+" drafts shown here. Saved notes, skills and sessions stay unchanged."));
@@ -104,14 +128,16 @@ export function reviewSuggestions(agent, {message, edit} = {}) {
   }
   async function refresh() {
     const n=++requests;
-    status.replaceChildren(loading("Reading local suggestions…"));
+    status.replaceChildren(loading("Loading suggestions…"));
     try {
-      const [result, index]=await Promise.all([listSuggestions(agent.id),fetchProjects().catch(()=>null)]);
+      const result = await listSuggestions(agent.id);
+      if (n!==requests || !panel.dialog.open) return;
+      const index = result.items.some(item=>item.project) ? await fetchProjects().catch(()=>null) : null;
       if (n!==requests || !panel.dialog.open) return;
       folders=index?.projects||[];
-      draw(result.items);
+      draw(result);
     } catch(e) {
-      if(n===requests) status.replaceChildren(note(failure(e),"error"),row(action("Try again",refresh)));
+      if(n===requests && panel.dialog.open) problem(e,true);
     }
   }
   void refresh();

@@ -164,6 +164,7 @@ fn the_words_for_the_log_name_no_text() {
                 }
             }
         };
+        assert_eq!(Work::uses_work_pipe(verb), !ask.is_chat(), "{verb}");
         let words = log_words(&ask);
         assert!(words.starts_with(&format!("do={verb}")) && !words.contains("Private"), "{words}");
     }
@@ -215,7 +216,7 @@ async fn the_text_of_a_terminal_is_shown_only_where_the_terminal_is_on() {
 }
 
 #[tokio::test]
-async fn a_windows_computer_refuses_sessions_and_commands_without_saying_update() {
+async fn a_windows_computer_needs_a_work_channel_for_sessions_and_commands() {
     let mark_windows = |page: &Page| {
         let file = page.st.db.data_dir().join("machine-systems.json");
         let mut systems: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -231,7 +232,7 @@ async fn a_windows_computer_refuses_sessions_and_commands_without_saying_update(
         let (status, no) = page.call("POST", WORK_AT, body).await;
         let text = no["error"].as_str().unwrap_or_default();
         assert_eq!((status, no["code"].as_str()), (409, Some(NOT_ON_WINDOWS)), "{no}");
-        assert!(text.contains("macOS or Linux") && text.contains("Open its Eva") && !text.contains("Update it there"), "{no}");
+        assert!(text.contains("Work channel") && text.contains("Open its Eva") && text.contains("Update"), "{no}");
     }
     let (_, list) = page.call("GET", "/api/local/other-evas", Value::Null).await;
     assert_eq!(list["computers"][0]["no_work"], words::not_on_windows("gpu-box"));
@@ -246,6 +247,31 @@ async fn a_windows_computer_refuses_sessions_and_commands_without_saying_update(
         assert_eq!((status, refused["code"].as_str()), (409, Some(NOT_ON_WINDOWS)), "{no_code}: {refused}");
         assert!(refused["error"].as_str().unwrap().contains("Open its Eva"), "{no_code}: {refused}");
     }
+
+    // A current Windows Eva takes both requests, including a folder pasted
+    // with Windows separators. A drive or a share never travels as a folder.
+    win_named.can.push("work_whole".into());
+    let replies = vec![
+        Ok(json!({"ok":true,"answer":{"session":"ws_1","number":0}})),
+        Ok(json!({"ok":true,"answer":{"state":"ran","code":0,"output":"ready","cut":false}})),
+    ];
+    let (link, current) = added(vec![Ok(win_named)], replies).await;
+    mark_windows(&current);
+    let start = |folder: &str| json!({"do":"session_start","ticket":"0123456789abcdef0123456789abcdef",
+        "harness":"eva","folder":folder,"prompt":"Check the project."});
+    for folder in [r"C:\demo", r"\\share\demo", r"..\other"] {
+        assert_eq!(current.call("POST", WORK_AT, start(folder)).await.0, 400);
+    }
+    let (status, started) = current.call("POST", WORK_AT, start(r"~\projects\demo")).await;
+    assert_eq!((status, started["session"].as_str()), (200, Some("ws_1")), "{started}");
+    let (status, ran) = current.call("POST", WORK_AT, run("Write-Output ready")).await;
+    assert_eq!((status, ran["output"].as_str()), (200, Some("ready")), "{ran}");
+    let sent = link.requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["folder"], "projects/demo");
+    assert_eq!(sent[1]["command"], "Write-Output ready");
+    assert!(sent.iter().all(|body| body["whole"] == true));
+    drop(sent);
 
     // A Windows Eva that is really too old for chats keeps the update sentence.
     let (_, old_win) = added(vec![Ok(answer_with(&[], &[]))], vec![]).await;

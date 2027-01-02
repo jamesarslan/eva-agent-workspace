@@ -100,7 +100,6 @@ impl Pair {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_late_yes_to_a_command_there_counts_once() {
     let there = there(Vec::new());
     let made = there.home.join("made");
@@ -115,12 +114,12 @@ async fn a_late_yes_to_a_command_there_counts_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_late_yes_to_a_command_with_a_key_does_not_ask_in_a_circle() {
     let there = there(Vec::new());
     let made = there.home.join("made");
     let key = ["ghp_", "Zx8Kq2Lm9Pv4", "Rt7Wn3Bc6Yd1", "Hs5Jf0Gu2Ea8"].concat();
-    let call = step(on_the_box("run", json!({"command": format!("export K={key}; mkdir {}", made.display())})));
+    let export = if cfg!(windows) { "$env:K=" } else { "export K=" };
+    let call = step(on_the_box("run", json!({"command": format!("{export}'{key}'; mkdir {}", made.display())})));
     let wait = || sse_text("I wait.");
     let pair = pair(there, vec![list("in_progress"), call.clone(), wait(), call.clone(), wait(), call.clone(), wait(), call.clone(), wait()], true).await;
     pair.late("allow").await;
@@ -159,12 +158,16 @@ async fn a_late_yes_to_an_agent_there_starts_it_and_writes_to_it_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_failed_test_there_is_no_proof_and_one_that_passed_is_shown() {
-    let test = || step(on_the_box("run", json!({"command": "sh check.sh", "project": "demo-repo"})));
+    let command = if cfg!(windows) { "./check.cmd" } else { "sh check.sh" };
+    let test = || step(on_the_box("run", json!({"command": command, "project": "demo-repo"})));
     let there = there(Vec::new());
     let project = there.home.join("demo-repo");
-    std::fs::write(project.join("check.sh"), "echo Ran 1 test\n[ -e fixed ] || { echo FAILED; exit 1; }\necho OK\n").unwrap();
+    if cfg!(windows) {
+        std::fs::write(project.join("check.cmd"), "@echo off\r\necho Ran 1 test\r\nif not exist fixed (echo FAILED & exit /b 1)\r\necho OK\r\n").unwrap();
+    } else {
+        std::fs::write(project.join("check.sh"), "echo Ran 1 test\n[ -e fixed ] || { echo FAILED; exit 1; }\necho OK\n").unwrap();
+    }
     let pair = pair(there, vec![list("in_progress"), test(), list("done"), sse_text("It works."), test(), list("done"), sse_text("It works.")], true).await;
     let allow = || async {
         pair.until("the question", || pair.cards().len() == 1).await;
@@ -174,14 +177,14 @@ async fn a_failed_test_there_is_no_proof_and_one_that_passed_is_shown() {
     allow().await;
     pair.until("the second test", || pair.asked() > 3 && pair.cards().len() == 1).await;
     let told = pair.told(3);
-    assert!(told.contains("Not done yet: `sh check.sh on gpu-box in demo-repo` failed and has not passed since."), "{told}");
+    assert!(told.contains(&format!("Not done yet: `{command} on gpu-box in demo-repo` failed and has not passed since.")), "{told}");
     let failed = pair.events().into_iter().find(|e| e["kind"] == "tool_end" && e["payload"].to_string().contains("code 1")).unwrap();
     assert_eq!(failed["payload"]["is_error"], true, "{failed}");
     std::fs::write(project.join("fixed"), "").unwrap();
     allow().await;
     pair.until("the end", || pair.goal()["state"] == "ended").await;
     let report = pair.goal()["report"].clone();
-    assert_eq!(report["done"], json!([{"title": "Do it there", "proof": "sh check.sh on gpu-box in demo-repo"}]), "{report}");
+    assert_eq!(report["done"], json!([{"title": "Do it there", "proof": format!("{command} on gpu-box in demo-repo")}]), "{report}");
     pair.end().await;
 }
 

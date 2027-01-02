@@ -44,8 +44,11 @@ mod skill_change;
 pub(crate) mod sources;
 pub(crate) mod tasks;
 mod took_over;
+pub(crate) mod visuals;
 mod watching;
 mod which_browser;
+#[cfg(unix)]
+mod whatsapp;
 
 use crate::agent::eva_actions::{
     self, DelegateForgeParams, BACKUP_MODEL_HANDOFF_BLOCKED_NOTE,
@@ -85,7 +88,7 @@ pub const SEND_FILE_INSTRUCTION: &str =
     "You can send the owner a file on Telegram with send_file (a file a finished job made, or one in your workspace); the owner is asked to approve while the tool runs, so when send_file answers that the file was sent it has already arrived. Never say you cannot send files on Telegram. Messages to anyone else still go through drafts and approval.";
 /// Added alongside `SEND_FILE_INSTRUCTION` so rendered images/outputs are delivered inline in Web Chat.
 pub const RENDERED_IMAGE_DELIVERY_INSTRUCTION: &str =
-    "When a tool or job produces a rendered image or artifact (such as a .png render from Blender), call send_file on that file and include the returned Markdown (`![caption](/api/files/artifact?path=...)` or download link) verbatim in your reply so the user sees it inline in Web Chat.";
+    "When a tool or job produces an image or file without attaching it (such as a .png render from Blender), call send_file on that file and include the returned Markdown (`![caption](/api/files/artifact?path=...)` or download link) verbatim in your reply so the user sees it inline in Web Chat.";
 /// Directive appended to MCP/plugin tool errors so Eva recovers decisively instead of stalling.
 pub const PLUGIN_RECOVERY_DIRECTIVE: &str =
     "Do not stall with plain-text bullets — either use another available tool/command to complete the request directly, or call ask_user with concrete one-click options.";
@@ -370,6 +373,8 @@ struct ApprovalPrompt {
 
 #[derive(Default)]
 struct ApprovalTurnState {
+    #[cfg(unix)]
+    whatsapp_attempts: crate::channels::linked::device::Attempts,
     /// Steps already declined or timed out in this turn -> user-facing refusal phrase.
     denied_steps: HashMap<String, String>,
     /// Total declined or timed-out approvals in this turn.
@@ -1534,6 +1539,7 @@ struct PluginSession {
     failures: eva_mcp::FailureMemory,
     chrome_seen: my_chrome::Seen,
     screenshots: playwright::Screenshots,
+    work_browser: Option<playwright::WorkBrowser>,
 }
 
 // A custom server contributes one short description, regardless of how
@@ -1591,6 +1597,7 @@ impl PluginSession {
             failed_notices: Mutex::new(BTreeSet::new()),
             notices,
             asks: Asks::Chat(approval),
+            work_browser: None,
             lane_read_only,
             tool_outputs,
             failures: Default::default(),
@@ -1615,6 +1622,7 @@ impl PluginSession {
             notices,
             github_topic: None,
             asks,
+            work_browser: None,
             lane_read_only,
             tool_outputs: Arc::new(Mutex::new(Vec::new())),
             failures: Default::default(),
@@ -1918,6 +1926,19 @@ impl PluginSession {
                     Ok(result) if !result.is_error => self.screenshots.received(&chat.db, image),
                     _ => ToolOutput::err("Playwright could not take the screenshot. Check the current page with browser_snapshot and try once without a filename. Do not look for files or start another job."),
                 };
+            }
+        }
+        // Playwright itself refuses file: URLs. Use the same short-lived
+        // project preview as the terminal. Never pass an unchecked file URL.
+        let mut arguments = arguments;
+        if account.consent.playwright && def.name == "browser_navigate" {
+            if let (Some(browser), Asks::Work { folder, .. }) = (&self.work_browser, &self.asks) {
+                if let Some(raw) = arguments["url"].as_str().filter(|s| url::Url::parse(s).is_ok_and(|u| u.scheme() == "file")) {
+                    let Some(page) = browser.preview(raw, folder) else {
+                        return ToolOutput::err("Preview a visible HTML file inside this project.");
+                    };
+                    arguments["url"] = Value::String(page);
+                }
             }
         }
         let asked = account.my_chrome.then(|| arguments.clone());
@@ -2875,11 +2896,11 @@ impl Tool for SendFileTool {
     }
 
     fn description(&self) -> &str {
-        "Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a finished job in this chat (give run_id and the path from check_runs, and label any unverified result), a file in your workspace (give path), or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
+        "Use chat_only=true for an inline download without messaging anyone. For an explicit WhatsApp PDF or PNG request supply whatsapp with all requested saved recipient names in one call. Never substitute Telegram. Deliver one existing image or file inline in Web Chat (returning an authenticated `/api/files/artifact?path=...` Markdown embed) and, when Telegram is configured, send it to the owner on Telegram after approval. Works for a finished job in this chat (give run_id and the path from check_runs, and label any unverified result), a file in your workspace (give path), the path returned by eva_create_visual, or an absolute path inside Eva's allowed artifact/blender-workspace/project/temp folders."
     }
 
     fn parameters_schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
@@ -2891,13 +2912,24 @@ impl Tool for SendFileTool {
                     "type": "string",
                     "description": "Optional run id of a job you started (for example run-20261206-101500-abcd); its folder is where path is looked up."
                 },
+                "chat_only": {"type":"boolean","description":"Show only in this chat. Do not send through a messenger."},
                 "caption": {
                     "type": "string",
                     "description": "Optional short caption shown with the file (at most 200 characters)."
                 }
             },
             "required": ["path"]
-        })
+        });
+        #[cfg(unix)]
+        {
+            let names = self.whatsapp_names();
+            if !names.is_empty() {
+                schema["properties"]["whatsapp_ready"] = json!({"type":"string","description":"When asked to prepare an existing PDF for later sending from WhatsApp, give a short, memorable title without extension. Stores a private copy after review. Do not combine with whatsapp or chat_only."});
+                schema["properties"]["whatsapp"] = json!({"type":"array","minItems":1,"uniqueItems":true,
+                    "items":{"type":"string","enum":names},"description":"For a PDF or PNG. List saved recipients together for one owner approval. Do not retry a send."});
+            }
+        }
+        schema
     }
 
     fn kind(&self) -> ToolKind {
@@ -2916,7 +2948,7 @@ impl Tool for SendFileTool {
     }
 
     fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
-        let map = match require_object(&args, &["path", "run_id", "caption"]) {
+        let map = match require_object(&args, &["path", "run_id", "caption", "chat_only", "whatsapp", "whatsapp_ready"]) {
             Ok(m) => m,
             Err(msg) => return ToolOutput::err(msg),
         };
@@ -2951,6 +2983,20 @@ impl Tool for SendFileTool {
 
         // Resolve the target file either via an absolute path inside allowed artifact roots (no run_id)
         // or via job_files::check_sendable (run folder or chat workspace).
+        let chat_only = match map.get("chat_only") {
+            None => false,
+            Some(Value::Bool(v)) => *v,
+            _ => return ToolOutput::err("Use true or false for chat_only."),
+        };
+        let whatsapp = map.contains_key("whatsapp") || map.contains_key("whatsapp_ready");
+        if map.contains_key("whatsapp") && map.contains_key("whatsapp_ready") {
+            return ToolOutput::err("Choose either preparing a copy or sending it.");
+        }
+        if whatsapp && (chat_only || !cfg!(unix)) {
+            return ToolOutput::err("Choose a linked WhatsApp device or chat delivery separately.");
+        }
+        #[cfg(unix)]
+        let mut media = None;
         let mut job = None;
         let mut unverified = false;
         let (real_path, file_name, file_bytes, is_photo, content_type, place, pre_validated) =
@@ -2965,6 +3011,8 @@ impl Tool for SendFileTool {
                 };
                 match std::fs::read(&valid.canonical_path) {
                     Ok(b) => {
+                        #[cfg(unix)]
+                        if whatsapp { media = Some(b.clone()); }
                         if crate::job_files::text_holds_secret(&b) {
                             return ToolOutput::err(
                                 "That file holds a secret, so nothing was sent.",
@@ -3015,6 +3063,8 @@ impl Tool for SendFileTool {
                         let place = file.place(&folder_name);
                         let is_photo = file.is_photo();
                         let content_type = file.content_type();
+                        #[cfg(unix)]
+                        if whatsapp { media = Some(file.data.clone()); }
                         if run_id.is_some() {
                             job = Some((base, folder_name, file.data));
                         }
@@ -3052,6 +3102,8 @@ impl Tool for SendFileTool {
                         };
                         match std::fs::read(&valid.canonical_path) {
                             Ok(b) => {
+                                #[cfg(unix)]
+                                if whatsapp { media = Some(b.clone()); }
                                 if crate::job_files::text_holds_secret(&b) {
                                     return ToolOutput::err(
                                         "That file holds a secret, so nothing was sent.",
@@ -3096,7 +3148,15 @@ impl Tool for SendFileTool {
             caption
         };
 
-        let Some((tg, chat_id)) = self.telegram() else {
+        #[cfg(unix)]
+        if whatsapp {
+            if unverified { return ToolOutput::err("Check the job output before sending it on WhatsApp."); }
+            let Some(bytes) = media.filter(|b| b.len() as u64 == file_bytes) else {
+                return ToolOutput::err("The file changed. Check it before sharing.");
+            };
+            return self.whatsapp_media(&args, &file_name, &place, bytes, caption.as_deref());
+        }
+        let Some((tg, chat_id)) = self.telegram().filter(|_| !chat_only) else {
             if let Some(valid) = web_validated() {
                 let delivered =
                     crate::artifacts_api::delivered_from_validated(&valid, caption.as_deref());
@@ -3118,6 +3178,7 @@ impl Tool for SendFileTool {
                     format!("Delivered {} in Web Chat", valid.file_name),
                 );
             }
+            if chat_only { return ToolOutput::err("That file could not be attached here. No external message was sent."); }
             return self.not_sent(
                 format!("Telegram is not set up on this server and {place} ({size}) is not in an allowed Web Chat artifact folder or file type, so the file was not sent."),
                 format!("Not sent: {file_name}"),
@@ -3762,7 +3823,7 @@ fn say_job_tools(words: &mut Words, policy: EvaToolPolicy) {
     }
     if policy.send_file {
         let start = if policy.check_runs { " " } else { "\n" };
-        words.about("send_file", &format!("{start}{SEND_FILE_INSTRUCTION} {RENDERED_IMAGE_DELIVERY_INSTRUCTION}"));
+        words.about("send_file", &format!("{start}{SEND_FILE_INSTRUCTION} {RENDERED_IMAGE_DELIVERY_INSTRUCTION} For ordinary downloads pass chat_only=true. Only send externally when asked. For WhatsApp use the whatsapp list of saved names in one PDF or PNG call, never Telegram instead. If the list is unavailable, explain how to open Settings → Messaging. Do not rerun an approved step unless its inputs changed or it failed."));
         words.say_or("", "\nMessages to anyone else go through drafts and approval.");
     }
 }
@@ -3781,6 +3842,8 @@ const WAITING: &[Waits] = &[
     (&["connect_app", "find_skill"], "an app, MCP server or skill that is missing"),
     (&["look_at_browser"], "what their browser shows, \"this page\", or to use a browser"),
     (&["send_file"], "give the person a file or picture"),
+    (&[visuals::NAME], visuals::PURPOSE),
+    (&[eva_images::NAME], visuals::IMAGE_PURPOSE),
     (&["watch_video"], "what a video file shows and says"),
     (&["start_workbench_run", "check_runs", "plan_work", "plan_remote_work", "remote_sessions"], "jobs of Claude Code, Codex and other agents, and what came of them"),
     (&["look_on_computer", "work_on_computer"], "their other computers"),
@@ -3873,7 +3936,7 @@ pub(crate) fn build_available_agents_prompt_block(cfg: &EvaConfig, bin_env: &Bin
 /// user-edited instructions stored in SQLite.
 pub(crate) fn specialist_prompt_block(dot_id: &str) -> &'static str {
     match dot_id.trim().to_ascii_lowercase().as_str() {
-        "eva" => "\n\n<specialist role=\"eva\">\nChief of Staff & Main Orchestrator: route work decisively across connected agents, plugins, and Workbench. Deliver rendered images or files inline via send_file. Use the current project tools for work here.\n</specialist>",
+        "eva" => "\n\n<specialist role=\"eva\">\nChief of Staff & Main Orchestrator: route work decisively across connected agents, plugins, and Workbench. Deliver files that are not already attached inline via send_file. Use the current project tools for work here.\n</specialist>",
         "forge" => "\n\n<specialist role=\"forge\">\nSWE Factory Lead: prioritize engineering rigor, concrete implementation plans, and real verification (tests/builds/lints). Select the right Workbench workflow (`explain-loop` to plan & review first, `sdlc` for full build & verify, `direct` for fast single-pass runs) when launching runs, and finish with concise diff and verification summaries.\n</specialist>",
         "dispatch" => "\n\n<specialist role=\"dispatch\">\nMail & Slack Triage Specialist: group messages by priority and urgency, extract clear action items and owners, and always keep external outreach draft-first (queue drafts for explicit approval before sending any message to other people).\n</specialist>",
         "scout" => "\n\n<specialist role=\"scout\">\nResearch & Architecture Intelligence: lead with evidence, concrete file paths, and concise synthesis. When comparing architectural approaches or tradeoffs, present concrete options via ask_user (marking the recommended option) and back every claim with observed sources or paths.\n</specialist>",
@@ -3910,7 +3973,7 @@ macro_rules! when_to_ask {
 /// Interactive mode + orchestration prompt block included in ALL interactive modes (`chat`, `freeform`, `plan`, `build`).
 pub(crate) fn interactive_mode_prompt_block(active_mode: &str) -> &'static str {
     match active_mode {
-        "freeform" => concat!("\n\n<mode name=\"freeform\">\nYou are in lightweight autonomous Freeform mode with all available batteries enabled (`use_plugin_tool`, `send_file`, `start_workbench_run`, `ask_user`, `update_todo`, workspace tools). Explore and execute decisively end-to-end toward a verified conclusion without unnecessary back-and-forth. Track live steps with update_todo, and deliver any rendered images or output files inline with send_file (including its returned Markdown verbatim). ", when_to_ask!(), "\n</mode>"),
+        "freeform" => concat!("\n\n<mode name=\"freeform\">\nYou are in lightweight autonomous Freeform mode with all available batteries enabled (`use_plugin_tool`, `send_file`, `start_workbench_run`, `ask_user`, `update_todo`, workspace tools). Explore and execute decisively end-to-end toward a verified conclusion without unnecessary back-and-forth. Track live steps with update_todo, and deliver any files that are not already attached inline with send_file (including its returned Markdown verbatim). ", when_to_ask!(), "\n</mode>"),
         "plan" => concat!("\n\n<mode name=\"plan\">\nYou are in read-only Planning mode. Inspect files and context without editing files or running mutating commands. ", when_to_ask!(), " Put all questions in one batch. Track planning steps with update_todo and conclude with a clear step-by-step plan.\n</mode>"),
         "build" => concat!("\n\n<mode name=\"build\">\nYou are in Build mode. Prefer concrete implementation, verification checks, or handing off multi-file coding work cleanly to Workbench via start_workbench_run when appropriate. ", when_to_ask!(), " Track steps with update_todo.\n</mode>"),
         _ => concat!("\n\n<mode name=\"chat\">\nAnswer or act in this turn: a first useful answer is better than a question. When a word can mean several things, take the likely meaning. ", when_to_ask!(), " Track work of more than a few steps with update_todo.\n</mode>"),
@@ -4717,6 +4780,15 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     if !reference {
         say_job_tools(&mut words, eva_tool_policy);
     }
+    let visual_reply = !planning && !desktop && !reference && crate::memory::memory_owner(cfg, actor);
+    let ai_image = visual_reply && visuals::image_capability(cap) && outside.web
+        && visuals::images_on(db, eva_images::Audience::Native);
+    if ai_image {
+        words.about(eva_images::NAME, visuals::IMAGE_PROMPT);
+    }
+    if visual_reply {
+        words.about(visuals::NAME, visuals::PROMPT);
+    }
     words.say(&format!("\n\n{core_memory_yaml}{recall_block}"));
     if crate::agent::nothing_runs(&workbench_block) {
         words.about("check_runs", &workbench_block);
@@ -4766,9 +4838,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         setups_read = read;
     }
     // Only a direct chat that its owner can review teaches something.
-    let learning = if can_set_up { Learning::of(db, db.agent.as_ref()) } else { Learning::Off };
+    let unlinked = (can_set_up || db.hub_dream) && crate::agent_spaces::dream::unlinked(db, thread_id);
+    let learning = if can_set_up && unlinked { Learning::of(db, db.agent.as_ref()) } else { Learning::Off };
     let dream_project = project.as_ref().map(|p| p.id.as_str()).unwrap_or_default();
-    let auto_dream = (can_set_up || db.hub_dream) && !desktop && !reference
+    let auto_dream = unlinked && !desktop && !reference && !planning
         && !project.as_ref().is_some_and(|p|p.sandbox_enabled)
         && db.agent.as_ref().is_some_and(|p| p.options.automatic()
             && (p.options.project.is_empty() || p.options.project == dream_project)
@@ -5014,18 +5087,6 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 }
             }
         }
-        if db.agent.as_ref().is_some_and(|p| p.options.recall) && crate::memory::memory_owner(cfg,actor) {
-            let folder = project.as_ref().map(|p|p.id.clone()).unwrap_or_default();
-            extra_tools.extend(crate::chat_references::ReadChat {
-                db: db.clone(), dot: dot_id.to_owned(), project: folder.clone(), thread: thread_id.to_owned(), origin: None,
-            }.offer());
-            extra_tools.push(Box::new(crate::agent_spaces::recall::HistoryTool {
-                db: db.clone(),
-                dot: dot_id.to_owned(),
-                project: folder,
-                thread: thread_id.to_owned(),
-            }));
-        }
         let screen_tool=|control| {
             let read_only=active_mode=="plan" || !matches!(cap,CapabilityLevel::Orchestrator|CapabilityLevel::WorktreeWrite);
             let web=extra_tools.iter().any(|tool|tool.name()=="search_web");
@@ -5047,6 +5108,21 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         if let Some(tool)=given {extra_tools.push(tool);}
         if let Some(tool)=look {extra_tools.push(Box::new(tool));}
     }
+    if !desktop && !reference && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
+        && (db.direct_chat || crate::agent_spaces::recall::reviewed_hub(db))
+        && db.agent.as_ref().is_some_and(|p| p.options.recall)
+        && crate::memory::memory_owner(cfg, actor) && !db.open_in_messenger(thread_id)
+    {
+        let folder = project.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+        if db.direct_chat {
+            extra_tools.extend(crate::chat_references::ReadChat {
+                db: db.clone(), dot: dot_id.to_owned(), project: folder.clone(), thread: thread_id.to_owned(), origin: None,
+            }.offer());
+        }
+        extra_tools.push(Box::new(crate::agent_spaces::recall::HistoryTool {
+            db: db.clone(), dot: dot_id.to_owned(), project: folder, thread: thread_id.to_owned(),
+        }));
+    }
     if can_set_up || hosted_skills {
         // Without internet permission the card waits for the person to press Search.
         extra_tools.push(Box::new(crate::find_skill::FindSkill {
@@ -5057,6 +5133,12 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         }));
     }
     let watching_lane = crate::video::NowLane::default();
+    if visual_reply {
+        extra_tools.push(visuals::tool(db, &delivered_artifacts, &lane_read_only, eva_tool_policy.send_file));
+    }
+    if ai_image {
+        extra_tools.push(visuals::image_tool(db, &delivered_artifacts, &lane_read_only, eva_tool_policy.send_file));
+    }
     if !desktop && !reference {
         extra_tools.extend(watching::tool(cfg, db, &approval_ctx, &watching_lane, meter.of_others(), &delivered_artifacts));
     }
@@ -5107,7 +5189,17 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         let _ = news_tx.send(UiMsg::Progress(stage.into(), text, model));
     }));
     lane_options.on_progress = Some(live.on_progress());
-    lane_options.google_key_lanes = crate::vertex_accounts::google_key_lanes(cfg, db);
+    // Neither a preset nor an agent's own backup list authorizes an
+    // unlisted billing account, even for the same Google model.
+    let key_lanes = if preset.is_none() && !has_own && db.model_routes.is_none()
+        && !db.agent.as_ref().is_some_and(|p| p.has_own_model())
+        && lanes.iter().any(|l| l.enabled && matches!(l.kind, LaneKind::Vertex { api_key: None, credentials_file: None, .. }))
+    {
+        crate::vertex_accounts::google_key_lanes(cfg, db)
+    } else {
+        Vec::new()
+    };
+    lane_options.google_key_lanes = key_lanes.clone();
     lane_options.google_key_noticed = Some(crate::vertex_accounts::chat_key_notice_flag(dot_id, thread_id));
     let active_lanes = &lanes;
     let request = TurnRequest {
@@ -5159,7 +5251,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                     read_only,
                     ..
                 }) => {
-                    let lane = active_lanes.iter().find(|l| l.id == *lane_id).cloned();
+                    let lane = active_lanes.iter().chain(&key_lanes).find(|l| l.id == *lane_id).cloned();
                     watching_lane.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&lane);
                     if team_enabled {
                         if let Ok(mut selected) = worker_lane.lock() {
@@ -5644,19 +5736,24 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     }
 
     // Record only the answering lane, never enable setup or desktop tools on the hub.
-    let draft_after = db.hub_dream && dot.capability == "read_only"
+    let draft_after = db.hub_dream && unlinked && dot.capability == "read_only"
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
         && db.agent.as_ref().is_some_and(|p| p.custom && p.options.hosted_dream
             && p.options.project == project.as_ref().map(|p| p.id.as_str()).unwrap_or_default()
             && Learning::of(db, Some(p)) != Learning::Off);
     let automatic = db.agent.as_ref().is_some_and(|p| p.options.automatic());
-    let learn = if automatic { auto_dream && db.files.is_empty() && !thread_id.is_empty() }
-        else { learning != Learning::Off || draft_after };
+    let learn = if automatic {
+        auto_dream && files.is_empty() && !thread_id.is_empty() && outcome.turn.stop_reason == StopReason::Completed
+    } else { learning != Learning::Off || draft_after };
     if let Some(lane) = lanes.iter().find(|lane| learn && lane.id == outcome.lane_id) {
-        // Never send a local conversation to Vertex for a background review.
-        let local = crate::model_catalog::classify_lane(lane).0 == crate::model_catalog::CATEGORY_LOCAL;
-        if !(automatic && local && db.agent.as_ref().is_some_and(|p| p.options.dream_mode == crate::agent_spaces::dream::Mode::Neon)) {
-            db.trace.answered(lane.clone(), purpose, !automatic && suggested.any());
+        if automatic {
+            // Never send a local conversation to Vertex for a background review.
+            let local = crate::model_catalog::classify_lane(lane).0 == crate::model_catalog::CATEGORY_LOCAL;
+            if !local || db.agent.as_ref().is_some_and(|p| p.options.dream_mode == crate::agent_spaces::dream::Mode::Muse) {
+                db.trace.dream(dream_project);
+            }
+        } else {
+            db.trace.answered(lane.clone(), purpose, suggested.any());
         }
     }
     let publish = suggested.any() && !was_cancelled && outcome.turn.stop_reason==StopReason::Completed && !final_text.trim().is_empty();
@@ -5669,7 +5766,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         return Err(STOPPED_ERR.into());
     }
 
-    if !was_cancelled && final_text.trim().is_empty() {
+    let explicit_delivered = delivered_artifacts.lock().map(|g| g.clone()).unwrap_or_default();
+    // A reply may consist solely of an attachment. Do not lose the result
+    // or repeat its creation with a fallback model for lack of a caption.
+    if !was_cancelled && final_text.trim().is_empty() && explicit_delivered.is_empty() {
         let cause = if let Some(reason) = outcome.turn.empty_reason {
             EmptyAnswerCause::from(reason)
         } else if outcome.turn.stop_reason == StopReason::LengthLimit {
@@ -5728,10 +5828,6 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         notices.push(MessageNotice::new("empty_answer", cause.notice_text()));
     }
     if !was_cancelled {
-        let explicit_delivered = delivered_artifacts
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
         let plugin_outputs = plugin_tool_outputs
             .lock()
             .map(|g| g.clone())
@@ -6332,12 +6428,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
     }
     // A routine restricted to one lane or public search must not silently
     // switch to a different billing account outside the reviewed lineup.
-    let key_lanes = if model.is_empty() && !isolated {
-        crate::vertex_accounts::google_key_lanes(cfg, db)
-    } else {
-        Vec::new()
-    };
-    lane_options.google_key_lanes = key_lanes.clone();
+    if model.is_empty() && !isolated && !prefs.as_ref().is_some_and(|p| p.has_own_model()) {
+        lane_options.google_key_lanes = lanes.iter().filter(|l| l.enabled && l.kind.has_google_key()).cloned().collect();
+    }
     let request = TurnRequest {
         lanes: &lanes,
         purpose,
@@ -6365,7 +6458,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         TurnEvent::Lane(LaneEvent::LaneStarted { lane_id, read_only, .. }) => {
             lane_ro_for_ev.store(*read_only, Ordering::Relaxed);
             if team_enabled {
-                let active = lanes.iter().chain(&key_lanes).find(|lane| lane.id == *lane_id);
+                let active = lanes.iter().find(|lane| lane.id == *lane_id);
                 if let Ok(mut selected) = worker_lane.lock() {
                     *selected = helper.for_lane(active);
                 }
@@ -6617,6 +6710,7 @@ pub(crate) mod tests {
     mod workers;
     mod shared_settings;
     mod small_window;
+    mod visual_replies;
 
     #[test]
     fn resumed_native_chat_refreshes_notes_without_rewriting_history_or_summary() {
@@ -7811,6 +7905,7 @@ pub(crate) mod tests {
             ],
         );
         let cancel = AtomicBool::new(false);
+        cfg.lane_choice.set(Some(crate::config::LaneChoice { takes_over: Some(true), ..Default::default() }));
         let (saved, _) = run_harness_turn_with_env(
             &cfg, &db, &dot, "eva", "th-every", "t-every", "dashboard", "Say hi",
             &crate::router::no_progress, &no_delta, &cancel, None, &BinEnv::default(),

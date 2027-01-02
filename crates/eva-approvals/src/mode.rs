@@ -228,7 +228,7 @@ impl Mode {
             Self::Changes => "Looks and tests alone. Asks before changes and other commands.",
             Self::Edits => "Edits files in the project and tests alone. Asks before other commands.",
             Self::Smart => "Works in the project alone. Asks before risky steps and what leaves this computer.",
-            Self::Everything(_) => "Asks only about the groups you leave ticked.",
+            Self::Everything(_) => "Skips routine approvals here. Ticked groups and protected actions can still ask.",
             Self::Full => "Asks nothing: every command, every folder, the network.",
         }
     }
@@ -418,6 +418,9 @@ pub fn judge_call(tool: &str, arguments: &Value, project: &Path) -> Step {
             let clears = empty && (crate::own::is_elsewhere(&file, Some(project)) || file.metadata().is_ok_and(|file| file.is_file() && file.len() > 0));
             Step { findings, kind: Kind::Edit }.with(clears.then_some(reason::CLEARS_FILE))
         }
+        // A prompt to the explicitly configured model. There is no input
+        // file, destination address, shell, or message to another person.
+        "eva_generate_image" => Step::new(Kind::Web),
         "read_page" | "search_web" => {
             let (place, why) = if tool == "read_page" { (text("url"), reason::READ_WEB) } else { ("", reason::SEARCH_WEB) };
             let secret = tool == "read_page" && crate::judge::exposes_protected_secret(place, Some(project), false);

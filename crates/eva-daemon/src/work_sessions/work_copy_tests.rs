@@ -296,6 +296,51 @@ async fn a_handover_states_the_facts_and_hides_secrets() {
     live.append_event("assistant_text", json!({ "text": "Goal: Correct totals\nDecisions: none\nNext safe step: Run the tests" }));
     let draft = home.manager.handover(&session.id, None).unwrap();
     assert_eq!((draft.notes.goal.as_str(), draft.notes_from), ("Correct totals", "agent"));
+
+    // A correction invalidates both the old notes and their suggested next step. The earlier
+    // list is still useful as a record, but is no longer an instruction for the next agent.
+    live.append_event("user_message", json!({"message": "Only describe the cause. No changes."}));
+    let corrected = home.manager.handover(&session.id, None).unwrap();
+    assert!(corrected.text.contains("Only describe the cause.") && !corrected.text.contains("Run the tests"));
+    assert!(corrected.text.contains("predates the latest request") && !corrected.notes.next.starts_with("Continue with:"));
+    live.append_event("user_message", json!({"message": crate::work_sessions::handover::ASK_FOR_NOTES}));
+    live.append_event("assistant_text", json!({"text": "Goal: Explain totals\nDecisions: No changes\nNext safe step: Trace the sum"}));
+    let revised = home.manager.handover(&session.id, None).unwrap();
+    assert_eq!(revised.notes.goal, "Explain totals");
+    assert!(revised.text.contains("Only describe the cause.") && !revised.text.contains("Write a short handover"));
+    let edited = home.manager.handover(&session.id, Some(Notes { next: "Read the report".into(), ..revised.notes })).unwrap();
+    assert!(edited.text.contains("Read the report") && !edited.text.contains("Trace the sum"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_names_only_changes_in_the_project_even_before_the_first_commit() {
+    let home = home();
+    let outer = home.dir.path().join("another-repo");
+    let inner = outer.join("part");
+    fs::create_dir_all(&inner).unwrap();
+    let inner = projects::canonicalize_clean(inner).unwrap();
+    run(&outer, &["init", "-q", "-b", "main"]);
+    fs::write(outer.join("sibling.txt"), "not this project").unwrap();
+    fs::write(inner.join("report.txt"), "this project").unwrap();
+    fs::write(inner.join("credentials.txt"), "private name").unwrap();
+    run(&outer, &["add", "."]);
+    let projects::AddOutcome::Added(project) =
+        projects::add_project_with_sandbox(&home.db, &inner, Some("part"), false).unwrap()
+    else { panic!("project not added") };
+    let session = home.manager.create_session("owner", CreateWorkSessionRequest {
+        project_id: Some(project.id), harness: Some("eva".into()), trust_mode: Some("strict".into()),
+        session_only: true, ..Default::default()
+    }).await.unwrap();
+    let draft = home.manager.handover(&session.id, None).unwrap();
+    assert!(draft.text.contains("no commit") && draft.text.contains("report.txt"), "{}", draft.text);
+    assert!(!draft.text.contains("sibling.txt") && !draft.text.contains("credentials.txt"));
+    run(&outer, &["commit", "-qm", "Notes about sibling.txt"]);
+    fs::write(outer.join("sibling.txt"), "other change").unwrap();
+    fs::write(inner.join("report.txt"), "updated").unwrap();
+    let draft = home.manager.handover(&session.id, None).unwrap();
+    assert!(draft.text.contains("` M report.txt`"), "{}", draft.text);
+    assert!(!draft.text.contains("sibling.txt") && !draft.text.contains("part/report.txt"));
+    home.manager.end_session("owner", &session.id).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

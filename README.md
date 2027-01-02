@@ -4,11 +4,11 @@
 
 **Give Eva a bug and a test.** Eva is an open-source coding agent for your terminal, desktop and browser. With `eva run --check`, your test decides whether the fix worked.
 
-**[Public beta 0.31.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
+**[Public beta 0.32.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
 
-Pick a model on a [connected computer](docs/other-computers.md), send a correction while Eva works and [reopen the chat by link](docs/web.md#find-archive-and-delete-chats). You can also [talk to an agent by text](docs/messaging.md) over Telegram or WhatsApp Business. Keep your work in Git while Eva is in beta.
+**New in 0.32.0: [choose access for one session](docs/work.md#starting-a-session).** Start in Chat, then open Work to review the project, model and permissions. Try a change without saving it as the project default. You can turn off **Allow everything** at any time, and it never carries over to the next session.
 
-**New in 0.31.0** · [Review a bot’s memory](docs/web.md#review-a-bots-memory) from Chat, [follow a job](docs/web.md#runs) back to its conversation or [connect an account](docs/plugins.md#add-mail-and-slack-accounts) from Settings.
+[Review what a bot learns while idle](docs/web.md#project-assistants-and-dream-mode) · [Make a chart or PDF](docs/batteries.md#make-a-chart-picture-or-pdf) · [Link a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device)
 
 **Using MCP servers?** [Connect an app](docs/plugins.md#native-tool-calls) and ask Eva to look something up. In Work, open a tool step to inspect the saved input and output.
 
@@ -58,6 +58,16 @@ When the model says it is finished, Eva runs your command. If it fails, the mode
 
 No test at hand? Type `eva` in a folder and tell her what you need.
 
+### Decide what Eva can change
+
+For a review, choose **Eva Native → Project tools → Read only**. Eva can inspect the project but cannot edit files or run commands. For a fix, start another session with the access it needs. In the terminal, replace `demo-repo` with a registered project:
+
+```sh
+eva work start demo-repo --harness eva --project-tools --trust read-only --once "Explain where the discount is rounded."
+```
+
+In the browser, **Save as project defaults** is off unless you select it. In an attached terminal, `/mode status` shows the current access. [Work permissions](docs/work.md#access-and-trust-modes) · [How different agents handle requests](docs/agent-permissions.md)
+
 ### One line takes it back
 
 <p align="center"><img src="docs/images/undo.png" width="560" alt="A terminal. After eva -c, someone types /undo. Eva lists price.js with one line added and one removed, says that commands are not undone, and asks: Take Eva’s changes to 1 file back? After yes: 1 file is as before Eva’s changes. /redo turns that around."></p>
@@ -74,7 +84,7 @@ No test at hand? Type `eva` in a folder and tell her what you need.
 | Goose 1.64.0 | 93 of 112 |
 | Eva, a newer trial build | 90 of 112 |
 
-The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.31.0 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
+The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.32.0 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
 
 ### Your model, your key or your plan
 
@@ -94,7 +104,7 @@ With a model of your own, your words and files go to no model service. Web searc
 
 <p align="center"><img src="docs/images/computers-side-bar.png" width="600" alt="Eva’s page in the browser. The side bar has a group for this computer and one for gpu-box. A chat of gpu-box is open."> <img src="docs/images/phone-answer.png" width="190" alt="Eva’s page at the size of a phone. She wants to run git push in demo-shop and says: Pushing to a remote repository needs your approval. Below are the buttons Allow once, Allow everything for this session and Deny."></p>
 
-With Eva and SSH on your other Macs and Linux computers, you start, follow and stop work there from the one in front of you. On a Windows computer you reach the chats. Pick an account and model configured on the computer doing the work. Its sign-ins stay there. [Connect your computers](docs/machines.md)
+With Eva and SSH, start, follow and stop work on [Windows](docs/other-computers.md#windows), macOS or Linux. Pick an account and model configured on the computer doing the work. Its sign-ins stay there. [Connect your computers](docs/machines.md)
 
 The same page opens in the browser of your phone, once you [connect it](docs/server.md#step-by-step): read along, answer her question, stop her.
 
@@ -130,7 +140,7 @@ Eva is open source under the [MIT license](LICENSE). You can use, change, share 
 
 ## Read on
 
-Open [Agents](docs/first-steps.md#6-pick-who-answers) and choose **Try in Chat** for an example you can edit. See [which tools you need](docs/batteries.md), [choose a model on another computer](docs/other-computers.md#choose-a-model-on-another-computer) or [connect Telegram or WhatsApp Business](docs/messaging.md). To return to the same conversation, [copy its link or ID](docs/web.md#find-archive-and-delete-chats).
+Open [Agents](docs/first-steps.md#6-pick-who-answers) and choose **Try in Chat** for an example you can edit. See [which tools you need](docs/batteries.md), [choose a model on another computer](docs/other-computers.md#choose-a-model-on-another-computer) or [connect Telegram or WhatsApp](docs/messaging.md). To return to the same conversation, [copy its link or ID](docs/web.md#find-archive-and-delete-chats).
 
 - **Start:** [Getting started](docs/getting-started.md) · [A small bug to repair](docs/first-steps.md#a-small-bug-to-repair) · [Sample projects and films](https://jamesarslan.github.io/eva-agent-workspace/demos/)
 - **Use:** [All pages](docs/README.md) · [Commands](docs/commands.md) · [The page in your browser](docs/web.md) · [Local models](docs/local-models.md)

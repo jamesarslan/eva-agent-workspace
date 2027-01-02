@@ -3,7 +3,7 @@
 
 use super::profiles::Profile;
 use super::{
-    emit_error, io, out_line, print_json, DaemonError, ExitCode, HarnessArg, TrustArg, Value,
+    emit_error, io, out_line, print_json, DaemonError, ExitCode, HarnessArg, Value,
     WorkApi, WorkStartArgs,
 };
 use serde::{Deserialize, Serialize};
@@ -213,10 +213,7 @@ pub(super) fn check_start(api: &dyn WorkApi, args: &WorkStartArgs) -> Result<(),
         if !profile.ready {
             return Err("This agent account is unavailable. Use 'eva accounts check ID'.");
         }
-        if profile.agent == "freehand"
-            && (!report.connection_support.freehand.supported
-                || matches!(args.trust, Some(TrustArg::Strict | TrustArg::Ask)))
-        {
+        if profile.agent == "freehand" && !report.connection_support.freehand.supported {
             return Err(
                 "FreeHand cannot ask for approval. Choose an agent that supports approvals.",
             );
@@ -235,14 +232,7 @@ pub(super) fn check_start(api: &dyn WorkApi, args: &WorkStartArgs) -> Result<(),
     // The daemon resolves an omitted harness from the saved project profile.
     let supported = match args.harness {
         Some(HarnessArg::Omp) => support.omp.supported,
-        Some(HarnessArg::Freehand) => {
-            if matches!(args.trust, Some(TrustArg::Strict | TrustArg::Ask)) {
-                return Err(
-                    "FreeHand cannot ask for approval. Choose an agent that supports approvals.",
-                );
-            }
-            support.freehand.supported
-        }
+        Some(HarnessArg::Freehand) => support.freehand.supported,
         Some(_) => return Err("Named accounts require OMP or FreeHand."),
         None if args.project.as_deref().unwrap_or("").trim().is_empty() => support.omp.supported,
         None => support.omp.supported || support.freehand.supported,

@@ -23,6 +23,8 @@ enum Action {
     Telegram,
     /// Add a WhatsApp Business phone number using the Cloud API.
     Whatsapp,
+    /// Manage who can chat and receive PDFs on a linked WhatsApp phone.
+    Senders,
     /// Show pairing instructions or confirm your Telegram user ID.
     Pair { id: String },
     /// Choose the projects this connection can see and whether to share progress counts.
@@ -44,6 +46,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Deserialize)]
 struct Report {
     can_connect: bool,
+    #[serde(default)]
+    device: Value,
     #[serde(default)]
     legacy_telegram: bool,
     existing_telegram: Option<Existing>,
@@ -256,13 +260,21 @@ impl Report {
         Ok(one)
     }
     fn summary(&self, as_json: bool) -> String {
+        let phone = self.device["state"]
+            .as_str()
+            .filter(|s| matches!(*s, "paired" | "pairing" | "starting" | "stopped"));
+        let count = self.device["contacts"].as_array().map_or(0, Vec::len);
         if as_json {
             let accounts:Vec<Value>=self.accounts.iter().filter(|a| a.valid()).map(|a|
                 json!({"id":self.display_id(a),"kind":a.kind,"state":a.state,"projects":a.project_ids.len(),"show_progress":a.show_progress,"existing":a.existing})).collect();
-            return json!({"can_connect":self.can_connect,"accounts":accounts}).to_string();
+            return json!({"can_connect":self.can_connect,"accounts":accounts,"linked_whatsapp":phone.map(|state|json!({"state":state,"allowed":count}))}).to_string();
         }
         let mut lines = vec!["Messaging · private text chats".to_string()];
-        if self.accounts.is_empty() {
+        if let Some(state) = phone {
+            lines.push(format!(
+                "Linked WhatsApp · {state} · {count} allowed · eva messaging senders"
+            ));
+        } else if self.accounts.is_empty() {
             lines.push("No connections yet.".into());
         }
         for a in self.accounts.iter().filter(|a| a.valid()) {
@@ -456,6 +468,83 @@ fn projects(api: &dyn Receiver, ui: &mut dyn Dialog, state: &Report, a: &Account
     ui.note("Project access saved.")
 }
 
+fn senders(api: &dyn Receiver, ui: &mut dyn Dialog, device: &Value) -> Result<()> {
+    if device["state"] != "paired" {
+        return Err("Link a WhatsApp phone in Settings → Messaging first.");
+    }
+    let mut contacts = device["contacts"].as_array().ok_or(CHECK)?.clone();
+    for c in &contacts {
+        let n = c["number"]
+            .as_str()
+            .filter(|s| digits(s) && s.len() >= 7)
+            .ok_or(CHECK)?;
+        ui.note(&format!(
+            "{} · …{}{}{}",
+            clean(c["name"].as_str().ok_or(CHECK)?),
+            &n[n.len() - 4..],
+            if c["can_send"] == true { " · Can send ready PDFs" } else { "" },
+            if c["can_choose_bots"] == true { " · Other bots" } else { " · Eva only" }
+        ))?;
+    }
+    match ui
+        .ask("Type add, remove, allow-pdf, deny-pdf, allow-bots or deny-bots, or press Enter to finish. ", false)?
+        .as_str()
+    {
+        "" => return Ok(()),
+        "add" => {
+            let name = ui.ask("Name in chat > ", false)?;
+            if !tag(&name, 1, 24) || !name.as_bytes()[0].is_ascii_alphabetic() {
+                return Err("Use a short name starting with a letter, without spaces.");
+            }
+            let raw = ui.ask("Number with country code (hidden) > ", true)?;
+            let n = raw.strip_prefix('+').unwrap_or(&raw);
+            if !digits(n) || !(7..=15).contains(&n.len()) {
+                return Err("Use 7 to 15 digits, including country code.");
+            }
+            ui.note(&format!(
+                "Allow {name} · …{} to chat, use model credits and receive approved PDFs.",
+                &n[n.len() - 4..]
+            ))?;
+            contacts.push(json!({"name":name,"number":n}));
+        }
+        choice @ ("allow-pdf" | "deny-pdf" | "allow-bots" | "deny-bots") => {
+            let name = ui.ask("Saved name > ", false)?;
+            let c = contacts.iter_mut().find(|c| c["name"] == name).ok_or("Unknown name.")?;
+            if choice == "allow-bots" {
+                ui.note("This person can list and switch to other bots. No workspace access.")?;
+                c["can_choose_bots"] = json!(true);
+            } else if choice == "deny-bots" {
+                c.as_object_mut().ok_or(CHECK)?.remove("can_choose_bots");
+            } else if choice == "allow-pdf" {
+                ui.note("This person can send ready PDFs to any listed person without another approval.")?;
+                c["can_send"] = json!(true);
+            } else {
+                c.as_object_mut().ok_or(CHECK)?.remove("can_send");
+            }
+        }
+        "remove" => {
+            let name = ui.ask("Name to remove > ", false)?;
+            let i = contacts
+                .iter()
+                .position(|c| c["name"] == name)
+                .ok_or("Unknown name.")?;
+            contacts.remove(i);
+            if contacts.is_empty() {
+                return Err("Keep one person or disconnect in Settings → Messaging.");
+            }
+        }
+        _ => return Err("Unknown choice. Nothing was changed."),
+    }
+    agree(ui, "Type yes to save and restart this connection. ")?;
+    let result = api.request(Some(
+        &json!({"action":"phone_senders","id":device["id"],"contacts":contacts,"confirm":true}),
+    ))?;
+    if result.device["contacts"].as_array() != Some(&contacts) {
+        return Err(CHECK);
+    }
+    ui.note("Saved. Check eva messaging status for the connection.")
+}
+
 fn execute(
     api: &dyn Receiver,
     ui: &mut dyn Dialog,
@@ -475,6 +564,7 @@ fn execute(
     }
     match action {
         Action::Status => unreachable!(),
+        Action::Senders => senders(api, ui, &state.device)?,
         Action::Telegram => add(api, ui, &state, true)?,
         Action::Whatsapp => add(api, ui, &state, false)?,
         Action::Projects { id } => projects(api, ui, &state, state.find(&id)?)?,

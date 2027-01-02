@@ -58,6 +58,10 @@ pub(super) struct Going {
 }
 
 impl Going {
+    pub(super) fn between_requests(&self) -> bool {
+        !self.open && !self.handoff && self.next.is_none() && self.answers.is_empty()
+    }
+
     fn new_request(&mut self) {
         *self = Self { answers: std::mem::take(&mut self.answers), ..Self::default() };
     }
@@ -100,10 +104,13 @@ pub(super) async fn drive(
                 _ => {}
             }
         }
+        let begin = || live.db.learning.work_started(assignment::agent(live.assignment.as_ref()), &live.id);
         let message = if let Some(words) = live.handoff_round() {
+            working.get_or_insert_with(begin);
             live.set_status("running", None);
             QueuedMessage::by_eva(&words)
         } else if let Some(message) = live.next_queued(&mut interrupts) {
+            working.get_or_insert_with(begin);
             live.end_turn("completed", None);
             live.new_request();
             live.emit_queue_update();
@@ -114,6 +121,7 @@ pub(super) async fn drive(
             }
             message
         } else if let Some(words) = live.next_round() {
+            working.get_or_insert_with(begin);
             live.set_status("running", None);
             QueuedMessage::by_eva(&words)
         } else {
@@ -133,7 +141,6 @@ pub(super) async fn drive(
             }
             continue;
         };
-        working.get_or_insert_with(|| live.db.learning.work_started(assignment::agent(live.assignment.as_ref()), &live.id));
         live.going(|going| going.open = true);
         live.waits_no_more();
         let done = live.goal().map_or(0, |goal| goal.done());
@@ -308,10 +315,22 @@ impl LiveWorkSession {
 
     /// The person pressed Resume. Work that a restart of Eva cut goes on, as the button says.
     pub(super) fn work_returns(&self) {
-        let stopped = self.inner.lock().unwrap_or_else(|p| p.into_inner()).stopped;
-        if self.native_tools && self.assignment.is_none() && self.running_goal().is_none() && !stopped && was_cut(&self.db, &self.id) {
+        if !self.native_tools || self.assignment.is_some() {
+            return;
+        }
+        {
+            // The goal is saved before its status event. A restart in between must still
+            // respect Pause, and a running goal has its own continuation above.
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.stopped || inner.goal.as_ref().is_some_and(|g| matches!(g.state, State::Running | State::Paused)) {
+                return;
+            }
+        }
+        if was_cut(&self.db, &self.id) {
             self.append_event("status", json!({"state": "going_on", "text": "Eva goes on where the work stopped."}));
-            self.go_on_with(RESTARTED);
+            let context = handover::restart_context(&self.db, &self.id)
+                .unwrap_or_else(|_| " Eva could not read the last task and command records.".into());
+            self.go_on_with(&format!("{RESTARTED}{context}"));
         }
     }
 

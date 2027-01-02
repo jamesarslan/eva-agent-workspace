@@ -3798,6 +3798,7 @@ export function renderChat(
 
   const referenceHint = el("span", { id:"chat-reference-hint", class:"hint", hidden:true,
     attrs:{role:"status"}, text:"Link only · Eva Native can read web sources. Add a task to use other tools." });
+  let workShortcut = null;
   function syncLocalCommand() {
     if (streaming) {
       const shortcut = queueBar?.querySelector("[data-queue-shortcut]");
@@ -3816,6 +3817,7 @@ export function renderChat(
     const schedule = onSchedule && !files.length && scheduleIntent(candidate);
     const local = page || template || desktop || team || remote || isSettingsCommand(input.value);
     const navigation = ["/today", "/watch-factory"].includes(input.value.trim()) && !chatConnection;
+    if (workShortcut) workShortcut.disabled = Boolean(local || navigation || asking?.busy);
     const disabled = Boolean(creatingThread || movingProject || (!local && !navigation && (chatProfileIssue || offerAgent || missing))) ||
       (retryReview ? Boolean(retryReview.blocked || retryReview.checking || chatConnection || local)
         : !local && Boolean(chatConnection && (picker.blocked || !projectId || goodFiles(files).length)));
@@ -3925,8 +3927,23 @@ export function renderChat(
   const workText = () => input.value.trim();
   // Commands that Eva answers here and that no Work session knows.
   const ownCommand = () => isDesktopCommand(input.value) || /^\/(team|remote)(?:\s|$)/i.test(workText());
+  function reviewWork(back) {
+    if (voiceListens("chat-voice")) return announce("Finish dictation first.");
+    if (asking?.busy) return announce("Wait for the access change to finish.");
+    if (back) return returnToWork(input.value);
+    if (onOpenChatWork && !locked) return onOpenChatWork(input.value, projectId);
+    window.location.hash = activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work";
+  }
   const plusEntries = () => [
     chooser && { id: "files", icon: "attach", text: "Files, pictures, video", note: matchMedia("(hover: hover)").matches ? "or drop them" : "", disabled: locked, pick: chooser.choose },
+    !locked && { id: "reference", icon: "chat", text: "Include another chat", note: "@",
+      line: "Quote a chat or Work session in this message.", pick: () => {
+        input.focus({ preventScroll: true });
+        const at = input.selectionEnd;
+        const text = at && !/\s/.test(input.value[at - 1]) ? " @" : "@";
+        input.setRangeText(text, at, at, "end");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      } },
     { id: "project", icon: "folder", text: "Folder", note: chosenProject?.name || "None", disabled: projectLocked, more: { title: "Folder", entries: projectEntries } },
     tools && { id: "apps", icon: "plugins", text: "Apps", note: tools.now()?.note || (tools.limited ? "Chosen for this chat" : ""),
       more: toolList("Apps", "No app is connected yet.", (found) => found.apps) },
@@ -3943,15 +3960,11 @@ export function renderChat(
     routeNames && { id: "backups", icon: "models", text: "Other models when needed", line: routeNames, on: !chatRoutes.paused, stay: true, disabled: locked, pick: toggleAgentRoutes },
     returnToWork && !locked && { id: "back", dom: "chat-return-draft", icon: "work", text: "Return draft to session",
       line: "Move just this text back to the original session.",
-      pick: () => voiceListens("chat-voice") ? announce("Finish dictation first.") : returnToWork(input.value) },
+      pick: () => reviewWork(true) },
     !chatConnection && !movingProject && !ownCommand() && { id: "work", dom: "chat-open-work", icon: "work", text: "Separate Work session",
       line: "Start a separate history for a terminal agent or sandbox.",
       href: activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work",
-      pick: () => {
-        if (voiceListens("chat-voice")) return announce("Finish dictation first.");
-        if (onOpenChatWork && !locked && (workText() || files.length || activeProjectId)) onOpenChatWork(input.value, projectId);
-        else window.location.hash = activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work";
-      } },
+      pick: () => reviewWork(false) },
   ];
   const plusButton = listButton({
     id: "chat-plus", kind: "is-plus", icon: "plus", text: "Add", name: "Add files, project, apps and more", disabled: Boolean(creatingThread || movingProject),
@@ -3970,9 +3983,12 @@ export function renderChat(
           : null;
   const modeSpec = (modes, policy, chosen) => modeButton({
     id: "chat-composer-mode", options: modes, value: !eva ? chatMode || "chat" : modes.length === 1 ? modes[0].id : policy, saved: eva && policy === "full", usual: eva && !chosen,
-    watch: eva || asking?.isOff() ? asking : null, plan: planFirst, onPlan: () => onChangeChatMode("chat"),
-    onPick: (id) => (eva ? onChangeAccess(id) : onChangeChatMode(id)),
-    note: eva ? streaming ? "Counts from the next step" : chatProjectAccess && chosenProject && !fixedModes ? "File changes and commands stay in this chat." : "" : selectedAgent.label + "’s own permission settings decide what it may do",
+    watch: eva || asking?.isOff() ? asking : null, plan: planFirst, canPlan: eva, planLocked: locked,
+    onPlan: on => onChangeChatMode(on ? "plan" : "chat"),
+    work: eva && modes[0]?.hosted ? () => plusEntries().find(row => row?.id === "work") : null,
+    onPick: (id) => modes[0]?.hosted ? asking?.end() : (eva ? onChangeAccess(id) : onChangeChatMode(id)),
+    note: !eva ? selectedAgent.label + "’s own permission settings decide what it may do"
+      : fixedModes ? "" : streaming ? "This chat only. Changes count from the next step." : "Your choice applies only to this chat.",
     disabled: Boolean(creatingThread || (eva && !activeDot.capability)),
   });
   const modes = fixedModes || chatAccessOptions;
@@ -4050,6 +4066,15 @@ export function renderChat(
       ? el("span", { class: "hint chat-file-hint", text: "Chat uses project notes. Use Work for files." }) : null,
   );
 
+  // The chat title can open the same review as Add. No history is moved or sent.
+  if (!locked && !chatConnection && (returnToWork || onOpenChatWork)) {
+    const title = returnToWork ? "Return draft to the original Work session" : "Review this draft in a separate Work session";
+    form.reviewWork = workShortcut = el("button", {
+      type: "button", class: "studio-action quiet", id: "chat-review-work", title,
+      attrs: { "aria-label": title }, on: { click: () => reviewWork(Boolean(returnToWork)) },
+    }, icon("work"), el("span", { text: returnToWork ? "Return" : "Work" }));
+    syncLocalCommand();
+  }
   // The safety level can arrive last. Keep the current editor, selection and other open menus.
   if (eva && !fixedModes && onChangeChatMode) form.updateAccess = ({ accessOptions, projectPolicy, modeChosen }) => {
     if (!accessOptions?.length) {

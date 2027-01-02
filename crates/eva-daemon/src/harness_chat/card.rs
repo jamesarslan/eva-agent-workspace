@@ -151,7 +151,8 @@ impl ApprovalContext {
 
     /// "Allow everything", while it counts for this turn.
     fn everything(&self) -> Option<Boxes> {
-        self.db.chat_goes_on(&self.dot_id, &self.thread_id).filter(|_| self.follows())
+        self.db.chat_goes_on(&self.dot_id, &self.thread_id).filter(|_| self.follows()
+            || self.db.hosted_mode_owner.is_some() && crate::memory::memory_owner(&self.cfg, &self.actor))
     }
 
     /// The mode chosen for this turn, or meanwhile. A turn without a choice cannot get one.

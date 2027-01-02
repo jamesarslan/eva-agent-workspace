@@ -262,6 +262,18 @@ fn it_covers_one_chat_and_only_turns_of_its_owner() {
     assert!(!seen.ran && seen.cards.len() == 1, "a turn from elsewhere still asks");
     assert_eq!(seen.cards[0]["covered"], false);
 
+    // A verified, deliberately enabled hosted turn can run a project step.
+    // The local allowance and a phone using the very same chat cannot grant it.
+    eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+    let mut hub = elsewhere.clone();
+    hub.hub_chat = true;
+    hub.hosted_mode_owner = Some("hosted-chat:owner@example.com".into());
+    let remote = asks.another(&one);
+    hub.stop_asking(&Scope::chat("eva", &remote), hub.hosted_mode_owner.as_deref().unwrap(), Default::default()).unwrap();
+    let seen = asks.turn(&hub, &remote, &[MAKES], &asks.refuse());
+    assert!(seen.ran && seen.cards.is_empty(), "{:?}", seen.cards);
+    assert!(!asks.turn(&elsewhere, &remote, &[MAKES], &asks.refuse()).ran);
+
     let three = asks.another(&one);
     db.stop_asking(&Scope::chat("eva", &three), "local-owner", Default::default()).unwrap();
     assert!(asks.turn(db, &three, &[MAKES], &asks.refuse()).ran);

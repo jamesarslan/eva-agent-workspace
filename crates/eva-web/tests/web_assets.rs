@@ -12942,18 +12942,21 @@ const rows = (button) => button.list.entries().filter((row) => row && row !== "-
 const names = (button) => rows(button).map((row) => row.text).join();
 watch.state = {{ ...offered, boxes: [] }};
 assert.equal(mode().text, "Smart");
-assert.equal(names(mode()), "Smart,Accept edits,Allow everything,More");
-assert.deepEqual(rows(mode()).at(-1).more.entries().map((row) => row.text), ["Ask for everything", "Ask for changes"]);
-assert.equal(names(mode({{ value: "ask" }})), "Smart,Accept edits,Ask for changes,Allow everything,More");
+const direct = "Ask for everything,Ask for changes,Accept edits,Smart,Allow everything";
+assert.equal(names(mode()), direct);
+assert.deepEqual(rows(mode()).map(row => row.id), ["strict", "ask", "edits", "smart", "everything"]);
+assert.equal(names(mode({{ canPlan: true }})), "Plan first," + direct);
+assert.match(mode({{ level: "turbo" }}).list.caption, /Turbo still follows the selected mode/);
+assert.equal(names(mode({{ value: "ask" }})), direct);
 assert.equal(names(mode({{ options: chatModes("").slice(0, 2) }})), "Ask for everything,Ask for changes");
 watch.state = {{ ...offered, offered: false, asking_off: true, boxes: [{{ id: "deletes", label: "Delete outside the project", ticked: true }}],
   allowed_count: 14, allowed: [{{ tool: "run_command", what: "cargo test", at: "2026-12-22T12:00:00Z" }}] }};
 assert.equal(mode().text, "Allow everything");
-assert.equal(names(mode()), "Smart,Accept edits,Allow everything,More,Turn off,Ran without a question");
+assert.equal(names(mode()), direct + ",Turn off,Ran without a question");
 assert.deepEqual(rows(mode()).filter((row) => row.checked).map((row) => row.id), ["everything"]);
-assert.equal(rows(mode())[2].boxes[0].text, "Delete outside the project");
-assert.equal(rows(mode())[5].note, "14");
-assert.deepEqual(rows(mode())[5].more.entries().map((row) => row.text), ["cargo test", "And 13 earlier ones"]);
+assert.equal(rows(mode())[4].boxes[0].text, "Delete outside the project");
+assert.equal(rows(mode())[6].note, "14");
+assert.deepEqual(rows(mode())[6].more.entries().map((row) => row.text), ["cargo test", "And 13 earlier ones"]);
 assert.equal(mode({{ plan: true }}).text, "Plan first");
 
 // 12. The keys answer only from the card itself, never while the person writes or answers the second question.

@@ -49,9 +49,12 @@ say so in your pull request instead.
 7. **Small changes, honest reports.** One topic per pull request. Say which commands you
    ran and what they printed. Report a failure as a failure.
 8. **Changes arrive as pull requests.** Work on a branch of your fork and open a pull
-   request against `main`; the maintainer reviews and merges it. Do not push tags, publish
-   releases or container images, or change repository settings; the release workflow does
-   that from a version tag the maintainer pushes.
+   request against `main`; the maintainer reviews and merges it. Release publishing is
+   normally done by the release workflow from a version tag the maintainer pushes. When the
+   maintainer explicitly authorizes a release in the task, an agent may merge the reviewed
+   release pull requests, push the matching version tags, and trigger the release workflow.
+   Do not publish container images or change repository settings without that same explicit
+   authorization.
 9. **Plain words** in anything a user reads: command output, the web interface, error
    messages and documentation. Every claim must be true of the code.
 

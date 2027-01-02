@@ -25,16 +25,23 @@
       const data = await res.json();
       data.native_work_tools = true;
       data.native_default_tools = true;
+      data.agent_access = { ...data.agent_access, eva: [
+        { id: "read_only", label: "Read only", allowed: true }, ...data.trust_modes,
+      ] };
       return Response.json(data);
     }
     return res;
   };
   const ID = "chat-composer-mode";
-  const openReview = async (draft) => {
+  const openReview = async (draft, shortcut = false) => {
     q("#chat-input").value = draft;
     q("#chat-input").dispatchEvent(new Event("input", { bubbles: true }));
     await wait(() => q("#chat-send-btn:enabled"), "composer ready");
-    await boxKit.pick("chat-plus", "work");
+    if (shortcut) {
+      const button = q("#chat-review-work");
+      check(button?.getBoundingClientRect().width > 0 && !button.disabled, "Work shortcut missing");
+      button.click();
+    } else await boxKit.pick("chat-plus", "work");
     (await wait(() => q('dialog[open] .task-folder[data-project="p_notes"]'), "project picker")).click();
     await wait(() => q("dialog[open] #work-chat-review") && q("[data-launcher-submit]:not(:disabled)"), "review dialog");
   };
@@ -77,11 +84,23 @@
     check(q("[data-launcher-submit]").textContent === "Start with everything allowed", "wrong submit label");
     q("[data-launcher-submit]").click();
     await wait(() => creates.length === 3 && !q("[data-launcher-submit]").disabled, "everything submit");
-    check(creates[2].allow_everything?.in_my_name === false && creates[2].allow_everything?.deletes === true,
+    check(creates[2].session_only === true && creates[2].allow_everything?.in_my_name === false && creates[2].allow_everything?.deletes === true,
       "Allow everything payload: " + JSON.stringify(creates[2]));
     await closeReview();
 
-    // 4. After turning Allow everything off, Work no longer starts in Allow everything.
+    // Plan first must override even a previous full grant. Review before sending.
+    await boxKit.pick(ID, "plan");
+    await wait(() => boxKit.value(ID) === "plan", "Plan first");
+    await openReview("Review without changes", true);
+    check(q('input[data-trust="read_only"]')?.checked && q("#work-native-tools").checked, "missing Read only");
+    check(!q("#work-launch-everything").checked && creates.length === 3, "a review started or inherited full access");
+    q("[data-launcher-submit]").click();
+    await wait(() => creates.length === 4 && !q("[data-launcher-submit]").disabled, "Read only submit");
+    check(creates.every(request => request.session_only === true) && creates[3].trust_mode === "read_only" && creates[3].native_tools && !creates[3].allow_everything,
+      "Read only payload: " + JSON.stringify(creates[3]));
+    await closeReview();
+
+    // 5. After turning Allow everything off, Work no longer starts in Allow everything.
     await boxKit.pick(ID, "smart");
     await wait(() => boxKit.value(ID) === "smart", "back to Smart");
     await openReview("Work back in Smart");

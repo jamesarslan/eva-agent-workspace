@@ -46,6 +46,14 @@ pub(crate) enum PluginsAction {
     /// Also use existing active connections in Eva Native. Keeps agent limits and tool rules.
     EnableNative,
 
+    /// Discover shared OMP tools in all trusted Workbench folders. Requires OMP Chat access.
+    OmpFolders {
+        /// Saved account name or ID.
+        account: String,
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
+    },
+
     /// Enable Slack write tools for this account, or switch it back to read-only.
     /// Applies to all users of the connection. Existing tool rules still apply.
     SlackPosting {
@@ -239,6 +247,25 @@ pub(crate) fn run_plugins(
         }
         Some(PluginsAction::Tools { account }) => {
             run_tools(&store, &account, &CliProgramLookup, json, style)
+        }
+        Some(PluginsAction::OmpFolders { account, mode }) => {
+            let on = mode == "on";
+            let saved = match store.find_account_any(&account) {
+                Ok(saved) => saved,
+                Err(err) => return emit_error(&err.to_string(), json, 1),
+            };
+            if let Err(err) = store.set_omp_all_folders(&saved.id, on) {
+                return emit_error(&err.to_string(), json, 1);
+            }
+            if json {
+                return print_json(&serde_json::json!({"account": saved.id, "omp_all_folders": on}));
+            }
+            out_line(if on {
+                "OMP can find this account in every trusted Workbench folder."
+            } else {
+                "Automatic access across all folders is off. Connected projects keep their settings."
+            })?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(PluginsAction::SlackPosting { account, mode }) => {
             let on = mode == "on";

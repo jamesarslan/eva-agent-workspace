@@ -35,7 +35,7 @@ function changed() {
 // Read the menu. Several callers at once share one request. It never asks a provider.
 export function loadMenu({ force = false } = {}) {
   const revision = currentSessionRevision();
-  if (store.revision !== revision) Object.assign(store, { view: null, asking: null, revision });
+  if (store.revision !== revision) Object.assign(store, { view: null, asking: null, refreshing:false, problem:"", triedStale:0, revision });
   if (store.view && !force) return Promise.resolve(store.view);
   if (store.asking && !force) return store.asking;
   const asking = readModelMenu()
@@ -79,7 +79,7 @@ export async function changeMenu(action) {
 
 // Ask the providers for their lists: one account, all of them, or only lists older than a day.
 export async function refreshMenu({ account, stale = false } = {}) {
-  if (store.refreshing) return "";
+  if (store.refreshing) return stale ? "" : "Another refresh is in progress. Try again when it finishes.";
   if (stale && Date.now() - store.triedStale < RETRY_STALE) return "";
   if (stale) store.triedStale = Date.now();
   const revision = currentSessionRevision(), before = store.view;
@@ -96,8 +96,10 @@ export async function refreshMenu({ account, stale = false } = {}) {
   } catch (error) {
     return error?.message || "Refreshing the models failed. Try again.";
   } finally {
-    store.refreshing = false;
-    changed();
+    if (revision === currentSessionRevision()) {
+      store.refreshing = false;
+      changed();
+    }
   }
 }
 

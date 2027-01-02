@@ -13,7 +13,13 @@
 .chat-space-title > [data-tool=overview] { margin-inline-start:auto; }
 .chat-space-title > [data-tool=screen] { margin-inline-start:auto; }
 .chat-space-title > [data-tool=screen] + [data-tool=overview] { margin-inline-start:0; }
-.chat-space-edit { display:flex; flex:none; align-items:center; gap:8px; max-width:40%; color:var(--text); text-decoration:none; }
+#chat-review-work { flex:none; margin-inline-start:auto; }
+#chat-review-work ~ [data-tool] { margin-inline-start:0; }
+@media (max-width:540px) {
+  #chat-review-work { padding-inline:4px; }
+  #chat-review-work .icon { display:none; }
+}
+.chat-space-edit { display:flex; flex:0 1 auto; min-width:0; align-items:center; gap:8px; max-width:40%; color:var(--text); text-decoration:none; }
 .chat-space-edit { background:transparent; font:inherit; border:0; border-radius:var(--radius-md); padding:5px 8px; cursor:pointer; }
 .chat-space-edit > .icon { width:14px; height:14px; flex:none; color:var(--text-muted); }
 .chat-space-edit:is(:hover,[aria-expanded=true]) { background:var(--surface-hover); }

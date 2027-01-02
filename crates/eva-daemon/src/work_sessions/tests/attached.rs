@@ -30,6 +30,29 @@ fn code<T: std::fmt::Debug>(result: Result<T, WorkSessionError>) -> &'static str
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_work_attaches_a_pdf_even_in_strict_mode_without_writing_the_project() {
+    let home = TestHome::new("native-visual");
+    let (_, db, project) = native_manager(&home);
+    let (url, requests) = spawn_scripted_openai(vec![
+        sse_tool_call("a", "eva_create_visual", r#"{"kind":"pdf","title":"Checklist","text":"Check totals."}"#),
+        sse_text("Your checklist."),
+    ]);
+    let mgr = manager(&db, &url);
+    let request = CreateWorkSessionRequest { trust_mode: Some("strict".into()), ..native_request(&project) };
+    let session = mgr.create_session("owner", request).await.unwrap();
+    mgr.send_input("owner", &session.id, "send", "Make a PDF checklist", None).await.unwrap();
+    idle_after(&mgr, &db, &session.id, 1).await;
+    let events = all_events(&db, &session.id);
+    assert!(!events.iter().any(|e| e.kind == "approval_request"));
+    let text = events.iter().filter(|e| e.kind == "assistant_text")
+        .filter_map(|e| e.payload["text"].as_str()).collect::<String>();
+    assert_eq!(text.matches("[Checklist](/api/files/artifact?path=").count(), 1, "{events:?}");
+    assert!(requests.lock().unwrap()[0]["tools"].to_string().contains("eva_create_visual"));
+    assert!(!std::fs::read_dir(&session.cwd).unwrap().any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "pdf")));
+    mgr.end_session("owner", &session.id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_reads_an_attached_file_and_copies_it_into_the_project() {
     let home = TestHome::new("attached");
     let (_, db, project) = native_manager(&home);

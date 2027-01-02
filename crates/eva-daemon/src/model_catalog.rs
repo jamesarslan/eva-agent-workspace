@@ -578,29 +578,21 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         if extra.iter().any(|known| known.id == lane.id) {
             return true;
         }
-        if let Some(map) = input.lane_reachability {
-            return map.get(&lane.id).copied().unwrap_or(false);
-        }
         ready_lane_ids.contains(&lane.id)
+            && input.lane_reachability.is_none_or(|map| map.get(&lane.id).copied().unwrap_or(false))
     };
 
     // 1. Build fallback_order from non-CLI effective lanes (excluding duplicated shared providers).
     let mut fallback_order = Vec::new();
-    let mut first_enabled_seen = false;
     for lane in &effective_lanes {
         if matches!(lane.kind, eva_router::LaneKind::Cli { .. })
+            || !lane.matches_purpose(eva_router::ModelPurpose::Reasoning)
             || shared_ids.contains(lane.id.as_str())
         {
             continue;
         }
         let (cat, _cat_label, _auth, prov_label, model) = classify_lane(lane);
         let ready = lane_is_ready(lane);
-        let is_first = if lane.enabled && !first_enabled_seen {
-            first_enabled_seen = true;
-            true
-        } else {
-            false
-        };
         fallback_order.push(FallbackLaneSummary {
             id: lane.id.clone(),
             label: lane.display_label(&lane.id).to_string(),
@@ -610,7 +602,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             thinking_level: lane_default_thinking(lane),
             on: lane.enabled,
             ready,
-            is_first,
+            is_first: false,
         });
     }
 
@@ -678,9 +670,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
     let native_preset = input.db.and_then(|db| eva_helpers::presets::selected(&db.data_dir(), None).ok().flatten());
     let resolve_native_lane = |pinned_preset: Option<&str>| -> Option<&eva_router::Lane> {
         let non_cli = effective_lanes.iter().filter(|l| {
-            l.enabled
-                && !matches!(l.kind, eva_router::LaneKind::Cli { .. })
-                && !shared_ids.contains(l.id.as_str())
+            crate::work_sessions::native_tool_lane(l) && !shared_ids.contains(l.id.as_str())
         });
         if let Some(lane_id) = pinned_preset.and_then(|p| p.strip_prefix("lane:")) {
             return non_cli.chain(&extra).find(|l| l.id == lane_id);
@@ -688,10 +678,10 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         if let Some(p) = &native_preset {
             return non_cli.into_iter().find(|l| l.id == p.primary);
         }
-        let only_first = input.cfg.only_first_answers();
+        let only_first = input.cfg.only_first_answers(&effective_lanes);
         non_cli
             .clone()
-            .find(|l| only_first || lane_is_ready(l))
+            .find(|l| only_first || ready_lane_ids.contains(&l.id))
             .or_else(|| non_cli.into_iter().next())
     };
 
@@ -1610,6 +1600,9 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
 
     let _ = input.db;
     let native_first = resolve_native_lane(None).map(|lane| lane.id.clone());
+    if let Some(first) = fallback_order.iter_mut().find(|l| native_first.as_ref() == Some(&l.id)) {
+        first.is_first = true;
+    }
 
     CatalogBundle {
         native_first,
@@ -1823,6 +1816,33 @@ model = "local-demo-7b"
         assert!(!item.ready && !item.can_use_in_chat && !item.can_use_in_work);
         assert!(item.detail.contains("Install OMP"));
         assert!(!omp_usable(&caps));
+    }
+
+    #[test]
+    fn a_probe_does_not_replace_the_default_or_restore_a_missing_key() {
+        let mut cfg = EvaConfig::default();
+        cfg.chat_engine = ChatEngine::Harness;
+        for id in ["first", "second"] {
+            cfg.lanes.push(crate::tests::make_openai_lane(id, id, "http://127.0.0.1:8080/v1", id, false));
+        }
+        let report = |cfg: &EvaConfig, reached: bool| {
+            let probes = HashMap::from([("first".into(), reached), ("second".into(), true)]);
+            build(CatalogInput {
+                cfg, db: None, shared_providers: &[], managed_connections: &[], vendor_profiles: &[],
+                default_harnesses: &json!({}), sign_in_options: &json!({}),
+                omp_caps: &OmpCapabilities::default(), omp_pending: false, omp_work_preset: "",
+                unavailable_ids: &HashSet::new(), lane_reachability: Some(&probes), freehand_turbo: false,
+            })
+        };
+        let observed = report(&cfg, false);
+        assert_eq!(observed.active_summary.chat.model, "first");
+        assert!(!observed.active_summary.chat.ready);
+        cfg.lanes[0].api_key_env = "DEMO_ABSENT".into();
+        cfg.resolve_lane_keys_with(|_| None, &eva_plugins::MemoryVault::new());
+        let stale = report(&cfg, true);
+        assert_eq!(stale.active_summary.chat.model, "second");
+        assert!(!stale.active_summary.fallback_order[0].ready);
+        assert!(stale.active_summary.fallback_order[1].is_first);
     }
 
     #[test]

@@ -636,6 +636,9 @@ pub struct LocalPluginAccount {
     /// Explicitly shared subset of the saved approvals for the OMP Chat bridge.
     #[serde(default)]
     pub omp_chat_tools: Vec<String>,
+    /// OMP discovery by Workbench in every trusted folder on this computer.
+    #[serde(default)]
+    pub omp_all_folders: bool,
     /// Separate, explicitly shared subset for the native Pi Chat bridge.
     #[serde(default)]
     pub pi_chat_tools: Vec<String>,
@@ -1742,6 +1745,7 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                 read_only: acct.read_only,
                 allowed_tools: acct.allowed_tools,
                 omp_chat_tools: acct.enabled.omp_chat_tools,
+                omp_all_folders: acct.enabled.omp_all_folders,
                 pi_chat_tools: acct.enabled.pi_chat_tools,
                 codex_chat_tools: acct.enabled.codex_chat_tools,
                 claude_chat_tools: acct.enabled.claude_chat_tools,

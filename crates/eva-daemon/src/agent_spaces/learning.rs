@@ -11,7 +11,10 @@ use pass::{Job, Place};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+mod idle;
 mod pass;
+
+pub(crate) use idle::resume;
 
 const IDLE: Duration = Duration::from_secs(30);
 /// Between two looks at the same long piece of work. A correction or a wish does not wait for it.
@@ -28,6 +31,7 @@ const LINE: usize = 700;
 
 pub(crate) fn init(c: &Connection) -> Result<(), String> {
     dream::init(c)?;
+    idle::init(c)?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS learning_runs(
             id INTEGER PRIMARY KEY AUTOINCREMENT, dot_id TEXT NOT NULL, thread_id TEXT NOT NULL,
@@ -35,11 +39,11 @@ pub(crate) fn init(c: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS learning_runs_by_chat ON learning_runs(dot_id,thread_id,id DESC);
         DELETE FROM learning_runs WHERE created < unixepoch('now','-90 days')
-            AND id NOT IN (SELECT MAX(id) FROM learning_runs GROUP BY dot_id,thread_id);",
+            AND id NOT IN (SELECT MAX(id) FROM learning_runs WHERE through_message>0 GROUP BY dot_id,thread_id);",
     ).map_err(|_| STORE.to_owned())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Reason {
     Corrected,
     Wish,
@@ -73,6 +77,8 @@ pub(crate) struct Trace(Mutex<Work>);
 #[derive(Default)]
 struct Work {
     model: Option<(Lane, ModelPurpose)>,
+    /// Project at the start of an eligible automatic Chat turn, not its later destination.
+    dream_project: Option<String>,
     steps: usize,
     /// Programs that failed in this turn.
     failed: BTreeSet<String>,
@@ -194,6 +200,10 @@ impl Trace {
         (work.model.as_ref().map(|(lane, _)| lane.id.clone()), work.steps)
     }
 
+    /// No answering lane, tools or skills go to an automatic reviewer.
+    pub(crate) fn dream(&self, project: &str) {
+        self.work().dream_project = Some(project.to_owned());
+    }
     /// The model may look back at this turn. Only turns that qualify call this.
     pub(crate) fn answered(&self, lane: Lane, purpose: ModelPurpose, drafted: bool) {
         let mut work = self.work();
@@ -239,6 +249,7 @@ struct State {
     quiet_since: Instant,
     running: Option<Running>,
     waiting: BTreeMap<Chat, Waiting>,
+    dreams: BTreeMap<Chat, idle::Pending>,
     /// Skills the last turn of a chat used, to know what a correction is about.
     last_skills: BTreeMap<Chat, BTreeSet<String>>,
     last_pass: BTreeMap<Chat, Instant>,
@@ -247,8 +258,8 @@ struct State {
 
 struct Running {
     chat: Chat,
-    /// The model runs on the person's own computer, where two requests at once are slow.
-    local: bool,
+    /// Local models and automatic Dream both yield to every foreground turn.
+    exclusive: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -256,8 +267,6 @@ struct Running {
 #[derive(Clone)]
 struct Waiting {
     ticket: u64,
-    // Only IDs, never the text. Do not mix chats from before a change of reviewer.
-    dream_turns: Vec<(i64, String)>,
     reason: Reason,
     lines: Vec<Line>,
     unknown_text: bool,
@@ -271,7 +280,7 @@ impl Default for Queue {
         Self {
             state: Mutex::new(State {
                 idle: IDLE, busy: BTreeMap::new(), quiet_since: Instant::now(), running: None,
-                waiting: BTreeMap::new(), last_skills: BTreeMap::new(), last_pass: BTreeMap::new(), tickets: 0,
+                waiting: BTreeMap::new(), dreams: BTreeMap::new(), last_skills: BTreeMap::new(), last_pass: BTreeMap::new(), tickets: 0,
             }),
             changed: Condvar::new(),
         }
@@ -320,8 +329,7 @@ impl Queue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A turn starts. It stops a look back at the same conversation, and one that would share the
-    /// person's own computer with it.
+    /// A turn interrupts automatic Dream anywhere, and ordinary learning here or on a local model.
     pub(crate) fn chat_started(self: &Arc<Self>, agent: &str, thread: &str) -> Busy {
         self.started((agent.to_owned(), thread.to_owned()))
     }
@@ -333,7 +341,7 @@ impl Queue {
     fn started(self: &Arc<Self>, chat: Chat) -> Busy {
         let mut state = self.state();
         *state.busy.entry(chat.clone()).or_default() += 1;
-        if let Some(pass) = state.running.as_ref().filter(|pass| pass.local || pass.chat == chat) {
+        if let Some(pass) = state.running.as_ref().filter(|pass| pass.exclusive || pass.chat == chat) {
             pass.stop.store(true, Ordering::Relaxed);
         }
         Busy(Arc::clone(self), chat)
@@ -354,7 +362,7 @@ impl Queue {
     #[cfg(test)]
     pub(crate) fn settled(&self) -> bool {
         let state = self.state();
-        state.waiting.is_empty() && state.running.is_none()
+        state.waiting.is_empty() && state.dreams.is_empty() && state.running.is_none()
     }
 
     /// Wait until this conversation is quiet. `None` when a newer turn took over.
@@ -370,7 +378,7 @@ impl Queue {
             let rest = state.rest(chat, wait, local);
             if rest == Some(Duration::ZERO) {
                 let stop = Arc::new(AtomicBool::new(false));
-                state.running = Some(Running { chat: chat.clone(), local, stop: Arc::clone(&stop) });
+                state.running = Some(Running { chat: chat.clone(), exclusive: local, stop: Arc::clone(&stop) });
                 return Some(stop);
             }
             let wait = rest.unwrap_or(state.idle).clamp(Duration::from_millis(10), Duration::from_secs(5));
@@ -444,7 +452,6 @@ pub(crate) fn after_work(cfg: &EvaConfig, db: &EvaDb, dot: &str, session: &str, 
 
 fn finished(cfg: &EvaConfig, db: &EvaDb, chat: Chat, actor: &str, question: &str, outcome: &str, place: Place) {
     let work = std::mem::take(&mut *db.trace.work());
-    let dot = chat.0.clone();
     let corrected = corrects(question);
     let mut state = db.learning.state();
     let before = state.last_skills.remove(&chat).unwrap_or_default();
@@ -455,8 +462,24 @@ fn finished(cfg: &EvaConfig, db: &EvaDb, chat: Chat, actor: &str, question: &str
         (corrected, Reason::Corrected), (wishes(question), Reason::Wish), (work.solved, Reason::Solved),
         (!work.skills.is_empty() && !work.failed.is_empty(), Reason::SkillFailed), (work.steps >= MANY_STEPS, Reason::ManySteps),
     ].into_iter().find(|(applies, _)| *applies).map(|(_, reason)| reason);
+    let done = outcome == "done" && !work.drafted && !work.kept;
+    let count_skills = |dot: &str| {
+        crate::agent_usage::skill_results(db, dot, &work.skills, outcome);
+        if corrected {
+            crate::agent_usage::skill_results(db, dot, &before, "corrected");
+        }
+    };
+    if matches!(place, Place::Chat) && db.agent.as_ref().is_some_and(|p| p.options.automatic()) {
+        // An ordinary follow-up defers the review but cannot displace the correction or be sent in its place.
+        drop(state);
+        count_skills(&chat.0);
+        if let (true, Some(project), Some(signal)) = (done, work.dream_project, reason) {
+            idle::schedule(cfg, db, chat, project, signal);
+        }
+        return;
+    }
     let others = state.waiting.len() - usize::from(state.waiting.contains_key(&chat));
-    let model = work.model.filter(|_| outcome == "done" && !work.drafted && !work.kept && others < MAX_WAITING);
+    let model = work.model.filter(|_| done && others < MAX_WAITING);
     let mut job = None;
     if let Some((lane, purpose)) = model {
         // An earlier lesson of this conversation that still waits goes along with the new turn.
@@ -464,20 +487,13 @@ fn finished(cfg: &EvaConfig, db: &EvaDb, chat: Chat, actor: &str, question: &str
         let first = earlier.as_ref().map(|wait| wait.reason);
         if let Some(reason) = first.filter(|r| r.urgent()).or(reason).or(first) {
             let unknown_text = work.unknown_text || earlier.as_ref().is_some_and(|wait| wait.unknown_text);
-            let mut dream_turns = Vec::new();
-            if let Some(p) = db.agent.as_ref().filter(|p| matches!(place, Place::Chat) && p.options.automatic()) {
-                dream_turns = earlier.as_ref().map(|wait| wait.dream_turns.clone()).unwrap_or_default();
-                dream_turns.retain(|(revision, _)| *revision == p.revision);
-                dream_turns.push((p.revision, db.turn_id_for(&chat.0, &chat.1)));
-                dream_turns.drain(..dream_turns.len().saturating_sub(6));
-            }
             let mut lines: Vec<Line> = earlier.into_iter().flat_map(|wait| wait.lines).chain(work.lines).collect();
             lines.drain(..lines.len().saturating_sub(LINES));
             state.tickets += 1;
             let ticket = state.tickets;
-            state.waiting.insert(chat.clone(), Waiting { ticket, dream_turns:dream_turns.clone(), reason, lines: lines.clone(), unknown_text, since: Instant::now(), ended: false });
+            state.waiting.insert(chat.clone(), Waiting { ticket, reason, lines: lines.clone(), unknown_text, since: Instant::now(), ended: false });
             job = Some(Job {
-                cfg: cfg.clone(), db: db.clone(), actor: actor.to_owned(), chat, ticket, dream_turns, reason, lines, unknown_text, lane, purpose,
+                cfg: cfg.clone(), db: db.clone(), actor: actor.to_owned(), chat: chat.clone(), ticket, reason, lines, unknown_text, lane, purpose,
                 skills: work.skills.union(&before).cloned().collect(), offered: work.offered, place,
             });
         }
@@ -485,24 +501,17 @@ fn finished(cfg: &EvaConfig, db: &EvaDb, chat: Chat, actor: &str, question: &str
         wait.since = Instant::now();
     }
     drop(state);
-    crate::agent_usage::skill_results(db, &dot, &work.skills, outcome);
-    if corrected {
-        crate::agent_usage::skill_results(db, &dot, &before, "corrected");
-    }
+    count_skills(&chat.0);
     let Some(job) = job else { return };
-    let local = if !job.dream_turns.is_empty() {
-        db.agent.as_ref().is_some_and(|p| p.options.dream_mode == dream::Mode::Muse)
-    } else {
-        matches!(&job.lane.kind, LaneKind::OpenAi { base_url, service, .. } if service.is_empty() && base_url.starts_with("http://"))
-    };
+    let local = matches!(&job.lane.kind, LaneKind::OpenAi { base_url, service, .. } if service.is_empty() && base_url.starts_with("http://"));
     let _ = std::thread::Builder::new().name("eva-learning".into()).spawn(move || {
         let queue = Arc::clone(&job.db.learning);
         // A new message can stop a pass. Try again when it is quiet, but not forever.
-        for _ in 0..5 {
+        for attempt in 1..=5 {
             let Some(stop) = queue.turn(&job.chat, job.ticket, local) else { return };
             // A failed look back is not worth a message. The conversation is unaffected.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.look_back(&stop)));
-            let finished = !stop.load(Ordering::Relaxed);
+            let finished = attempt == 5 || !stop.load(Ordering::Relaxed);
             queue.done(&job.chat, job.ticket, finished);
             if finished { return }
         }

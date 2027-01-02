@@ -20,6 +20,23 @@ kind = "openai"
 enabled = false
 base_url = "http://127.0.0.1:8081/v1"
 model = "demo-small"
+[[lanes]]
+id = "plan"
+kind = "codex"
+model = "demo-large"
+[[lanes]]
+id = "mixed"
+kind = "codex"
+model = "demo-large"
+api_key_env = "DEMO_KEY"
+[[lanes]]
+id = "program"
+kind = "cli"
+model = "demo-large"
+[[lanes]]
+id = "unnamed"
+kind = "openai"
+base_url = "http://127.0.0.1:8082/v1"
 "#;
     let file = data.join("eva.toml");
     std::fs::write(&file, config).unwrap();
@@ -50,6 +67,12 @@ model = "demo-small"
         false,
         false,
     );
+    for invalid in ["mixed", "program", "unnamed"] {
+        run(&["add", "coding", "--primary", "desk", "--worker", invalid], false, false);
+    }
+    let routed = ok(&["add", "review", "--primary", "desk", "--role", "reviewer=plan"]);
+    assert_eq!(routed["presets"][0]["routes"]["reviewer"], "plan");
+    ok(&["remove", "review"]);
     let list = ok(&["add", "coding", "--primary", "desk"]);
     assert_eq!(list["presets"], json!([{"name":"coding","primary":"desk"}]));
     assert!(list["active"].is_null());
@@ -65,6 +88,12 @@ model = "demo-small"
         "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )
     .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES ('models.order', ?1)",
+        [json!({"off":["plan"]}).to_string()],
+    ).unwrap();
+    run(&["add", "skipped", "--primary", "desk", "--worker", "plan"], false, false);
+    ok(&["add", "allowed", "--primary", "desk"]);
     db.execute(
         "INSERT OR REPLACE INTO settings(key,value) VALUES ('model_router.providers', ?1)",
         [json!([{"id":"desk","enabled":false}]).to_string()],

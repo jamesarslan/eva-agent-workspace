@@ -14,7 +14,9 @@ pub use kitesurf::KITESURF_KEYS;
 pub mod net;
 pub mod pages;
 pub mod paging;
+pub mod project_files;
 pub mod safety;
+pub mod served;
 pub mod search;
 pub mod tools;
 

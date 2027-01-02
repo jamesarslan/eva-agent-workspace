@@ -188,7 +188,8 @@ fn a_late_safety_level_shows_the_saved_mode_without_replacing_the_chat_box() {
         "!!window.releaseLevel && !!document.querySelector('.chat-empty')",
         "late Chat mode",
         r#"
-        localStorage.setItem("eva.mode.last", "edits");
+        localStorage.setItem("eva.mode.last", "ask");
+        localStorage.setItem("eva.chat.modes", JSON.stringify([[JSON.stringify(["eva", "th-main", false, ""]), "edits"]]));
         const real = window.fetch;
         window.fetch = async (input, init) => {
           const path = new URL(input.url || input, location.href).pathname;
@@ -214,7 +215,7 @@ fn a_late_safety_level_shows_the_saved_mode_without_replacing_the_chat_box() {
           const sheet = card("chat-plus");
           if (button(mode)) throw Error("mode shown before the safety level was known");
           releaseLevel();
-          await until(() => value(mode) === "edits", "saved mode missing after the safety level arrived");
+          await until(() => value(mode) === "smart", "a new chat inherited another chat’s mode");
           if (input !== button("chat-input") || input.value !== "Keep this draft" ||
               input.selectionStart !== 5 || input.selectionEnd !== 9) throw Error("draft or selection changed");
           if (sheet) {
@@ -223,6 +224,8 @@ fn a_late_safety_level_shows_the_saved_mode_without_replacing_the_chat_box() {
           } else if (document.activeElement !== input) throw Error("lost the editor focus");
           await pick(mode, "ask");
           await until(() => value(mode) === "ask", "could not change the mode");
+          location.hash = "#/chat/eva/th-main";
+          await until(() => value(mode) === "edits", "opening the saved chat lost its own mode");
           return "ok";
         })()"##,
         &[(1280, 800, false), (390, 844, true)],

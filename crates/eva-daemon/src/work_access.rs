@@ -439,6 +439,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosted_full_chat_requires_both_grants_and_a_separate_chat_confirmation() {
+        use crate::asking_off::{api_start, Scope};
+        use axum::{extract::State, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, mut h) = browser();
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        eva_worklevel::set(dir.path(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+        let thread = st.db.create_thread("eva", "Research").unwrap();
+        let scope = Scope::chat("eva", &thread.id);
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.server.browser_access = Some(owner.clone());
+        cfg.server.chat_access = Some(owner.clone());
+        let start = |app, headers, understood:bool| api_start(State(app), peer.clone(), headers, Json(
+            serde_json::from_value(json!({"dot_id":"eva","thread_id":thread.id,"understood":understood,
+                "in_my_name":false,"deletes":false})).unwrap()));
+        assert_eq!(start(st.clone(), h.clone(), true).await.status(), 403);
+        Arc::make_mut(&mut st.cfg).server.work_access = Some(owner);
+        assert_eq!(start(st.clone(), h.clone(), true).await.status(), 403);
+        Arc::make_mut(&mut st.cfg).server.hosted_chat_permissions = true;
+        let mut mobile = h.clone();
+        mobile.insert("sec-ch-ua-mobile", "?1".parse().unwrap());
+        assert_eq!(start(st.clone(), mobile, true).await.status(), 403);
+        assert_eq!(start(st.clone(), h.clone(), false).await.status(), 400);
+        let mut db = st.db.clone();
+        db.hub_chat = true;
+        db.hosted_mode_owner = crate::asking_off::verified_mode_owner(&st,peer.clone(),&h,true).await;
+        st.db.stop_asking(&scope,"local-owner",Default::default()).unwrap();
+        assert!(db.chat_goes_on("eva",&thread.id).is_none());
+        assert_eq!(start(st.clone(), h.clone(), true).await.status(), 200);
+        assert!(db.chat_goes_on("eva",&thread.id).is_some());
+        assert!(db.chat_goes_on("eva","other").is_none());
+        assert!(!st.db.asking_is_off(&scope));
+        eva_worklevel::set(dir.path(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        assert!(db.chat_goes_on("eva",&thread.id).is_none());
+        assert!(st.db.ask_again(&scope));
+    }
+
+    #[tokio::test]
     async fn phone_assistant_access_needs_its_own_grant_and_never_grants_work() {
         let dir = tempfile::tempdir().unwrap();
         let mut st = crate::asking_off::tests::state(dir.path(), None);
@@ -539,6 +579,65 @@ mod tests {
         }
         crate::projects::set_thread_project(db, &thread.id, None).unwrap();
         assert_eq!(post(h, add).await.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_chat_or_work_owner_can_review_hosted_suggestions() {
+        use crate::agent_spaces::suggestions::{handle, Pending, Request};
+        use axum::{extract::{Path, State}, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), Some("owner@example.com"));
+        let (owner, mut h) = browser();
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        Arc::make_mut(&mut st.cfg).server.browser_access = Some(owner.clone());
+        st.db.direct_chat = true;
+        let reply = st.db.append_message("eva", "assistant", "demo", "Review").unwrap();
+        let item = Pending::default();
+        item.stage_note(&st.db, "Reports", "Use short summaries.", "preference").unwrap();
+        item.publish(&st.db, "eva", "", reply.id).unwrap();
+        let list = || Request::List { message: None };
+        let post = |state: &crate::AppState, peer, headers, body| {
+            handle(State(state.clone()), peer, headers, Path("eva".into()), Json(body))
+        };
+        assert_eq!(post(&st, peer, h.clone(), list()).await.status(), 403);
+        Arc::make_mut(&mut st.cfg).server.chat_access = Some(owner.clone());
+        for missing in ["origin", "x-eva-agent", "x-eva-browser", "cf-access-jwt-assertion"] {
+            let mut denied = h.clone();
+            denied.remove(missing);
+            assert_eq!(post(&st, peer, denied, list()).await.status(), 403, "{missing}");
+        }
+        let mut forged = h.clone();
+        let other = assertion(json!({"email":"other@example.com"}));
+        forged.insert("cf-access-jwt-assertion", other.parse().unwrap());
+        assert_eq!(post(&st, peer, forged.clone(), list()).await.status(), 403);
+        let outside = Some(Extension(ConnectInfo("192.0.2.10:4310".parse().unwrap())));
+        assert_eq!(post(&st, outside, h.clone(), list()).await.status(), 403);
+        let mut mobile = h.clone();
+        mobile.insert("user-agent", "Mozilla/5.0 Mobile".parse().unwrap());
+        let result = post(&st, peer, mobile, list()).await;
+        assert_eq!(result.status(), 200);
+        assert_eq!(result.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(result.into_body(), 4096).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["hosted"], true);
+        assert_eq!(data["items"][0]["draft"]["title"], "Reports");
+        let key = data["items"][0]["id"].as_str().unwrap();
+        let apply = Request::Apply { id: key.into(), was: Default::default(), setup: None };
+        assert_eq!(post(&st, peer, h.clone(), apply).await.status(), 403);
+        let dismiss = || Request::Dismiss { ids: vec![key.into()] };
+        assert_eq!(post(&st, peer, forged, dismiss()).await.status(), 403);
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.server.chat_access = None;
+        cfg.server.work_access = Some(owner);
+        assert_eq!(post(&st, peer, h.clone(), dismiss()).await.status(), 403);
+        eva_worklevel::set(dir.path(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+        let pending = || st.db.open_conn().unwrap().query_row(
+            "SELECT count(*) FROM agent_suggestions WHERE id=?1", [key], |r| r.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(pending(), 1);
+        assert_eq!(post(&st, peer, h, dismiss()).await.status(), 200);
+        assert_eq!(pending(), 0);
     }
 
     #[tokio::test]

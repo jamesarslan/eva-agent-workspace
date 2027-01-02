@@ -28,8 +28,11 @@ pub struct LaunchRequest {
 #[derive(Clone, Debug, Serialize)]
 pub struct PluginHandoffEntry {
     pub id: String,
-    pub env_ref: String,
-    pub secret_configured: bool,
+    // OMP helpers resolve their own accounts. They take no WB_PLUGIN_* token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_configured: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -143,21 +146,44 @@ fn build_handoff_descriptor(
     })
 }
 
-/// OMP takes MCP servers for one session only from a plugin folder (`--plugin-dir`). Each server
-/// is Eva's own, for one account the person shared with OMP Chat.
-fn omp_plugin_servers(entries: &[PluginHandoffEntry]) -> Result<Value, String> {
-    let eva = env::current_exe()
+/// A normal OMP launch may use the installed sibling. Never search the
+/// project's PATH for an executable to start automatically.
+fn installed_eva() -> Option<PathBuf> {
+    env::current_exe()
         .ok()
         .map(|exe| exe.with_file_name(format!("eva{}", env::consts::EXE_SUFFIX)))
         .filter(|path| path.is_file())
-        .or_else(|| which::which("eva").ok())
-        .ok_or("OMP needs the `eva` command for plugins. Install it in the same folder as `wb`.")?;
+}
+
+/// OMP takes these servers for one session only, through --plugin-dir.
+fn omp_plugin_servers(
+    entries: &mut Vec<PluginHandoffEntry>,
+    project: &Path,
+    eva: &Path,
+) -> Result<Value, String> {
     let data = std::path::absolute(eva_control::LocalEva::default_data_dir())
         .map_err(|e| format!("Eva's data folder is not available: {e}"))?;
     let store = eva_plugins::PluginStore::with_default_catalog(data, eva_plugins::UnavailableVault)
         .map_err(|e| e.message().to_string())?;
     let wanted: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
-    let servers = store.omp_launch_entries(&wanted, &eva).map_err(|e| e.message().to_string())?;
+    let accounts = if wanted.is_empty() {
+        store.omp_folder_entries(project, eva)
+    } else {
+        store.omp_launch_entries(&wanted, eva)
+    }
+    .map_err(|e| e.message().to_string())?;
+    let mut servers = json!(accounts);
+    // The dry run and WB_PLUGINS show the same servers that OMP receives.
+    entries.clear();
+    for name in accounts.keys().map(String::as_str).chain(["eva_visuals"]) {
+        entries.push(PluginHandoffEntry {
+            id: name.to_owned(),
+            env_ref: None,
+            secret_configured: None,
+        });
+    }
+    // The image tool still requires the owner's per-host MCP grant on every call.
+    servers["eva_visuals"] = json!({"command":eva,"args":["mcp","visuals","--images"]});
     Ok(json!({ "mcpServers": servers }))
 }
 
@@ -226,10 +252,10 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
         if plugin_entries.iter().any(|p| p.id == id) {
             continue;
         }
-        let env_ref = plugin_env_ref(&id);
-        let secret_configured = env::var(&env_ref)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
+        let env_ref = (!is_omp(profile)).then(|| plugin_env_ref(&id));
+        let secret_configured = env_ref
+            .as_ref()
+            .map(|name| env::var(name).is_ok_and(|v| !v.trim().is_empty()));
         plugin_entries.push(PluginHandoffEntry {
             id,
             env_ref,
@@ -263,17 +289,29 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
         );
     }
 
-    let (handoff_file, descriptor_json, uses_mcp_config_flag) = if plugin_entries.is_empty() {
+    // Named presets keep the exact launch the user pinned.
+    let omp_eva = if is_omp(profile) && !plugin_entries.is_empty() {
+        Some(installed_eva().or_else(|| which::which("eva").ok()).ok_or(
+            "OMP needs the `eva` command for plugins. Install it in the same folder as `wb`.",
+        )?)
+    } else if matches!(profile, "omp" | "omp-claude" | "omp-pareto") {
+        installed_eva()
+    } else {
+        None
+    };
+    let no_handoff = plugin_entries.is_empty() && omp_eva.is_none();
+    let (handoff_file, descriptor_json, uses_mcp_config_flag) = if no_handoff {
         (None, None, false)
     } else {
         let handoff_dir = home_dir()
             .join(".workbench-cli")
             .join("handoff")
-            .join(format!("launch-{}", &Uuid::new_v4().simple().to_string()[..10]));
-        let (handoff_path, descriptor) = if is_omp(profile) {
+            .join(format!("launch-{}", Uuid::new_v4().simple()));
+        let (handoff_path, descriptor) = if let Some(eva) = omp_eva {
             args.push("--plugin-dir".into());
             args.push(handoff_dir.to_string_lossy().to_string());
-            (handoff_dir.join(".mcp.json"), omp_plugin_servers(&plugin_entries)?)
+            let servers = omp_plugin_servers(&mut plugin_entries, Path::new(&repo_norm), &eva)?;
+            (handoff_dir.join(".mcp.json"), servers)
         } else {
             (
                 handoff_dir.join("plugins.json"),
@@ -330,6 +368,31 @@ fn write_handoff_file(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// OMP only needs the descriptor while its process is alive. Own a fresh
+/// private folder so cleanup also covers a failed launch or partial write.
+struct OmpHandoff(PathBuf);
+
+impl OmpHandoff {
+    fn create(file: &Path) -> std::io::Result<Self> {
+        let dir = file.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(dir.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(false).create(dir)?;
+        Ok(Self(dir.to_owned()))
+    }
+}
+
+impl Drop for OmpHandoff {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn execute_launch(plan: &LaunchPlan, capture_output: bool) -> Result<LaunchResult, String> {
     if plan.dry_run {
         return Ok(LaunchResult {
@@ -341,9 +404,14 @@ pub fn execute_launch(plan: &LaunchPlan, capture_output: bool) -> Result<LaunchR
         });
     }
 
+    let _omp_handoff;
     if let (Some(handoff_file), Some(descriptor)) =
         (&plan.plugin_handoff.handoff_file, &plan.descriptor_json)
     {
+        if plan.omp_plugin {
+            _omp_handoff = OmpHandoff::create(Path::new(handoff_file))
+                .map_err(|e| format!("Could not make the OMP plugin folder: {e}"))?;
+        }
         write_handoff_file(Path::new(handoff_file), descriptor)?;
         if plan.omp_plugin {
             let about = json!({"name":"eva", "version":"1.0.0", "description":"Plugin accounts shared from Eva"});
@@ -422,8 +490,8 @@ mod tests {
     fn plugin_descriptor_never_leaks_secret_values() {
         let entries = vec![PluginHandoffEntry {
             id: "linear".into(),
-            env_ref: "WB_PLUGIN_LINEAR_TOKEN".into(),
-            secret_configured: true,
+            env_ref: Some("WB_PLUGIN_LINEAR_TOKEN".into()),
+            secret_configured: Some(true),
         }];
         let doc = build_handoff_descriptor("claude-cli", "/home/user/demo-repo", &entries);
         let serialized = serde_json::to_string_pretty(&doc).unwrap();

@@ -1,12 +1,12 @@
-# Eva 0.31.0 (public beta)
+# Eva 0.32.0 (public beta)
 
-[Review a bot’s memory](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#review-a-bots-memory) · [Follow a job back to Chat](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#runs) · [Connect mail or Slack](https://jamesarslan.github.io/eva-agent-workspace/docs/plugins/#add-mail-and-slack-accounts)
+[Choose access for one session](https://jamesarslan.github.io/eva-agent-workspace/docs/work/#starting-a-session) · [Review what a bot learns while idle](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#project-assistants-and-dream-mode) · [Link a dedicated WhatsApp number](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/#use-a-linked-whatsapp-device)
 
-[Connect an MCP server](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/docs/plugins.md#native-tool-calls) to use it from Eva Native. Open a tool step in Work to inspect its saved input and output.
+[Connect an MCP server](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/docs/plugins.md#native-tool-calls) to use it from Eva Native. Open a tool step in Work to inspect its saved input and output.
 
 Give Eva a bug and a test. When the model says the work is done, Eva runs the test. If it fails, Eva sends the result back to the model and tries again. If the last check fails, Eva tells you.
 
-[Download v0.31.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0) · [Install on macOS, Windows or Linux](https://jamesarslan.github.io/eva-agent-workspace/guide/) · [Watch the 36-second example](https://jamesarslan.github.io/eva-agent-workspace/#film)
+[Download v0.32.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.32.0) · [Install on macOS, Windows or Linux](https://jamesarslan.github.io/eva-agent-workspace/guide/) · [Watch the 36-second example](https://jamesarslan.github.io/eva-agent-workspace/#film)
 
 ## Why a separate test helps
 
@@ -33,11 +33,13 @@ Use `eva -c` to return to the conversation. `/undo` shows which files Eva can re
 
 Open **Agents** and choose [Try in Chat](https://jamesarslan.github.io/eva-agent-workspace/docs/first-steps/#6-pick-who-answers) for an editable example. [Tools → Setup guide](https://jamesarslan.github.io/eva-agent-workspace/docs/batteries/) shows which tasks need downloads or accounts.
 
-In a new or existing Chat on a [connected computer](https://jamesarslan.github.io/eva-agent-workspace/docs/other-computers/#choose-a-model-on-another-computer), choose an account and model configured there. Models that support High reasoning effort start there unless you selected another level. Sign-ins stay on that computer. Remote Chat works on Windows, macOS and Linux. Remote Work and single commands require macOS or Linux on that computer.
+Start a Work session on [Windows](https://jamesarslan.github.io/eva-agent-workspace/docs/other-computers/#windows), macOS or Linux over SSH. Choose an account and model configured on the [connected computer](https://jamesarslan.github.io/eva-agent-workspace/docs/other-computers/#choose-a-model-on-another-computer). Its sign-ins stay there.
+
+Choose **Read only** with Eva Native project tools to inspect a project without edits or commands. In the launcher, leave **Save as project defaults** off to try settings once. **Allow everything** is revocable and cannot become the project default.
 
 After your first message, [copy a link](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#find-archive-and-delete-chats) to return to the chat in a signed-in browser. [Allow specific reads](https://jamesarslan.github.io/eva-agent-workspace/docs/why-she-asks/#let-eva-repeat-a-read) for a conversation where the approval card offers that choice.
 
-For optional text chats, the owner can [connect Telegram or WhatsApp Business](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/) in **Settings → Messaging** or from the terminal. Use Eva’s browser interface for approvals.
+In **Settings → Messaging**, connect Telegram or WhatsApp Business. On Unix, you can also [link a dedicated WhatsApp number](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/#use-a-linked-whatsapp-device) through a local bridge. Approved senders get separate chats and can ask for a chart or PDF. Use Eva’s signed-in browser for approvals.
 
 [Sample projects and older films](https://jamesarslan.github.io/eva-agent-workspace/demos/) · [Practice taking over a browser](https://jamesarslan.github.io/eva-agent-workspace/demos/browser/) · [Pictures of the workspace](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva)
 
@@ -45,12 +47,12 @@ For optional text chats, the owner can [connect Telegram or WhatsApp Business](h
 
 - Eva normally works with your user permissions. The operating system sandbox is optional. [Permission rules](https://jamesarslan.github.io/eva-agent-workspace/docs/safety/) can miss risky steps. In a December test of the fixed rules, 60 of 254 known dangerous steps and 7 of 40 previously unseen ones ran without a question. [Read the results](https://jamesarslan.github.io/eva-agent-workspace/docs/results/).
 - Hosted models can receive prompts, history and tool output. Built-in web search can send search terms outside your computer even when the model runs locally. `--no-web` turns off the built-in web tools for one CLI run or chat. [Web settings](https://jamesarslan.github.io/eva-agent-workspace/docs/web-reading/#web-search) · [Privacy details](https://jamesarslan.github.io/eva-agent-workspace/docs/privacy-and-security/)
-- Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/LICENSE). Other software, model weights and provider services retain their own terms.
-- The public beta can still change. Unsigned downloads can trigger system warnings. [Check the download](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS) · [Update or remove Eva](https://jamesarslan.github.io/eva-agent-workspace/docs/maintenance/)
+- Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/LICENSE). Other software, model weights and provider services retain their own terms.
+- The public beta can still change. Unsigned downloads can trigger system warnings. [Check the download](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS) · [Update or remove Eva](https://jamesarslan.github.io/eva-agent-workspace/docs/maintenance/)
 
 ## What was measured
 
-Two development builds of Eva passed 95 and 90 of 112 attempts on 56 public tasks. Goose 1.64.0 passed 93. All three used the same local 30B model on one RTX 5090. The differences are too small to establish a winner. The study did not test v0.31.0. [Every task and how it was measured](https://jamesarslan.github.io/eva-agent-workspace/docs/results/)
+Two development builds of Eva passed 95 and 90 of 112 attempts on 56 public tasks. Goose 1.64.0 passed 93. All three used the same local 30B model on one RTX 5090. The differences are too small to establish a winner. The study did not test v0.32.0. [Every task and how it was measured](https://jamesarslan.github.io/eva-agent-workspace/docs/results/)
 
 [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/) · [Reading guide for agents](https://jamesarslan.github.io/eva-agent-workspace/AGENTS.md) · [Short index](https://jamesarslan.github.io/eva-agent-workspace/llms.txt) · [Full reference](https://jamesarslan.github.io/eva-agent-workspace/llms-full.txt)
 

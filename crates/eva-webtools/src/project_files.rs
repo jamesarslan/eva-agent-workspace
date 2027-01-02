@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Follows the answer of the browser, which names an address that nobody typed.
-pub(super) const NOTE: &str = "[eva: this is the file as a double click opens it. A page opened like that cannot load modules or fetch other files; one that must needs a server.]";
+pub const NOTE: &str = "[eva: this is the file as a double click opens it. A page opened like that cannot load modules or fetch other files; one that must needs a server.]";
 
 #[derive(Default)]
-pub(super) struct ProjectFiles(Mutex<Option<Served>>);
+pub struct ProjectFiles(Mutex<Option<Served>>);
 
 struct Served {
     root: PathBuf,
@@ -35,8 +35,8 @@ impl Drop for Served {
 
 impl ProjectFiles {
     /// The address for a `file:` address of the project. `None` for every other one.
-    pub(super) fn address(&self, url: &str, folder: &Path) -> Option<String> {
-        let (file, rest) = eva_webtools::file_in_address(url)?;
+    pub fn address(&self, url: &str, folder: &Path) -> Option<String> {
+        let (file, rest) = crate::file_in_address(url)?;
         let file = shared(&file, folder)?;
         let mut served = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let root = folder.canonicalize().ok()?;
@@ -48,14 +48,14 @@ impl ProjectFiles {
         Some(format!("http://127.0.0.1:{port}/{key}/{}{rest}", name.join("/")))
     }
 
-    pub(super) fn is_at(&self, port: u16) -> bool {
+    pub fn is_at(&self, port: u16) -> bool {
         self.0.lock().is_ok_and(|served| served.as_ref().is_some_and(|served| served.port == port))
     }
 }
 
 /// Whether a `file:` address names a file that Eva's browser may show.
-pub(super) fn is_of_project(url: &str, folder: &Path) -> bool {
-    eva_webtools::file_in_address(url).is_some_and(|(file, _)| shared(&file, folder).is_some())
+pub fn is_of_project(url: &str, folder: &Path) -> bool {
+    crate::file_in_address(url).is_some_and(|(file, _)| shared(&file, folder).is_some())
 }
 
 /// The real place of a file of the project that is neither hidden nor keeps a secret.
@@ -215,7 +215,7 @@ mod tests {
 
         let page = files.address(&format!("{}?a=1#top", url(&folder.path().join("my site/index.html"))), folder.path()).unwrap();
         assert!(page.starts_with("http://127.0.0.1:") && page.ends_with("/my%20site/index.html?a=1#top"), "{page}");
-        let port = eva_webtools::port_on_this_computer(&page).unwrap();
+        let port = crate::port_on_this_computer(&page).unwrap();
         assert!(files.is_at(port) && !files.is_at(port ^ 1));
         let key = page.split('/').nth(3).unwrap().to_string();
         let shown = get(port, &format!("/{key}/my%20site/index.html?a=1"), "");

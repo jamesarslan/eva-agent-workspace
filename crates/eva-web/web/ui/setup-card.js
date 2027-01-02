@@ -5,7 +5,7 @@ import { el, announce } from "./dom.js";
 import { action, chip, failure, field, link, list, loading, note, row, select, send, stack, sub } from "./studio.js";
 import { dayWords } from "./schedule-days.js";
 import { nextLine, pickKind, shownKind, TIMED, whenFields } from "./schedule-when.js";
-import { discardSuggestions, listSuggestions } from "./agent-suggestions.js";
+import { discardSuggestions, listSuggestions, suggestionAccessError } from "./agent-suggestions.js";
 import { browserChoice, usualBrowser } from "./routine-browser.js";
 import { startFields, startNote, startsItself, startWords, STARTS } from "./routine-start.js";
 import { routineModelName } from "./routine-model.js";
@@ -93,7 +93,14 @@ function build(agent, message) {
     busy = false; draw();
   };
 
-  const latest = async () => (await listSuggestions(agent.id,message)).items.find(i => i.draft.kind === "setup" || i.draft.from_run);
+  const latest = async () => {
+    const result = await listSuggestions(agent.id,message);
+    if (result.hosted) {
+      missing = "Open this reply on the computer running Eva to review the setup or start the work.";
+      return null;
+    }
+    return result.items.find(i => i.draft.kind === "setup" || i.draft.from_run);
+  };
 
   // The plan with the browser that the card shows as chosen, so a click sends what was seen.
   const proposed = () => {
@@ -112,7 +119,9 @@ function build(agent, message) {
       plan = item?.draft.setup && proposed();
       keepEnd(draw);
     } catch (e) {
-      box.replaceChildren(note(failure(e),"error"), row(action("Try again",read)));
+      const denied = suggestionAccessError(e);
+      box.replaceChildren(note(denied || failure(e),"error"));
+      if (!denied) box.append(row(action("Try again",read)));
     }
   }
 

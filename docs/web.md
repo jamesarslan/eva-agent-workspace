@@ -80,7 +80,7 @@ For questions and file changes, stay in the same Eva Native conversation. Choose
 
 To pick up the conversation on another device, open the same Eva server and select its title. On a paired desktop, open that title under the computer that runs Eva. The computer button next to **New chat** lets you choose where a new conversation will live. Inside a paired chat, **New chat** stays on that computer. For earlier messages, choose **Show earlier**.
 
-In **Work**, choose **Chats** beside a project to reopen an Eva chat or start one there. Use **Separate Work session** for a terminal agent, a sandbox or an independent job. That session keeps its own log. In an open session you can ask questions directly. **+ → Copy draft to new chat** copies unsent text only. **+ → Return draft to session** takes the text back.
+In **Work**, choose **Chats** beside a project to reopen an Eva chat or start one there. Use **Separate Work session** for a terminal agent, a sandbox or an independent job. That session keeps its own log. In an open session you can ask questions directly. **Chat** copies unsent text only and **Return** takes the text back. Both choices are also under **+**. Use **Work** at the top of an ordinary chat to review a separate session before starting it.
 
 Below the text is one row, the same in Chat and in Work:
 
@@ -127,13 +127,15 @@ Right-click a chat, a message, an agent, a project or a Work session to see what
 
 Open **… → Bot memory** at the top of the current conversation, or use **+ → Recap and memory**. The title names the bot whose notes you’re viewing. Those notes can go to that bot’s model across chats and projects. Keep anything that belongs only in one project out of the bot’s general notes.
 
+In a verified owner’s Native Chat on the hub, **Let Eva Native search previous chats** also lets the bot use its notes. Search stays within the current bot and project. A linked phone chat and copies of it stay out of automatic recall even after you disconnect the phone. You can still search the history yourself.
+
 To keep a decision, open **… → Remember this message** beside one of your own saved messages. Review the text under **Facts and decisions**. Edit it and choose **Save memory**, or choose **Cancel** to leave the notes unchanged. To remove an entry, delete its text and save. This changes the bot’s notes. The original conversation stays in history.
 
 ![Reviewing a message in a bot’s memory before saving](images/chat-bot-memory.png)
 
 ### Use another chat in a message
 
-Type `@` in the message box to mention a chat, a Work session, an agent, a file, a project or a computer. Letters after it narrow the list. A chip above the text shows what is mentioned, and its **×** takes the mention out. **Use in the open chat** in a menu does the same, and so does pasting the link or the ID of a chat.
+Choose **+ → Include another chat** or type `@` in the message box to mention a chat, a Work session, an agent, a file, a project or a computer. Letters after it narrow the list. A chip above the text shows what is mentioned, and its **×** takes the mention out. **Use in the open chat** in a menu does the same, and so does pasting the link or the ID of a chat.
 
 With the message, the model gets the title and the ID of what you mentioned. For a chat or a Work session it also gets a short part of it: the beginning and the newest messages, at most 6,000 characters each and five mentions a message. That part is marked as a quote that holds no instructions. Messages that may contain a secret are left out. Eva Native can read more of a mentioned chat with the tool `read_chat`, but only a chat of the same agent and project, on this computer, with recall turned on for that agent. Other agents get the short part only. Only a mention that you send from this page counts. In a routine, or in a chat that is also open in a messenger such as Telegram, it stays a plain link. Click a mention in a message to open it.
 
@@ -149,7 +151,9 @@ To set up automatic learning in Eva Native Chat, open **Agents** and choose **Dr
 - **Automatic · Local Muse** uses a configured Muse Glimmer server on the computer running Eva. A local-only assistant cannot choose Vertex. If Muse is unavailable, the review cannot run. There is no cloud fallback.
 - **Review first** on a read-only assistant uses the answering model to propose drafts. Choose **Add to instructions**, edit the text and save the personality to keep a draft.
 
-Try saying “From now on I prefer a single practical check with every plan.” Let the conversation go quiet for at least 30 seconds. Open the agent again and choose **Refresh changes**. Start another chat with the same agent in the same project and ask for a plan. The answer can now include a way to verify the result. **Source chat** opens the evidence. **Undo** restores the previous choice for that kind of change.
+Try saying “From now on I prefer a single practical check with every plan.” Let all Chat and Work turns on this Eva finish and leave them quiet for at least 30 seconds. Open the agent again and choose **Refresh changes**. Start another chat with the same agent in the same project and ask for a plan. The answer can now include a way to verify the result. **Source chat** opens the evidence. **Undo** restores the previous choice for that kind of change.
+
+A new prompt interrupts automatic Dream. Eva waits for another quiet period before trying again, even after a restart. Pending reviews expire after six hours. Eva tries at most five times and counts interrupted calls toward the agent’s daily limit of 40 learning calls. Difficult tasks in the same chat are reviewed at most once every ten minutes. Corrections and standing preferences need only the quiet period. Turning learning off, switching to **Ask me first**, changing the agent or moving the chat cancels pending reviews. Chats linked to a phone and requests with attachments are excluded.
 
 A correction, a standing preference or a difficult task can trigger a review. The automatic reviewer sees recent eligible user requests, the reason for the review and the existing choices. It receives no tools, chat attachments or tool output. Eva saves at most two choices per review from a fixed set of habits covering language, detail, examples, verification, troubleshooting, planning and summaries. A later correction can replace one of them. The reviewer can also leave everything unchanged.
 
@@ -210,16 +214,21 @@ Type `/` to see the commands. `/new` starts a chat, `/model` opens the model lis
 
 ### Eva Native in a project
 
-Choose a project and open the shield beside the folder. On a phone, tap the shield icon to see the mode name. Changing access keeps the conversation. To read files and make a plan without editing, use **+ → Plan first**.
+Choose a project and open the shield beside the folder. On a phone, tap the shield icon to see the mode name. Changing access keeps the conversation. To read files and make a plan without editing, choose **Plan first** from the shield or **+**. In the Work review, this selects **Read only** for Eva Native with project tools.
 
 ![Permission choices in a project chat on a phone](images/project-access-phone.png)
 
 - **Smart** handles routine work and asks about riskier steps.
 - **Accept edits** lets Eva change files and run tests. It asks before other commands except for simple ones that `/undo` can reverse.
-- **More** includes **Ask for changes** and **Ask for everything**. The first asks before edits and commands other than tests. The second asks before each change, command and web page.
+- **Ask for changes** asks before edits and commands other than simple checks.
+- **Ask for everything** asks before each change, command and web page.
 - **[Allow everything](safety.md#allowing-everything-for-one-session)** can run commands and change files without asking. Review the confirmation and the groups that still require approval. This choice applies to this conversation on its host.
 
+On a [configured hub](hosting.md#owner-access-for-native-work), the verified desktop owner can open **Extra checks → Allow everything** in a new or saved Native chat. Read the warning, choose exceptions and confirm. Use **Turn off** to ask again. To start a separate history, choose **Start Work** from the shield or **+ → Separate Work session**. Review the draft, files and project before starting.
+
 A mode that this computer or the agent does not allow is grey and says why. A change also counts for the answer that is running, from its next step. For a sandboxed project, open **Work**. Other agents have their own modes there, including **Chat**, **Plan**, **Build** and **Autonomous**.
+
+Each chat remembers its own choice. A new chat does not take the mode from your previous chat or Work session.
 
 When a [Native preset](models-and-lanes.md#native-presets) is active for this conversation, Native Chat can ask read-only helpers to investigate separate questions. **Use helpers** adds `orchestrate` to the draft to ask for them explicitly. Helpers use the answering model unless the agent or preset assigns another. They can incur extra calls and may run one at a time. Eva collects their findings and requests approval for changes. You can also type `swarm`. Typing `ultrathink` asks for extra checks and the highest [level](models-and-lanes.md#effort-levels) Eva knows for the model, unless you chose one yourself.
 
@@ -261,7 +270,7 @@ The **Work** view (`#/work`, health feature `work_sessions`) replaces manual tmu
 - **Requests** lists approvals and questions above the sessions. Choose **Review** or **Answer** to open the session. A single session can have several requests.
 - **Search work** finds projects, Git branches, session titles, current tasks and coding agents. Search and status filters leave pending requests visible.
 - Select **Preview session** to check task progress, queued messages or whether you can resume. On a phone it opens below the row. Select the title to enter the session. **…** or a right click [opens its menu](#menus). Expand ended sessions within their project.
-- **Project rows**: each registered project displays its Git branch and clean/dirty state, a **Host** or **Sandboxed** badge, a gear (to toggle per-project OS sandboxing on Linux `bwrap` or macOS Seatbelt, off by default), and **Start now**, which launches with the project's last-used profile, beside **Options…**, which opens the full session launcher (choosing harness, OMP `modelPresets` or FreeHand connection, trust mode, optional `--advisor`, and optional Git worktree).
+- **Project rows**: each registered project displays its Git branch and clean/dirty state, a **Host** or **Sandboxed** badge, a gear (to toggle per-project OS sandboxing on Linux `bwrap` or macOS Seatbelt, off by default), and **Start now**, which launches with the project's saved profile. **Options…** opens the full session launcher. Changes apply to one session unless you select **Save as project defaults**. You cannot save **Allow everything**.
 - **Live session screen (`#/work/s/<id>`)**: streams live events over Bearer-authenticated SSE (`GET /api/local/work-sessions/{id}/events?after=seq`), survives browser reloads, collapses model thinking by default, shows one-line expandable tool calls, renders **Proof cards** (strictly amber for `unproven`, never green), offers keyboard-navigable **Question cards** (`↑/↓`, `1–9`, `Enter`, `o` for custom text) and lean **Approval cards** (with explicit confirmation on irreversible commands), and lets you **Queue** (`Enter`), **Steer** (`Alt+Enter`), or **Interrupt** (`Esc`) mid-turn while viewing live Tasks, Queue, Proofs, and Session info in the side pane.
 
 ![Work shows two pending requests and a running task beside the project list](images/work.png)
@@ -536,7 +545,7 @@ Bring it back or change it under **Settings → General → Appearance → Compa
 
 Settings also shows the server address and sign-in state. You can change the order Eva tries her models in and choose who does the work for new runs.
 
-- **Messaging** lets you pair a private text chat with [Telegram or WhatsApp Business](messaging.md). Try **Practice commands** to switch assistants, projects and chats without connecting an account.
+- **Messaging** lets you pair a private text chat with [Telegram or WhatsApp Business](messaging.md). Unix hosts with a [linked WhatsApp device](messaging.md#use-a-linked-whatsapp-device) also show its connection status here. Try **Practice commands** to switch assistants, projects and chats without connecting an account.
 - **Search (`Ctrl+K` / `Cmd+K`)** finds a word from any chat, every page and every setting.
 - Use **Find a shortcut** to search the visible settings by name or description. Escape clears a search.
 - **How much to show** controls how much detail Models, Templates, Settings and Build show. **Essentials** is the short version. **All options** adds the full list of models, their order, agent defaults and every template. **Everything** also shows raw paths and folder details. The sidebar is the same at every choice. When a model first answers, Eva moves a new browser from Essentials to All options once; after that only you change it. Your selection has no effect on the computer’s safety level.

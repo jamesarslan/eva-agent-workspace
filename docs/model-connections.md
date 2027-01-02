@@ -9,13 +9,17 @@ The same menu of models opens everywhere you choose one: beside **Send** in Chat
 | In the menu | What it does |
 | --- | --- |
 | Search | Finds a model by its name, its ID, its provider or its account. It also finds models that are switched off. |
-| **Filter** | Shows only favourites, free models, models on this computer, or models that take pictures or tools. |
+| **Filter** | Combines choices such as **Subscriptions**, **No known issue**, favourites, free models and supported features. |
 | **All providers** | Shows the models of one account. |
 | The star | Puts a model in **Favourites** at the top. |
 | The arrow at the end of a row | Opens the levels of that model, and **Thinking** when it can be switched off. On a phone, tap it. |
 | **Refresh models** | Asks your accounts which models they have now. It shows when that was last done. |
 | **Add custom model…** | Adds a model by its ID. **Check** sends one small request with it. Nothing is sent before you press it. |
-| **Edit models…** | Switches the models of an account on or off in the menu. A model that is off still works where it is in use. |
+| **Edit models…** | Switches the models of an account on or off in the menu. A model that is off still works where it is in use. Where supported, **Check** tests one model without changing the switch or default. |
+
+**Subscriptions** shows plan accounts such as ChatGPT, Claude and Google AI. **No known issue** uses the saved state of accounts on this computer. It sends no prompt and cannot confirm the remaining quota. A provider can list models even after an account reaches its limit. Eva keeps that warning after a list refresh.
+
+To try a listed model with a key or a server of your own, choose **Edit models → Check**. Review the model ID and account, then choose **Send check**. The provider may charge for this short request. Subscription programs keep their own sign-ins. Free-only OpenRouter accounts accept only `openrouter/free` and IDs ending in `:free`, even for a check.
 
 On a keyboard, the arrow keys move through the list, Enter takes the model, the right arrow opens the levels and Escape closes the menu.
 
@@ -30,7 +34,7 @@ An OMP preset that is not available keeps its original IDs. Connect the missing 
 - **Default model** is what new chats and new Work sessions start with. A project keeps the choice you saved for it. If you later choose a default account, or a default for the same agent program under **Advanced**, Work follows that newer choice.
 - **Accounts** has one row for each account, with the number of its models in the menu. **Edit models** changes that number. The account that holds the default says so, for example **Default for chats**. The rest is behind **Manage**. **Saved** means the settings are stored. It does not mean that a provider accepted the key. An account that is signed out or has lost its key moves to **Needs sign-in**. When an account did not answer, its row says why and when, and the button that repairs it stands in front.
 - **This computer** counts the models that run here. **Open** leads to [Local models](local-models.md).
-- **Accounts of OMP** holds the providers that OMP is signed in to, when there are two or more. Eva reads that list from OMP when you press **Refresh models**, or when you open the menu and the list is older than a day. It keeps the list until the next time.
+- **Accounts of OMP** groups two or more providers that OMP lists. Eva reads that list from OMP when you press **Refresh models**, or when you open the menu and the list is older than a day. It keeps the list until the next time. If OMP finds no models, check its providers and press **Refresh models** again. A signed-out plan no longer hides a working OMP provider.
 - **If it does not answer, the next one takes over** is the list below the default for chats, in order. **Make default**, the arrows and the switch of each row change it in place. While nobody chose, one line asks instead: **Let** the next model **take over**. See [What answers, and what takes over](models-and-lanes.md#what-answers-and-what-takes-over). It appears when there is more than one model that could answer.
 - **Advanced** opens **Agent programs**, **Presets and all models** and **Transfer setup**.
 - **Add an account** lists subscriptions, API services and local servers.

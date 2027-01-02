@@ -271,15 +271,20 @@ fn with_the_same_sign_in(ready: &[Lane], file: &[Lane], saved: &[Lane], environm
 /// Enabled API-key Vertex lanes from `eva.toml` (respecting `models.order` switches) and saved
 /// Google models with a key, for same-model fallback when `gcloud` sign-in is missing or ran out.
 pub(crate) fn google_key_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<Lane> {
+    let choice = cfg.lane_choice.get();
+    if choice.as_ref().is_some_and(|c| c.takes_over == Some(false)) {
+        return Vec::new();
+    }
     let mut out: Vec<Lane> = cfg
         .ready_lanes()
         .into_iter()
         .filter(|lane| lane.enabled && lane.kind.has_google_key())
         .collect();
     out.extend(
-        saved(cfg, db)
-            .into_iter()
-            .filter(|lane| lane.enabled && lane.kind.has_google_key()),
+        saved(cfg, db).into_iter().filter(|lane| {
+            lane.enabled && lane.kind.has_google_key()
+                && !choice.as_ref().is_some_and(|c| c.off.contains(&lane.id))
+        }),
     );
     out
 }

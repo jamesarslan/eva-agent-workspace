@@ -30,7 +30,6 @@ pub(super) struct Job {
     pub(super) actor: String,
     pub(super) chat: Chat,
     pub(super) ticket: u64,
-    pub(super) dream_turns: Vec<(i64, String)>,
     pub(super) reason: Reason,
     pub(super) lines: Vec<Line>,
     pub(super) unknown_text: bool,
@@ -129,7 +128,7 @@ pub(super) fn parse(reply: &str) -> Vec<Item> {
     drafts
 }
 
-fn clip(text: &str) -> String {
+pub(super) fn clip(text: &str) -> String {
     let count = text.chars().count();
     if count <= LONGEST {
         return text.to_owned();
@@ -158,11 +157,13 @@ impl Job {
         match load(&self.db, &self.chat.0) {
             Ok(prefs) if used().is_ok_and(|n| n < DAILY_LIMIT) => {
                 let mode = Learning::of(&self.db, prefs.as_ref());
-                if !self.dream_turns.is_empty() {
-                    return if mode == Learning::On && prefs.as_ref().is_some_and(|p|
-                        p.options.automatic() && Some(p.revision) == self.db.agent.as_ref().map(|a| a.revision)
-                        && (!self.db.hub_dream || self.db.reviewed_agent_revision == Some(p.revision))
-                    ) { Learning::On } else { Learning::Off };
+                // Never promote a waiting draft to automatic learning after a settings change.
+                if matches!(self.place, Place::Chat) && (
+                    prefs.as_ref().is_some_and(|p| p.options.automatic())
+                    || prefs.as_ref().map(|p| p.revision) != self.db.agent.as_ref().map(|a| a.revision)
+                    || !dream::unlinked(&self.db, &self.chat.1)
+                ) {
+                    return Learning::Off;
                 }
                 if self.db.hub_dream {
                     return if mode != Learning::Off && prefs.as_ref().is_some_and(|p|
@@ -290,9 +291,6 @@ impl Job {
             return None;
         }
         let (project, name) = project.map(|p| (p.id, p.name)).unwrap_or_default();
-        if !self.dream_turns.is_empty() {
-            return self.improve(&project, stop);
-        }
         let conversation = self.conversation()?;
         let last = conversation.last;
         let saved = format!("{}{}",
@@ -331,37 +329,6 @@ impl Job {
         }).collect();
         let added = suggestions::publish_learned(&self.db, &self.chat.0, &project, last, &drafts).unwrap_or(0);
         Some((last, model, kept + added))
-    }
-
-    /// One review, without tools, notebooks, file content or assistant replies. A
-    /// model switch never replays requests from before the owner's decision.
-    fn improve(&self, project: &str, stop: &AtomicBool) -> Option<(i64, String, usize)> {
-        let (id, thread) = (&self.chat.0, &self.chat.1);
-        let options = &self.db.agent.as_ref()?.options;
-        let t = self.db.get_thread(thread).ok()??;
-        if t.dot_id != *id || t.project_id.as_deref().unwrap_or_default() != project
-            || (!options.project.is_empty() && options.project != project) { return None }
-        let messages = self.db.prompt_history(id, thread, MESSAGES).ok()?;
-        let last = messages.last().filter(|m| m.sender == "assistant")?.id;
-        let reviewed = self.reviewed()?;
-        let mut questions = Vec::new();
-        for m in messages.iter().filter(|m| m.sender == "user" && m.id > reviewed) {
-            if !self.dream_turns.iter().any(|(_, turn)| !turn.is_empty() && m.turn_id.as_ref() == Some(turn)) {
-                continue;
-            }
-            let request = crate::second_look::own_words(&m.content)?;
-            if request.contains("[REDACTED]") || self.db.secrets_vault.unsafe_for_memory(&request) { return None }
-            questions.push(clip(&request));
-        }
-        if questions.is_empty() { return None }
-        let prior = dream::current(&self.db, id, project).ok()?;
-        let request = json!({"signal":self.reason.text(),"current":prior,"requests":questions}).to_string();
-        let (lane, purpose) = dream::reviewer(&self.cfg, &self.db, options).ok()?;
-        if stop.load(Ordering::Relaxed) || self.mode() != Learning::On { return None }
-        let (reply, model) = self.ask_lane(&lane, purpose, dream::prompt(), &request, Vec::new(), stop)?;
-        if stop.load(Ordering::Relaxed) { return None }
-        let kept = dream::apply(&self.db, id, thread, project, last, &model, &reply, &prior)?;
-        Some((last, model, kept))
     }
 
     /// Let the model bring its own skills in order. Returns its reply, its name and the number of changes.
@@ -434,31 +401,34 @@ impl Job {
 
     /// One request to the lane that answered. Without tools it is a single reply.
     fn ask(&self, system: String, request: &str, tools: Vec<Box<dyn Tool>>, stop: &AtomicBool) -> Option<(String, String)> {
-        self.ask_lane(&self.lane, self.purpose, system, request, tools, stop)
+        ask_lane(&self.db, &self.chat.0, (&self.lane, self.purpose), system, request, tools, stop)
     }
+}
 
-    fn ask_lane(&self, lane: &Lane, purpose: ModelPurpose, system: String, request: &str, tools: Vec<Box<dyn Tool>>, stop: &AtomicBool) -> Option<(String, String)> {
-        if self.db.secrets_vault.unsafe_for_memory(request) {
-            return None;
-        }
-        let options = eva_turns::LaneModelOptions::default();
-        let store = eva_turns::ContextWindowStore::for_turns(&self.db.data_dir());
-        let model = eva_turns::prepare_lane(lane, purpose, &options, &Default::default(), &store).ok()?;
-        let dir = tempfile::tempdir().ok()?;
-        let mut session = Session::create(dir.path(), "learning").ok()?;
-        let meter = crate::agent_usage::Meter::default();
-        let config = HarnessConfig {
-            max_steps: if tools.is_empty() { 1 } else { STEPS },
-            system_prompt: Some(system),
-            usage_observer: Some(meter.observer()),
-            ..Default::default()
-        };
-        let agent = Harness::with_tools(Workspace::new(dir.path()).ok()?, tools, config);
-        let mut gate = ApprovalGate::with_outcome(ApprovalPolicy::AskAllChanges, |_| ApprovalOutcome::RefusedByRule(None));
-        let turn = agent.run_turn(model.model.as_ref(), &mut session, request, &mut gate, stop, &mut |_| {});
-        // The Usage view counts this call with the agent's other calls.
-        meter.finish(&self.db, &self.chat.0);
-        let turn = turn.ok().filter(|t| t.stop_reason == StopReason::Completed && !stop.load(Ordering::Relaxed))?;
-        Some((eva_router::strip_thinking(&turn.answer), model.model_id))
+pub(super) fn ask_lane(
+    db: &EvaDb, dot: &str, (lane, purpose): (&Lane, ModelPurpose), system: String, request: &str,
+    tools: Vec<Box<dyn Tool>>, stop: &AtomicBool,
+) -> Option<(String, String)> {
+    if stop.load(Ordering::Relaxed) || db.secrets_vault.unsafe_for_memory(request) {
+        return None;
     }
+    let options = eva_turns::LaneModelOptions::default();
+    let store = eva_turns::ContextWindowStore::for_turns(&db.data_dir());
+    let model = eva_turns::prepare_lane(lane, purpose, &options, &Default::default(), &store).ok()?;
+    let dir = tempfile::tempdir().ok()?;
+    let mut session = Session::create(dir.path(), "learning").ok()?;
+    let meter = crate::agent_usage::Meter::default();
+    let config = HarnessConfig {
+        max_steps: if tools.is_empty() { 1 } else { STEPS },
+        system_prompt: Some(system),
+        usage_observer: Some(meter.observer()),
+        ..Default::default()
+    };
+    let agent = Harness::with_tools(Workspace::new(dir.path()).ok()?, tools, config);
+    let mut gate = ApprovalGate::with_outcome(ApprovalPolicy::AskAllChanges, |_| ApprovalOutcome::RefusedByRule(None));
+    let turn = agent.run_turn(model.model.as_ref(), &mut session, request, &mut gate, stop, &mut |_| {});
+    // The Usage view counts this call with the agent's other calls.
+    meter.finish(db, dot);
+    let turn = turn.ok().filter(|t| t.stop_reason == StopReason::Completed && !stop.load(Ordering::Relaxed))?;
+    Some((eva_router::strip_thinking(&turn.answer), model.model_id))
 }

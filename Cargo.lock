@@ -136,6 +136,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayref"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
+
+[[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -463,6 +475,12 @@ name = "by_address"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
@@ -815,6 +833,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "damascene-fonts-roboto"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3349861f3c89e5cd89cf66b07a13b3ee750760a32e2e4943d2283a31c068874"
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1039,14 +1063,14 @@ dependencies = [
 
 [[package]]
 name = "eva-acp"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "eva-agent"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "serde",
@@ -1057,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "eva-app"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -1084,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "eva-approvals"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "cap-fs-ext",
  "getrandom 0.2.17",
@@ -1098,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "eva-catalog"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-recommend",
  "ring",
@@ -1111,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "eva-cli"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "cap-fs-ext",
@@ -1133,6 +1157,7 @@ dependencies = [
  "eva-hardware",
  "eva-harness",
  "eva-helpers",
+ "eva-images",
  "eva-judge",
  "eva-kits",
  "eva-local",
@@ -1155,6 +1180,7 @@ dependencies = [
  "eva-tui",
  "eva-turns",
  "eva-video",
+ "eva-visuals",
  "eva-voice",
  "eva-web",
  "eva-webtools",
@@ -1181,11 +1207,11 @@ dependencies = [
 
 [[package]]
 name = "eva-context"
-version = "0.31.0"
+version = "0.32.0"
 
 [[package]]
 name = "eva-control"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1198,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "eva-doctor"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1208,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "eva-ears"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-voice",
  "libloading",
@@ -1217,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "eva-endpoints"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1226,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "eva-engines"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-catalog",
  "flate2",
@@ -1241,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "eva-evals"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -1258,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "eva-factory"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-lookaround",
@@ -1271,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "eva-files"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "eva-video",
@@ -1282,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "eva-hardware"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1291,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "eva-harness"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1314,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "eva-helpers"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-approvals",
  "eva-harness",
@@ -1326,8 +1352,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "eva-images"
+version = "0.32.0"
+dependencies = [
+ "base64 0.22.1",
+ "eva-agent",
+ "eva-harness",
+ "eva-model-vertex",
+ "eva-programs",
+ "eva-visuals",
+ "jpeg-decoder",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "eva-judge"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-agent",
@@ -1344,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "eva-kits"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "ring",
  "serde",
@@ -1353,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "eva-local"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-catalog",
@@ -1375,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "eva-lookaround"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1384,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "eva-machines"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "eva-doctor",
@@ -1398,11 +1442,14 @@ dependencies = [
 
 [[package]]
 name = "eva-mcp"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
+ "base64 0.22.1",
  "eva-files",
  "eva-harness",
+ "eva-images",
  "eva-video",
+ "eva-visuals",
  "serde",
  "serde_json",
  "tempfile",
@@ -1412,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "eva-model-api"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "serde",
@@ -1422,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "eva-model-codex"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "eva-router",
@@ -1433,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "eva-model-vertex"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "eva-router",
@@ -1444,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "eva-notify"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -1452,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "eva-packs"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-catalog",
  "eva-engines",
@@ -1468,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "eva-pair"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "getrandom 0.2.17",
  "qrcode",
@@ -1478,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "eva-permissions"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-doctor",
  "eva-endpoints",
@@ -1491,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "eva-plugins"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1517,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "eva-programs"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-acp",
  "eva-approvals",
@@ -1531,11 +1578,11 @@ dependencies = [
 
 [[package]]
 name = "eva-recall"
-version = "0.31.0"
+version = "0.32.0"
 
 [[package]]
 name = "eva-recommend"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1543,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "eva-router"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-signin-openai",
  "ring",
@@ -1554,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "eva-runtime"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1576,6 +1623,7 @@ dependencies = [
  "eva-hardware",
  "eva-harness",
  "eva-helpers",
+ "eva-images",
  "eva-judge",
  "eva-kits",
  "eva-local",
@@ -1599,6 +1647,7 @@ dependencies = [
  "eva-trust",
  "eva-turns",
  "eva-video",
+ "eva-visuals",
  "eva-voice",
  "eva-web",
  "eva-webtools",
@@ -1632,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "eva-sessions"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-harness",
@@ -1646,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "eva-setup"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-doctor",
  "eva-endpoints",
@@ -1659,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "eva-signin-openai"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -1673,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "eva-templates"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "toml",
@@ -1681,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "eva-terminal"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "getrandom 0.2.17",
  "portable-pty",
@@ -1693,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "eva-trust"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1705,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "eva-tui"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -1723,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "eva-turns"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-endpoints",
  "eva-files",
@@ -1741,14 +1790,27 @@ dependencies = [
 
 [[package]]
 name = "eva-video"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
+name = "eva-visuals"
+version = "0.32.0"
+dependencies = [
+ "damascene-fonts-roboto",
+ "pdf-writer",
+ "png",
+ "serde",
+ "serde_json",
+ "tiny-skia",
+ "ttf-parser",
+]
+
+[[package]]
 name = "eva-voice"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "flate2",
  "serde",
@@ -1761,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "eva-web"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-files",
  "eva-templates",
@@ -1772,11 +1834,14 @@ dependencies = [
 
 [[package]]
 name = "eva-webtools"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
+ "eva-approvals",
  "eva-harness",
  "serde",
  "serde_json",
+ "sysinfo",
+ "tempfile",
  "tungstenite",
  "ureq",
  "url",
@@ -1784,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "eva-worklevel"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2451,6 +2516,12 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "js-sys"
@@ -3249,6 +3320,18 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pdf-writer"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ebae694e2aa3805ba367e04697e9b41ebe8954ef86ae32b69534f4829899f3d"
+dependencies = [
+ "bitflags 2.13.2",
+ "itoa",
+ "memchr",
+ "ryu",
 ]
 
 [[package]]
@@ -4200,6 +4283,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "strict-num"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4458,6 +4547,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
 
 [[package]]
+name = "tiny-skia"
+version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83d13394d44dae3207b52a326c0c85a8bf87f1541f23b0d143811088497b09ab"
+dependencies = [
+ "arrayref",
+ "arrayvec",
+ "bytemuck",
+ "cfg-if",
+ "log",
+ "tiny-skia-path",
+]
+
+[[package]]
+name = "tiny-skia-path"
+version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c9e7fc0c2e86a30b117d0462aa261b72b7a99b7ebd7deb3a14ceda95c5bdc93"
+dependencies = [
+ "arrayref",
+ "bytemuck",
+ "strict-num",
+]
+
+[[package]]
 name = "tinyasr"
 version = "0.1.0"
 source = "git+https://github.com/dkaraush/tinyasr?rev=c2e03f26442ab2e4b9e14c3919a85eede2f86d84#c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
@@ -4638,6 +4752,12 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tungstenite"
@@ -5411,7 +5531,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "flate2",
  "pulldown-cmark",

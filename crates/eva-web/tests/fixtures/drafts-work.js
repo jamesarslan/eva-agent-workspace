@@ -61,12 +61,15 @@ await back("Start a Work session");
 await ready();
 check(trust() === "strict" && !q("#work-launch-everything").checked && launcher().textContent.includes("“Allow everything” is off again"), "restored everything");
 
-// Escape, a click outside and the close button all keep it. Cancel gives it up, with Undo.
+// Escape, a click outside and the close button keep the task, not consent to save settings.
+q("#work-launch-remember").click();
+check(q("#work-launch-remember").checked, "could not opt in");
 escape();
 await wait(() => bar().startsWith("Draft kept: Start a Work session"), "Resume offer");
 fit();
 q("#draft-resume").click();
 await ready();
+check(!q("#work-launch-remember").checked, "a restored draft could replace the project defaults");
 launcher().dispatchEvent(new MouseEvent("click"));
 await wait(() => !launcher() && q("#draft-resume"), "Resume after a click outside");
 q("#draft-resume").click();
@@ -90,7 +93,7 @@ answers["POST /api/local/work-sessions"] = body => {
 type(q("#work-launch-prompt"), "Compare the totals");
 start().click();
 await wait(() => location.hash.startsWith("#/work/s/ws_demo1") && !launcher(), "the new session");
-check(created.length === 1 && created[0].trust_mode === "strict" && created[0].harness === "omp" &&
+check(created.length === 1 && created[0].session_only === true && created[0].trust_mode === "strict" && created[0].harness === "omp" &&
   created[0].omp_plugins?.[0]?.tools.join() === "inspect_1", "the session lost a choice");
 check(!stored() && !bar(), "a started launcher left a draft");
 

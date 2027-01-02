@@ -32,6 +32,7 @@ use crate::router::Progress;
 mod omp_plugins;
 mod pi_tools;
 mod vendor_tools;
+mod visuals;
 
 /// Grace period after a CLI emits a terminal NDJSON event (`agent_end` / `result` / `turn.completed`)
 /// before tearing down any lingering worker subprocess.
@@ -2038,6 +2039,11 @@ pub fn run_agent_cli_turn(
         user_text
     };
     let memory = db.memory_for_chat(cfg, actor, thread_id, user_text);
+    use crate::policy::CapabilityLevel;
+    let cap = CapabilityLevel::from_str_lossy(&dot.capability);
+    let read_only = matches!(cap, CapabilityLevel::ReadOnly | CapabilityLevel::DraftOnly)
+        || work_level == eva_worklevel::WorkLevel::Safe;
+    let visual_reply = visuals::Access::for_turn(db, mode != "plan" && crate::memory::memory_owner(cfg, actor), cap);
     let whole = |recent: &[(String, String)]| {
         let mut prompt = build_cli_prompt(
             dot,
@@ -2049,6 +2055,7 @@ pub fn run_agent_cli_turn(
             recent,
             request,
         );
+        if visual_reply != visuals::Access::None { prompt = format!("{}\n\n{prompt}", visuals::guidance(visual_reply)); }
         if db.agent.is_some() && !dot.instructions.trim().is_empty() { prompt = format!("Agent instructions\n{}\n\n{prompt}", dot.instructions); }
         if let Some(block) = &memory { prompt = format!("{block}\n\n{prompt}"); }
         if only_looks { prompt = format!("{FROM_AFAR}\n\n{prompt}"); }
@@ -2056,10 +2063,6 @@ pub fn run_agent_cli_turn(
     };
     let prompt = whole(&recent_history);
     let short = goes_on.as_ref().map(|_| whole(&[]));
-    use crate::policy::CapabilityLevel;
-    let cap = CapabilityLevel::from_str_lossy(&dot.capability);
-    let read_only = matches!(cap, CapabilityLevel::ReadOnly | CapabilityLevel::DraftOnly)
-        || work_level == eva_worklevel::WorkLevel::Safe;
     let vendor = vendor_tools::Turn {
         db, dot: dot_id, thread: thread_id, id: &ctx.turn_id, engine,
         profile: ctx.selected.as_deref().map(|account| account.id()),
@@ -2082,15 +2085,17 @@ pub fn run_agent_cli_turn(
             return Err(STOPPED_ERR.to_string());
         }
     }
+    let reply = visuals::Stream::default();
+    let stream = |chunk: &str| reply.push(chunk, on_delta);
     let mut outcome = if let CliAgentKind::Acp(program) = engine {
         crate::acp_agents::chat::turn(crate::acp_agents::chat::Message {
             cfg, db, actor, dot: dot_id, thread: thread_id, turn: &ctx.turn_id, program, bin: &bin, folder: &ws_path,
             project: project.as_ref().map(|p| p.id.as_str()), only_looks: only_looks || read_only || mode == "plan", model: ctx.chat_model.as_deref(),
-            goes_on: goes_on.as_deref().zip(short.as_deref()), prompt: &prompt, questions: ctx.questions.as_ref().filter(|_| !only_looks), progress, on_delta, cancel,
+            goes_on: goes_on.as_deref().zip(short.as_deref()), prompt: &prompt, questions: ctx.questions.as_ref().filter(|_| !only_looks), progress, on_delta: &stream, cancel,
         })?
     } else {
         let answered = invoke_cli_once(
-            db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), ctx.chat_model.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel, None,
+            db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), ctx.chat_model.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, &stream, cancel, None,
         );
         answered.inspect_err(|why| {
             if why != STOPPED_ERR && engine == CliAgentKind::Codex {
@@ -2099,6 +2104,7 @@ pub fn run_agent_cli_turn(
         })?
     };
 
+    reply.finish(db, visual_reply, &mut outcome, cancel, on_delta);
     if outcome.cancelled {
         if !outcome.answer.trim().is_empty() {
             progress("saving", "Saving partial reply…", Some(&outcome.model_used));
@@ -2148,6 +2154,7 @@ pub fn run_agent_cli_turn(
                             .map_err(|_| "Could not recheck the selected account.")?
                             .block_on(selected.recheck())?;
                     }
+                    let reply = visuals::Stream::default();
                     let follow_up = invoke_cli_once(
                         db,
                         engine,
@@ -2161,7 +2168,7 @@ pub fn run_agent_cli_turn(
                         work_level,
                         &followup_prompt,
                         progress,
-                        on_delta,
+                        &|chunk| reply.push(chunk, on_delta),
                         cancel,
                         None,
                     );
@@ -2173,7 +2180,11 @@ pub fn run_agent_cli_turn(
                             return Err(e.clone());
                         }
                     }
-                    if let Ok(next) = follow_up {
+                    if let Ok(mut next) = follow_up {
+                        reply.finish(db, visual_reply, &mut next, cancel, on_delta);
+                        if next.cancelled && next.answer.trim().is_empty() {
+                            return Err(STOPPED_ERR.into());
+                        }
                         if !next.answer.trim().is_empty() {
                             outcome.answer = next.answer;
                         }

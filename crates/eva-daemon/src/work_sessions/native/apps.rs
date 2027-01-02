@@ -81,6 +81,10 @@ fn shown(cfg: &EvaConfig, db: &EvaDb, session: &WorkSession) -> Result<Option<Va
     let unread = "Eva could not read the connected apps. Try again.";
     let names: BTreeMap<String, String> = db.list_dots().map_err(|_| unread)?.into_iter().map(|a| (a.id, a.name)).collect();
     let agent = names.get(&worker.dot).cloned().unwrap_or_else(|| "Eva".into());
+    if TrustMode::parse(&session.trust_mode) == Ok(TrustMode::ReadOnly) {
+        return Ok(Some(json!({"agent": {"id": worker.dot, "name": agent},
+            "can_add": false, "reads_only": true, "apps": []})));
+    }
     let dir = db.data_dir();
     let can_add = worker.can_add();
     let accounts = PluginStore::open_default(&dir).and_then(|store| store.list_accounts(None)).map_err(|_| unread)?;

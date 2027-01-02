@@ -203,6 +203,27 @@ fn short(here: &Here, text: &str) -> String {
     if text.chars().count() <= MOST { text } else { text.chars().take(MOST - 1).chain(['…']).collect() }
 }
 
+// Keep the full run identifier and recovery commands on the approval card.
+// The sidebar only has room for the project and the reason it stopped.
+fn card_lines<'a>(kind: &str, title: &'a str, body: &'a str, payload: &Value) -> (String, &'a str) {
+    let first = body.lines().next().unwrap_or_default();
+    if kind == "wb_failure" {
+        if let Some(run) = payload["wb_run_id"].as_str().filter(|s| !s.is_empty()) {
+            let prefix = format!("Run failed: {run}");
+            if let Some(rest) = title.strip_prefix(&prefix) {
+                let reason = body.lines().nth(1).and_then(|line| line.strip_prefix("Reason: ")).unwrap_or(first);
+                if rest.is_empty() {
+                    return ("Run failed".into(), reason);
+                }
+                if let Some(repo) = rest.strip_prefix(" (").and_then(|s| s.strip_suffix(')')) {
+                    return (format!("{repo} · Run failed"), reason);
+                }
+            }
+        }
+    }
+    (title.into(), first)
+}
+
 fn asks(here: &Here, rows: &[(Row, Option<String>)], pending_approvals: u64, questions: &[Value]) -> Result<Vec<Ask>, No> {
     let st = app(here)?;
     let title = |agent: &str, id: &str| {
@@ -230,7 +251,10 @@ fn asks(here: &Here, rows: &[(Row, Option<String>)], pending_approvals: u64, que
                     agent: card.source_dot,
                     id,
                 },
-                None => Ask { kind: Where::Card, title: short(here, &card.title), text: short(here, card.body.lines().next().unwrap_or_default()), agent: card.source_dot, id: card.id },
+                None => {
+                    let (title, text) = card_lines(&card.kind, &card.title, &card.body, &payload);
+                    Ask { kind: Where::Card, title: short(here, &title), text: short(here, text), agent: card.source_dot, id: card.id }
+                }
             });
         }
     }

@@ -100,7 +100,7 @@ function waitForState(fn, label, maxMs = 15000) {
     const immediate = fn();
     if (immediate) return Promise.resolve(immediate);
   } catch (_err) {}
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
     const done = (val) => {
       if (settled) return;
@@ -108,7 +108,8 @@ function waitForState(fn, label, maxMs = 15000) {
       observer.disconnect();
       clearInterval(poll);
       clearTimeout(timer);
-      resolve(val);
+      if (val) resolve(val);
+      else reject(new Error("timeout: " + label + " at " + location.hash));
     };
     const check = () => {
       try {
@@ -124,10 +125,7 @@ function waitForState(fn, label, maxMs = 15000) {
       characterData: true,
     });
     const poll = setInterval(check, 50);
-    const timer = setTimeout(() => {
-      issues.push("timeout: " + label);
-      done(null);
-    }, maxMs);
+    const timer = setTimeout(() => done(null), maxMs);
     check();
   });
 }
@@ -1045,7 +1043,11 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       },
       "FreeHand default without unsupported host connection choices",
     );
+    if (trustInputs().some(i => i.checked) || !launchDlg.querySelector("[data-launcher-submit]").disabled) {
+      issues.push("Smart silently switched to FreeHand’s own settings");
+    }
     launchDlg.querySelector('[data-harness="omp"]')?.click();
+    launchDlg.querySelector("#work-trust-experienced_engineer").click();
     await waitForState(
       () => launchDlg.querySelector('.work-launcher-warnings')?.textContent.includes("Project sandbox off"),
       "sandbox warning for Experienced Engineer",
@@ -1736,7 +1738,12 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
 
     const real = window.fetch;
     const creates = [];
-    let shadow = false, noStrict = false, legacy = false;
+    const lane = {kind: "lane", selector: "lane:local-demo", model: "demo", ready: true, thinking_levels: ["high"]};
+    report.catalog = [lane];
+    const nativeLane = routeFromChat("harness", "", report, "ask", "lane:local-demo:high");
+    expect(nativeLane?.sourceProfile.preset === lane.selector && nativeLane.sourceProfile.agent_model === "thinking:high", "lost the Native lane or effort");
+    expect(!routeFromChat("harness", "", report, "ask", "lane:local-demo:low"), "unsupported effort accepted");
+    let shadow = false, noStrict = false, legacy = false, changeLane = false;
     window.fetch = async (target, options = {}) => {
       const path = new URL(target.url || target, location.href).pathname;
       if (path === "/api/local/work-sessions" && options.method === "POST") {
@@ -1752,6 +1759,8 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
       }
       if (path !== "/api/local/presets") return response;
       const data = await response.json();
+      data.presets.push({ id: "eva:" + lane.selector, name: lane.selector, model: changeLane ? "different" : lane.model,
+        harness: "eva", source: "eva_lane", ready: true, thinking_levels: lane.thinking_levels });
       if (noStrict) data.trust_modes = data.trust_modes.filter(m => m.id !== "strict");
       if (legacy) data.presets = data.presets.filter(p => p.id !== "eva:agent-default");
       if (shadow) {
@@ -1816,6 +1825,24 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
     await waitForState(() => creates.length === 2, "explicit native order");
     expect(creates[1].preset === "agent-default" && creates[1].model_connection === "" &&
       creates[1].trust_mode === "ask", "agent default used the saved project profile");
+    q('dialog[open] a[href="#/"]').click();
+    await waitForState(() => q("#chat-input"), "back in Chat");
+    prepareWorkLaunch("p_notes", "Direct model", { ...nativeLane, fromChat: true });
+    location.hash = "#/work?launch=review";
+    await waitForState(() => submit() && !submit().disabled, "lane ready");
+    q('[data-harness="omp"]').click();
+    q('[data-harness="eva"]').click();
+    expect(preset() === lane.selector && !submit().disabled, "lost lane on agent switch");
+    changeLane = true;
+    submit().click();
+    await waitForState(() => q("[data-launcher-error]")?.innerText.includes("Could not verify"), "lane model recheck");
+    expect(submit().disabled && creates.length === 2, "changed model was submitted");
+    changeLane = false;
+    q("#work-launch-preset-uses button").click();
+    await waitForState(() => !submit().disabled, "lane restored");
+    submit().click();
+    await waitForState(() => creates.length === 3, "direct lane");
+    expect(creates[2].preset === lane.selector && creates[2].agent_model === "thinking:high", "lost lane or effort on submit");
     "##;
     run_headless_driver_for_scenario(
         browser_bin,
@@ -2285,12 +2312,13 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     unavailable = false;
     query(hint + " button").click();
     await waitForState(() => !query(submit).disabled, "connection recovered");
+    query("#work-launch-remember").click();
     query(submit).click();
     await startSession();
     const actual = creates[0];
     expect(!chatSends && creates.length === 1 && actual?.project_id === "p_notes" && actual?.model_connection === cliId &&
       actual?.trust_mode === "ask" && actual?.harness === "omp" && actual?.preset === "default" &&
-      !actual?.advisor && actual?.worktree && actual?.prompt === text, "one exact Work creation");
+      !actual?.advisor && actual?.worktree && actual?.prompt === text && !actual.session_only, "one exact Work creation");
     location.hash = "#/";
     await ready("#chat-model-picker:enabled");
     expect(!query("#chat-input").value && !chat(), "draft and pin clear on success");
@@ -2321,10 +2349,12 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     expect(query(submit).disabled && query(pin).value === cliId, "pinned account must be ready");
     choose(pin, "");
     expect(!query(submit).disabled, "explicit Agent default allowed");
+    expect(!query("#work-launch-remember").checked, "a different account starts as session-only");
+    query("#work-launch-remember").click();
     query(submit).click();
     await waitForState(() => creates.length === 3 && location.hash.startsWith("#/work/s/") &&
       shows(".work-session-meta", "OMP") && !query(profile), "default session created");
-    expect(creates[2].model_connection === "", "explicit empty override clears the profile pin");
+    expect(creates[2].model_connection === "" && !creates[2].session_only, "saving Agent default clears the profile pin");
 
     report.model_connections = [account];
     report.connection_support.freehand = { supported: true, detail: "" };
@@ -2362,7 +2392,7 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     await ready("#chat-send-btn");
     location.hash = "#/work";
     (await ready(open)).click();
-    await ready(launcher);
+    await ready(launcher + ' [data-launcher-submit][aria-busy="false"]');
     expect(!query(pin), "legacy host has no named accounts");
     await close();
     saved = cliId;
@@ -3034,7 +3064,7 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
       if (url.pathname === workPath + "/ws_fail1") {
         const data = await response.json();
         Object.assign(data.session, { harness: agent, preset: "default", model_connection: saved, resumable: true,
-          trust_mode: "strict", advisor: false, last_error: "The agent stopped before confirming its reply." });
+          trust_mode: "experienced_engineer", advisor: false, last_error: "The agent stopped before confirming its reply." });
         return json(data);
       }
       return response;
@@ -3103,11 +3133,12 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
     report.vendor_profiles = profiles;
     query(hint + " button").click();
     await waitForState(() => !query(submit)?.disabled, "verified sign-in restored");
+    query("#work-launch-remember").click();
     query(submit).click();
     await waitForState(() => creates.length && location.hash.startsWith("#/work/s/"), "single signed launch");
     expect(creates.length === 1 && creates[0].model_connection === other.id && creates[0].harness === "codex" &&
       creates[0].preset === "default" && creates[0].prompt === draft && creates[0].trust_mode === "strict" &&
-      !creates[0].advisor && !chatSends, "exact launch body, agent, draft and trust");
+      !creates[0].advisor && !creates[0].session_only && !chatSends, "exact launch body, agent, draft and trust");
 
     // A competing account must never substitute for the one that failed.
     location.hash = "#/work/s/ws_fail1";
@@ -3128,8 +3159,9 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
       "bottom navigation must not obscure the send button");
     query(review).click();
     await ready(hint + " button:enabled");
-    expect(query(prompt).value === draft && query(pin).value === other.id && query(submit).disabled,
-      "review carries only draft and keeps missing selection");
+    expect(query(prompt).value === draft && query(pin).value === other.id && query(submit).disabled &&
+      query("#work-trust-strict").checked && !query("#work-launch-remember").checked,
+      "review lost the draft or account, or replayed the stopped session’s broader access");
     choose(pin, main.id);
     expect(!query(submit).disabled && creates.length === 1 && !resumed, "alternative requires a new start");
     history.back();
@@ -3575,7 +3607,7 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     const decisions = [], changes = [], access = [];
     const detailPath = workPath + "/ws_demo1";
     const nativePath = workPath + "/ws_demo2";
-    let answerAccess;
+    let answerAccess, finishChecking, limited = false;
     const ask = (id, more = {}) => ({ request_id: id, tool_name: "run_command", summary: "Run a command", command: "cargo test -p " + id,
       folder: "/home/user/demo-repo", covered: true, session_allow_key: null, reason: "This is not a known check.", ...more });
     let waiting = [ask("one"), ask("two", { summary: "run: cargo test -p two, for up to 5 minutes" }), ask("force", { command: "git push --force", covered: false, irreversible: true, session_allow_key: null })];
@@ -3583,6 +3615,9 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     window.fetch = async (target, options = {}) => {
       const url = new URL(target, location.href), method = options.method || "GET";
       if (url.pathname === "/api/asking-off") {
+        if (method === "GET" && access.at(-1) === "ask" && !finishChecking) {
+          await new Promise(resolve => { finishChecking = resolve; });
+        }
         const body = options.body ? JSON.parse(options.body) : null;
         if (method !== "GET") changes.push([method, body?.session_id || url.searchParams.get("session_id"), body?.understood, body?.in_my_name, body?.deletes]);
         if (method === "POST") {
@@ -3600,9 +3635,13 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
         if (method === "POST" && answerAccess) return answerAccess();
         if (method === "POST") { access.push(JSON.parse(options.body).trust_mode); on = false; }
         const mode = access.at(-1) || "ask";
-        return json({ trust_mode: mode, access: mode === "ask" ? "Ask for changes" : "Smart", counts: "Counts from the next step.", everything: on, options: [
+        return json({ trust_mode: mode, effective_trust_mode: limited ? "ask" : mode,
+          level: mode === "turbo" ? "turbo" : "balanced",
+          access: limited || mode === "ask" ? "Ask for changes" : mode === "turbo" ? "Allow everything" : "Smart",
+          counts: "Counts from the next step.", everything: on, options: [
           { id: "ask", label: "Ask for changes", description: "Asks.", allowed: true },
           { id: "experienced_engineer", label: "Smart", description: "Runs checks.", allowed: true },
+          { id: "turbo", label: "Allow everything", description: "Legacy option.", allowed: true },
           { id: "strict", label: "Ask for everything", description: "Asks always.", allowed: false, reason: "Not for this agent." }] });
       }
       if (url.pathname === detailPath + "/decide") {
@@ -3637,7 +3676,7 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     await boxKit.open("work-access");
     await waitForState(() => boxKit.off("work-access", "everything") && row("everything").textContent.includes(blocked), "Allow everything must say why it is not offered");
     expect(["strict", "ask", "experienced_engineer", "everything"].every(row) && row("strict").textContent.includes("Not for this agent."), "the list lacks a mode or a reason");
-    expect(!row("box-deletes") && !row("turn-off"), "boxes or Turn off before anything is on");
+    expect(!row("turbo") && !row("box-deletes") && !row("turn-off"), "legacy Turbo or active controls before anything is on");
     await boxKit.close("work-access");
     blocked = null;
     await boxKit.open("work-access");
@@ -3661,9 +3700,20 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     await waitForState(() => !query("#allow-all-dialog"), "dialog closed");
     expect(!changes.length && !decisions.length, "Keep asking must change nothing");
 
+    // Browser navigation while the warning is open cannot grant another session access.
     card("one").querySelector(everything).click();
-    (await ready('#allow-all-dialog input[data-box="deletes"]')).click();
-    query("#allow-all-confirm").click();
+    const oldConfirm = await ready("#allow-all-dialog[open] #allow-all-confirm");
+    location.hash = "#/work/s/ws_demo2";
+    await waitForState(() => !card("one") && mode() === "ask", "another session");
+    oldConfirm.click();
+    expect(!changes.length && !oldConfirm.isConnected, "the old warning survived or granted access in a different session");
+    location.hash = "#/work/s/ws_demo1";
+    await waitForState(() => card("one")?.querySelector(everything) && mode() === "ask", "original session");
+
+    card("one").querySelector(everything).click();
+    const currentDialog = await ready("#allow-all-dialog[open]");
+    currentDialog.querySelector('input[data-box="deletes"]').click();
+    currentDialog.querySelector("#allow-all-confirm").click();
     await waitForState(() => mode() === "everything", "the mode says that everything is allowed");
     expect(JSON.stringify(changes) === JSON.stringify([["POST", "ws_demo1", true, false, true]]), "start: " + JSON.stringify(changes));
     await waitForState(() => !card("one") && !card("two") && card("force"), "the covered questions leave, the other one stays");
@@ -3729,10 +3779,27 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     await waitForState(() => mode() === "experienced_engineer" && !query("#work-access").disabled, "access changed");
     expect(access.join() === "experienced_engineer", "access: " + access.join());
 
-    // Native Work shares the last confirmed mode with future chats.
+    // Native Work keeps a confirmed change in this session, never in the browser’s next launch.
     access.length = 0;
     location.hash = "#/work/s/ws_demo2";
     await waitForState(() => mode() === "ask", "Native Work access");
+    access.push("turbo");
+    await boxKit.open("work-access");
+    await waitForState(() => mode() === "everything" && row("turn-off"), "CLI Turbo without a temporary grant");
+    expect(query("#work-access-card").textContent.includes("Turbo still follows") &&
+      query("#work-access-card").textContent.includes("only to this session") && !row("box-deletes"), "wrong Turbo scope or exceptions");
+    await boxKit.pick("work-access", "ask");
+    // Typing redraws the composer between the mode confirmation and the
+    // follow-up check of the session's temporary allowance.
+    await waitForState(() => finishChecking, "allowance check after leaving Turbo");
+    const editor = query("#work-composer-input");
+    editor.value = "Wait for the access check";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(query("#work-access").disabled && query("#work-send").disabled, "the mode or Send unlocked during the allowance check");
+    query("#work-access").click();
+    expect(!boxKit.card("work-access"), "the menu reopened before the allowance check finished");
+    finishChecking();
+    await waitForState(() => mode() === "ask" && !query("#work-access").disabled, "leave saved Turbo");
     const last = () => localStorage.getItem("eva.mode.last");
     localStorage.setItem("eva.mode.last", "ask");
     let reply;
@@ -3740,12 +3807,25 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     await boxKit.pick("work-access", "experienced_engineer");
     await waitForState(() => reply, "the pending access change");
     expect(mode() === "ask" && last() === "ask", "an unconfirmed mode was remembered");
+    editor.value = "Wait for the access check";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(query("#work-send").disabled, "could send before the mode changed");
+    editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(editor.value === "Wait for the access check", "Enter sent the draft before confirmation");
     reply(json({ code: "access_fixed", error: "This mode is unavailable." }, 409));
     await waitForState(() => query("#work-access")?.title.includes("This mode is unavailable"), "access refused");
     expect(mode() === "ask" && last() === "ask", "a refused mode was remembered");
     answerAccess = null;
     await boxKit.pick("work-access", "experienced_engineer");
-    await waitForState(() => mode() === "experienced_engineer" && last() === "smart", "confirmed access remembered");
+    await waitForState(() => mode() === "experienced_engineer" && !query("#work-access").disabled, "confirmed access shown");
+    expect(last() === "ask", "a confirmed change became a browser default");
+    limited = true;
+    await boxKit.open("work-access");
+    await waitForState(() => mode() === "ask" && query("#work-access-card")?.textContent.includes("limits the selected mode"), "effective access");
+    await boxKit.close("work-access");
+    limited = false;
+    await boxKit.open("work-access");
+    await waitForState(() => mode() === "experienced_engineer", "mode after the limit lifted");
     reply = null;
     answerAccess = () => new Promise(resolve => { reply = resolve; });
     await boxKit.pick("work-access", "ask");
@@ -3754,7 +3834,7 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     await ready("[data-work-new-session]");
     reply(json({ trust_mode: "ask", access: "Ask for changes" }));
     await new Promise(resolve => setTimeout(resolve, 0));
-    expect(last() === "smart", "a late reply changed the mode after leaving the session");
+    expect(last() === "ask", "a late reply changed the mode after leaving the session");
     "##
     );
     run_headless_driver_for_scenario(

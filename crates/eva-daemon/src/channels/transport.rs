@@ -6,7 +6,19 @@ use std::time::Duration;
 pub(super) trait Clients: Send + Sync {
     fn check(&self, link: &mut Link, keys: &Keys) -> Result<()>;
     fn updates(&self, keys: &Keys, offset: i64) -> Result<Value>;
-    fn send(&self, link: &Link, keys: &Keys, body: &str) -> Result<()>;
+    fn authorized(&self, link: &Link) -> bool {
+        !link.id.starts_with("linked-")
+    }
+    fn send(&self, link: &Link, keys: &Keys, body: &str, current: &dyn Fn() -> bool) -> Result<()>;
+    fn send_visual(
+        &self,
+        _link: &Link,
+        _file: &eva_visuals::Rendered,
+        _caption: &str,
+        _current: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        Err("Only a linked WhatsApp chat can receive this attachment.")
+    }
     fn commands(&self, _link: &Link, _keys: &Keys) -> Result<()> {
         Ok(())
     }
@@ -123,8 +135,11 @@ impl Clients for Official {
             .map_err(|_| "Could not show shortcuts in Telegram.")
     }
 
-    fn send(&self, link: &Link, keys: &Keys, body: &str) -> Result<()> {
+    fn send(&self, link: &Link, keys: &Keys, body: &str, current: &dyn Fn() -> bool) -> Result<()> {
         let why = "Could not send this reply.";
+        if !current() {
+            return Err(why);
+        }
         match link.kind {
             Kind::Telegram => {
                 let peer = link.peer.parse::<i64>().map_err(|_| why)?;
@@ -165,7 +180,7 @@ impl Clients for Official {
     }
 }
 
-const MESSAGE_TTL: i64 = 10 * 60;
+pub(super) const MESSAGE_TTL: i64 = 10 * 60;
 const MAX_PROMPT: usize = 4096;
 
 pub(super) struct Incoming {
@@ -227,11 +242,17 @@ fn remember(db: &EvaDb, id: &str, msg: &str) -> Result<bool> {
     Ok(fresh)
 }
 
-fn bound(text: &str) -> String {
+fn bound(text: &str, linked: bool) -> String {
+    // The linked bridge splits long text into phone messages. Other channels
+    // receive just one. Keep a ceiling even when a model ignores the prompt.
+    let limit = if linked { 15_360 } else { 3840 };
     let mut n = 0;
     for (i, c) in text.char_indices() {
         n += c.len_utf16();
-        if n > 3840 {
+        if n > limit {
+            if linked {
+                return format!("{}\n… Ask me to continue.", &text[..i]);
+            }
             return format!("{}\n… Open the chat in Eva for the rest.", &text[..i]);
         }
     }
@@ -239,20 +260,70 @@ fn bound(text: &str) -> String {
 }
 
 pub(super) async fn reply(hub: Hub, session: Arc<Session>, link: Link, answer: String) {
+    self::answer(hub, session, link, answer, None, None).await;
+}
+
+pub(super) async fn answer(
+    hub: Hub,
+    session: Arc<Session>,
+    link: Link,
+    answer: String,
+    attachment: Option<visual::Attachment>,
+    task: Option<eva_harness::Cancel>,
+) {
     if session.closed() {
         return;
     }
-    let text = bound(&hub.st.db.secrets_vault.scrub_output(&answer));
+    let text = bound(
+        &hub.st.db.secrets_vault.scrub_output(&answer),
+        link.kind == Kind::Whatsapp && link.id.starts_with("linked-"),
+    );
     let s = session.clone();
     let ok = tokio::task::spawn_blocking(move || {
-        if s.closed() || s.lock().link.scope_revision != link.scope_revision {
+        // Text can carry a private note or an entire model answer. Recheck
+        // it after the bridge handshake, just like an attachment.
+        let current = || {
+            let live = s.lock();
+            !s.closed()
+                && live.link.id == link.id
+                && live.link.peer == link.peer
+                && live.link.remote_id == link.remote_id
+                && live.link.scope_revision == link.scope_revision
+                && task.as_ref().is_none_or(|task| !task.is_stopped())
+        };
+        if !current() {
             return None;
         }
-        let result = s
-            .keys
-            .get()
-            .ok_or(NO_VAULT)
-            .and_then(|keys| hub.clients.send(&link, keys, &text));
+        let result = if let Some(attachment) = attachment {
+            // The inbound receipt was committed before this turn started.
+            // Never resend an uncertain attachment or follow it with a text
+            // fallback. The bridge may already have handed both to the phone.
+            if task.is_none() || link.kind != Kind::Whatsapp || !link.id.starts_with("linked-") {
+                return None;
+            }
+            let sent = hub.clients.send_visual(&link, &attachment.file, &text, &|| {
+                attachment.permitted(&hub.st.db, &link.id) && current()
+            });
+            let status = if sent.is_ok() {
+                "The WhatsApp bridge accepted this attachment."
+            } else {
+                "Attachment delivery is uncertain. Check WhatsApp before trying again."
+            };
+            let db = &hub.st.db;
+            let _ = db.open_conn().and_then(|c| {
+                db.add_notice(
+                    &c,
+                    attachment.message,
+                    crate::db::MessageNotice::new("phone_delivery", status),
+                )
+            });
+            sent
+        } else {
+            s.keys
+                .get()
+                .ok_or(NO_VAULT)
+                .and_then(|keys| hub.clients.send(&link, keys, &text, &current))
+        };
         Some((link.scope_revision, result.is_ok()))
     })
     .await;
@@ -298,6 +369,15 @@ fn queued_reply(
 }
 
 pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) -> Result<()> {
+    receive_with_photo(hub, session, msg, None).await
+}
+
+pub(super) async fn receive_with_photo(
+    hub: &Hub,
+    session: &Arc<Session>,
+    msg: Incoming,
+    photo: Option<Result<Photo>>,
+) -> Result<()> {
     let _guard = session.serial.lock().await;
     if session.closed() || msg.text.is_empty() || msg.id.is_empty() || msg.id.len() > 256 {
         return Ok(());
@@ -332,7 +412,7 @@ pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) ->
     let pending = (link.kind == Kind::Whatsapp)
         .then(|| queued_reply(session))
         .transpose()?;
-    if !remember(&hub.st.db, &link.id, &msg.id)? {
+    if !hub.clients.authorized(&link) || !remember(&hub.st.db, &link.id, &msg.id)? {
         return Ok(());
     }
     let vault = &hub.st.db.secrets_vault;
@@ -343,7 +423,35 @@ pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) ->
         // Hiding secrets is off in the settings. From a phone they still stay out.
         Some("That looks like a credential. It was not sent to the model. Manage credentials in Eva’s settings.".into())
     } else {
-        conversation::dispatch(hub, session, &link, &text)
+        #[cfg(unix)]
+        if link.kind == Kind::Whatsapp
+            && link.id.starts_with("linked-")
+            && (text == "/pdfs"
+                || text.to_lowercase().starts_with("/send ")
+                || text.to_lowercase().starts_with("send ") && text.to_lowercase().contains(" to "))
+        {
+            // Only a new, deduplicated inbound message can initiate delivery.
+            // Neither the model nor a quoted chat can invoke this route.
+            let db = hub.st.db.clone();
+            let sender = link.clone();
+            let request = text.clone();
+            let origin = session.clone();
+            let answer = tokio::task::spawn_blocking(move || {
+                db.whatsapp.ready_request(&db, &sender, &request, &|| !origin.closed())
+            })
+            .await
+            .unwrap_or(Some(Err("Check WhatsApp before trying again.")));
+            if let Some(answer) = answer {
+                if let Some(permit) = pending {
+                    permit.send((hub.clone(), link, answer.unwrap_or_else(String::from)));
+                }
+                return Ok(());
+            }
+        }
+        match photo {
+            Some(Err(why)) => Some(why.into()),
+            other => conversation::dispatch(hub, session, &link, &text, other.and_then(Result::ok)),
+        }
     };
     if let Some(text) = immediate {
         if let Some(permit) = pending {

@@ -1270,9 +1270,14 @@ async fn api_chat_dot_stream(
     db.direct_chat = routed.is_some() && desktop.is_none() && query.is_none()
         && headers.get("x-eva-agent").is_some_and(|s|s=="active")
         && local::plugin_desktop::same_computer(peer.map(|p|p.0.0),&headers);
-    db.hub_skills = !db.direct_chat && routed.is_some() && desktop.is_none() && query.is_none()
-        && db.reviewed_agent_revision.is_some() && db.files.is_empty() && !body.thread_id.is_empty()
+    db.hub_chat = !db.direct_chat && routed.is_some() && desktop.is_none() && query.is_none()
+        && db.reviewed_agent_revision.is_some() && !body.thread_id.is_empty()
         && work_access::chat_owner(&st, peer.clone(), &headers, true).await;
+    if db.hub_chat && engine == config::ChatEngine::Harness && latest_message_id.is_some()
+        && chat_mode.as_deref() != Some("plan") {
+        db.hosted_mode_owner = asking_off::verified_mode_owner(&st, peer.clone(), &headers, true).await;
+    }
+    db.hub_skills = db.hub_chat && db.files.is_empty();
     db.hub_dream = db.hub_skills
         && agent_spaces::load(&st.db, &dot_id).ok().flatten().is_some_and(|p| p.options.hosted_dream);
     db.project_access = {
@@ -2469,6 +2474,9 @@ async fn serve_daemon() {
         refreshed_at: None,
     }));
 
+    // Only completed, explicitly eligible turns have a pending Dream review.
+    agent_spaces::learning::resume(&cfg, &db);
+
     // 1. Background non-blocking health/model/wb cache refresher (keeps UI loads < 10ms!)
     {
         let h_cfg = Arc::clone(&cfg);
@@ -2586,8 +2594,11 @@ async fn serve_daemon() {
     if projects_api::windows_pipe::enabled(&cfg) {
         let projects = projects_api::ProjectsState::new(cfg.clone(), state.db.clone(), true);
         let door = caller::Door::new(Arc::clone(&state.terminal));
-        if let Err(e) = projects_api::windows_pipe::start(projects, door) {
+        if let Err(e) = projects_api::windows_pipe::start(projects, door.clone()) {
             eprintln!("Windows project channel unavailable ({e}). Projects inside home still work over HTTP.");
+        }
+        if let Err(e) = projects_api::windows_pipe::start_work(state.clone(), door) {
+            eprintln!("Windows Work channel unavailable ({e}). Paired computers can still use Chat.");
         }
     }
     let sessions = state.work_sessions.clone();

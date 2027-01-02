@@ -1,6 +1,6 @@
 [package]
 name = "eva-mcp"
-version = "0.31.0"
+version = "0.32.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -12,6 +12,9 @@ publish = false
 [dependencies]
 eva-files = { path = "../eva-files" }
 eva-video = { path = "../eva-video" }
+eva-visuals = { path = "../eva-visuals" }
+eva-images = { path = "../eva-images" }
+base64 = "0.22"
 tempfile = "3"
 eva-harness = { path = "../eva-harness" }
 serde = { version = "1.0", features = ["derive"] }

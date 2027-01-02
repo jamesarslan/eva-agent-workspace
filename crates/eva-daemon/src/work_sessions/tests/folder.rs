@@ -72,7 +72,9 @@ async fn claude_and_codex_start_only_after_the_answer_and_it_holds_until_a_progr
 
         // No mode, no saved permission and no "Allow everything" answers it.
         assert!(mgr.answer_by_mode("owner", &live.id, &ask.request_id).await.is_err());
-        live.stop_asking("owner", Default::default()).unwrap();
+        assert!(mgr.allow_for_session("owner", &live.id, Default::default()).is_err());
+        // Even a grant left in storage by an older version cannot answer the folder question.
+        db.stop_asking(&live.scope(), "owner", Default::default()).unwrap();
         mgr.answer_waiting(&live.id).await;
         for kept in ["allow_session", "always"] {
             assert!(mgr.decide_approval("owner", &live.id, &ask.request_id, kept).await.is_err(), "{kept}");

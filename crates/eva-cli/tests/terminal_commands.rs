@@ -546,7 +546,8 @@ fn every_command_of_a_work_session_does_something_and_a_new_one_is_like_it() {
     window.ask("good morning", "Heard");
     every_command(&mut window, "Work", &place.at("copied"));
     let before = window.rest().len();
-    window.line("/new");
+    window.ask("/new", "for the new session too?");
+    window.answer("y");
     window.rest();
     window.line("good evening");
     window.below(before, "Heard: good evening");
@@ -703,14 +704,14 @@ fn shift_tab_never_reaches_allow_everything() {
 
 /// "Allow everything" from /mode: a second yes, the line below the input says it, and another mode
 /// or /ask really ends it.
-fn everything_and_back(window: &mut Window, folder: &Path) {
+fn everything_and_back(window: &mut Window, folder: &Path, choice: &str) {
     window.ask("good morning", "Heard: good morning");
     window.rest();
     let ends = [("/mode everything", "Ask for everything."), ("/ask", "asks again")];
     for (n, (end, says)) in ends.into_iter().enumerate() {
         for (answer, says) in [("n", "Nothing was changed."), ("y", "Allowed this session · /ask restores questions")] {
             window.ask("/mode", "Allow everything");
-            window.answer("5");
+            window.answer(choice);
             window.see("n Keep asking");
             window.answer(answer);
             window.see(says);
@@ -733,7 +734,7 @@ fn everything_and_back(window: &mut Window, folder: &Path) {
 #[test]
 fn mode_allows_everything_only_after_a_second_yes() {
     let place = Place::new();
-    everything_and_back(&mut place.chat(), &place.at("home/demo-repo"));
+    everything_and_back(&mut place.chat(), &place.at("home/demo-repo"), "5");
 }
 
 #[test]
@@ -742,7 +743,7 @@ fn another_mode_ends_allow_everything_in_a_chat_of_the_running_eva() {
     place.eva(&["project", "add", &place.at("home/demo-repo").to_string_lossy()]);
     let mut window = place.window(&["chat", "--agent", "eva", "--ask", "changes"], false);
     window.see("Write to Eva");
-    everything_and_back(&mut window, &place.at("home/demo-repo"));
+    everything_and_back(&mut window, &place.at("home/demo-repo"), "5");
 }
 
 #[test]
@@ -751,7 +752,8 @@ fn another_mode_ends_allow_everything_in_a_work_session() {
     let id = place.work();
     let mut window = place.window(&["work", "attach", &id], false);
     window.see("Write to Eva");
-    everything_and_back(&mut window, &place.at("home/demo-repo"));
+    // Eva Native Work has Read only as well as the four ordinary chat modes.
+    everything_and_back(&mut window, &place.at("home/demo-repo"), "6");
 }
 
 #[cfg(feature = "full")]
@@ -890,7 +892,7 @@ fn mode_at_safe_offers_to_raise_level_with_the_running_eva() {
     work.ask("/mode smart", "Smart needs the level Balanced. Raise it on this computer?");
     work.answer("y");
     work.behind("/mode smart", "This computer is at the level Balanced now.");
-    work.behind("/mode smart", "Smart. Works in the project.");
+    work.behind("/mode smart", "This session: Smart.");
     work.rest();
     work.see("Smart · ");
     let saved: Value = serde_json::from_slice(&std::fs::read(place.at("data/work-level.json")).unwrap()).unwrap();

@@ -585,7 +585,135 @@ fn launch_omp_with_a_plugin_uses_a_flag_omp_has_and_evas_own_server() {
     assert_eq!(result["exit_code"], 0, "{result}");
     let seen = result["stdout"].as_str().unwrap();
     assert!(seen.contains(r#""name":"eva""#) && seen.contains("--plugins-only") && seen.contains(&account.id), "{seen}");
+    assert!(seen.contains("eva_visuals") && seen.contains("visuals"), "{seen}");
     assert_eq!(result["plan"]["plugin_handoff"]["uses_mcp_config_flag"], false);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn automatic_omp_preview_matches_the_trusted_launch_and_cleans_up() {
+    let (root, repo) = init_git_repo("omp-automatic");
+    let home = root.join("home");
+    let bin = root.join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let omp = create_strict_omp(&root);
+    // Test an installation with the two siblings, even in a wb-only build.
+    let wb = bin.join("wb");
+    fs::copy(env!("CARGO_BIN_EXE_wb"), &wb).unwrap();
+    fs::copy(&omp, bin.join("eva")).unwrap();
+    fs::copy(&omp, repo.join("eva")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", repo.display());
+    let store =
+        eva_plugins::PluginStore::with_default_catalog(&home, eva_plugins::MemoryVault::new())
+            .unwrap();
+    let account = store
+        .save_unassigned_account(
+            "kubernetes",
+            "Demo",
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+    store
+        .set_allowed_tools(&account.id, &["list_pods"])
+        .unwrap();
+    store
+        .set_enabled(
+            &account.id,
+            Some(eva_plugins::Harness::Omp),
+            Some(&repo),
+            true,
+            false,
+        )
+        .unwrap();
+    store
+        .set_program(&account.id, eva_plugins::Program::Omp, true)
+        .unwrap();
+
+    let launch = |worker: &Path, args: &[&str]| {
+        Command::new(&wb)
+            .current_dir(&repo)
+            .env("PATH", &path)
+            .env("USERPROFILE", &home)
+            .env("EVA_HOME", &home)
+            .env("WB_LAUNCH_BIN", worker)
+            .args(["launch", "--repo", ".", "--profile", "omp"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!launch(&omp, &["--dry-run"]).status.success());
+    let preview = launch(&omp, &["--trust", "--dry-run"]);
+    let text = String::from_utf8_lossy(&preview.stdout);
+    assert!(text.contains("kubernetes, eva_visuals"), "{text}");
+    let json_launch = |args: &[&str]| {
+        let out = launch(&omp, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let dry = json_launch(&["--dry-run", "--json"]);
+    let plan = &dry["plan"]["plugin_handoff"];
+    assert_eq!(
+        plan["plugins"],
+        json!([{"id":"kubernetes"},{"id":"eva_visuals"}])
+    );
+    assert_eq!(plan["env"]["WB_PLUGINS"], "kubernetes,eva_visuals");
+    assert!(!Path::new(plan["handoff_file"].as_str().unwrap()).exists());
+
+    let real = json_launch(&["--json"]);
+    let handoff = &real["plan"]["plugin_handoff"];
+    assert_eq!(plan["plugins"], handoff["plugins"]);
+    let seen = real["stdout"].as_str().unwrap();
+    assert!(
+        seen.contains("eva_visuals")
+            && seen.contains("--omp-folder=")
+            && seen.contains(&account.id),
+        "{seen}"
+    );
+    let file = Path::new(handoff["handoff_file"].as_str().unwrap());
+    assert!(!file.parent().unwrap().exists());
+    assert!(!launch(&root.join("missing"), &["--json"]).status.success());
+    assert_eq!(
+        fs::read_dir(file.parent().unwrap().parent().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+
+    store.set_paused(&account.id, true).unwrap();
+    let revised = json_launch(&["--dry-run", "--json"]);
+    assert_eq!(
+        revised["plan"]["plugin_handoff"]["plugins"],
+        json!([{"id":"eva_visuals"}])
+    );
+    store.set_paused(&account.id, false).unwrap();
+    store
+        .set_enabled(
+            &account.id,
+            Some(eva_plugins::Harness::Omp),
+            Some(&repo),
+            false,
+            false,
+        )
+        .unwrap();
+    let revoked = json_launch(&["--dry-run", "--json"]);
+    assert_eq!(
+        revoked["plan"]["plugin_handoff"]["plugins"],
+        revised["plan"]["plugin_handoff"]["plugins"]
+    );
+    store.set_omp_all_folders(&account.id, true).unwrap();
+    let global = json_launch(&["--dry-run", "--json"]);
+    assert_eq!(global["plan"]["plugin_handoff"]["plugins"], plan["plugins"]);
+    // Neither access to a folder nor an Eva on PATH replaces the installed sibling.
+    fs::remove_file(bin.join("eva")).unwrap();
+    let standalone = json_launch(&["--dry-run", "--json"]);
+    assert!(standalone["plan"]["plugin_handoff"]["handoff_file"].is_null());
+    fs::remove_dir_all(root).unwrap();
 }

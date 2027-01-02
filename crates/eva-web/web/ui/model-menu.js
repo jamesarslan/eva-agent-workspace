@@ -16,6 +16,8 @@ import { takeoverQuestion } from "./takeover-question.js";
 
 const FILTERS = {
   favourite: ["Favourites", (row) => row.favourite],
+  plans: ["Subscriptions", (row, account) => ["chatgpt", "claude", "antigravity", "plan"].includes(account.kind)],
+  ready: ["No known issue", (row, account) => account.state === "ready" && !account.found && !account.fix && !account.problem],
   free: ["Free", (row) => row.free],
   local: ["On your computers", (row, account) => account.local],
   images: ["Can see pictures", (row) => row.images === true],
@@ -401,15 +403,23 @@ function draw() {
     nodes.push(el("div", { class: "model-group", attrs: { role: "presentation" } },
       el("span", { class: "model-group-name", text: account.name }),
       el("span", { class: "model-group-note", text: runsIn(account) ? "runs in " + runsIn(account) : "" })));
+    if (note) nodes.push(note);
     for (const row of rows) nodes.push(rowNode(account, row, !active && now?.account.id === account.id && now.row.id === row.id ? now : null));
-    if (!rows.length || (account.state === "sign_in" && !narrowed)) nodes.push(note);
   }
   const extra = [];
   for (const account of open.further) {
-    if (!shown.some(group => group.account.id === account.id)) continue;
+    const current = shown.find(group => group.account.id === account.id);
+    if (!current) continue;
+    let warned = current.rows.length > 0;
     for (const row of account.models) {
       if (open.rows.has(keyOf(account, row)) || !usable(config, account, row)) continue;
-      if ([...filters].every(name => FILTERS[name][1](row, account))) extra.push(rowNode(account, row, null, true));
+      if (![...filters].every(name => FILTERS[name][1](row, current.account))) continue;
+      if (!warned) {
+        const note = groupNote(current.account, [row]);
+        if (note) extra.push(note);
+        warned = true;
+      }
+      extra.push(rowNode(account, row, null, true));
     }
   }
   if (extra.length) nodes.push(el("div", { class: "model-group", attrs: { role: "presentation" } },
@@ -432,13 +442,19 @@ function draw() {
 const runsIn = (account) => open.config.program?.label || account.engine_label;
 const button = (text, onClick, name = "check") => el("button", { type: "button", class: "model-menu-item", on: { click: onClick } }, icon(name), el("span", { text }));
 
-// What to do about an account that has no model to choose.
+// Keep sign-in and service problems visible even with cached models or a search.
 function groupNote(account, rows) {
+  if (open.config.peer) return null;
+  const repair = "#/models?repair=" + encodeURIComponent(account.id);
+  if (account.problem && (rows.length || account.fix)) {
+    const action = account.fix === "key" ? "Replace key" : account.fix === "sign_in" ? "Sign in" : "View account";
+    return el("p", { class: "model-menu-note" }, account.problem, " ", el("a", { class:"link", href:repair, text:action }));
+  }
   if (account.state === "sign_in") {
     const again = account.can_refresh ? el("button", { type: "button", class: "link", text: menuRefreshing() ? "Checking…" : "Check again",
       disabled: menuRefreshing(), on: { click: () => ask({ account: account.id }) } }) : null;
     return el("p", { class: "model-menu-note" }, account.detail || "This account needs a new sign-in.", " ",
-      el("a", { class: "link", href: open.config.signInHref?.(account) || "#/models", text: "Sign in" }), again && " · ", again);
+      el("a", { class: "link", href: open.config.signInHref?.(account) || repair, text: "Sign in" }), again && " · ", again);
   }
   if (rows.length) return null;
   if (account.state === "checking" || (account.can_refresh && account.models.every(row => !row.id))) {
@@ -472,7 +488,8 @@ function drawTools() {
   const box = fill(open.panelBox);
   box.hidden = !open.panel;
   if (open.panel === "filters") {
-    box.append(...Object.entries(FILTERS).map(([name, [text]]) => el("button", {
+    // Connected computers do not send account health or a repair action.
+    box.append(...Object.entries(FILTERS).filter(([name]) => !open.config.peer || name !== "ready").map(([name, [text]]) => el("button", {
       type: "button", class: "model-menu-chip", text, attrs: { "aria-pressed": String(filters.has(name)), "data-filter": name },
       on: { click: () => { if (!filters.delete(name)) filters.add(name); draw(); box.querySelector(`[data-filter="${name}"]`)?.focus(); } },
     })));

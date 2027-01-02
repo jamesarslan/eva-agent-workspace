@@ -1,0 +1,28 @@
+[package]
+name = "eva-images"
+version = "0.32.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Generate a single PNG through an owner-enabled image model."
+publish = false
+
+[dependencies]
+base64 = "0.22"
+eva-agent = { path = "../eva-agent" }
+eva-harness = { path = "../eva-harness" }
+eva-model-vertex = { path = "../eva-model-vertex" }
+eva-programs = { path = "../eva-programs" }
+eva-visuals = { path = "../eva-visuals" }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+png = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+
+tempfile = "3"
+
+[lints]
+workspace = true

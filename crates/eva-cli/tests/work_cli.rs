@@ -128,7 +128,7 @@ struct RecordedRequest {
     body: Option<Value>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Option<String>, String)> {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Option<String>, String, bool)> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let mut header_end = None;
@@ -168,15 +168,18 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Option<S
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let mut auth = None;
+    let mut active = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("authorization") {
                 auth = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("X-Eva-Agent") {
+                active = v.trim() == "active";
             }
         }
     }
     let body = String::from_utf8_lossy(&raw[hend..raw.len().min(hend + content_length)]).to_string();
-    Some((method, path, auth, body))
+    Some((method, path, auth, body, active))
 }
 
 fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
@@ -241,6 +244,8 @@ impl MockDaemon {
                 }),
             ],
             presets_body: json!({
+                "session_only_launch": true,
+                "session_turbo": true,
                 "presets": [
                     {
                         "id": "vertex-fast",
@@ -412,7 +417,7 @@ fn handle_connection(
     health_dir: String,
     expected_token: String,
 ) {
-    let Some((method, path, auth, raw_body)) = read_http_request(&mut stream) else {
+    let Some((method, path, auth, raw_body, active)) = read_http_request(&mut stream) else {
         return;
     };
 
@@ -597,13 +602,18 @@ fn handle_connection(
                 return;
             }
             let body = parsed_body.unwrap_or_else(|| json!({}));
+            let turbo = body["trust_mode"] == "turbo";
+            if turbo && !active {
+                write_json_response(&mut stream, 403, "Forbidden", &json!({"error":"Only the local owner may request this."}));
+                return;
+            }
             let sess = json!({
                 "id": "ws_202",
                 "status": "running",
                 "project_id": body.get("project_id").and_then(Value::as_str).unwrap_or("p_demo01"),
                 "harness": body.get("harness").and_then(Value::as_str).unwrap_or("omp"),
                 "preset": body.get("preset").and_then(Value::as_str).unwrap_or("vertex-fast"),
-                "trust_mode": body.get("trust_mode").and_then(Value::as_str).unwrap_or("ask"),
+                "trust_mode": if turbo { "experienced_engineer" } else { body.get("trust_mode").and_then(Value::as_str).unwrap_or("ask") },
                 "advisor": body.get("advisor").and_then(Value::as_bool).unwrap_or(false),
                 "worktree": body.get("worktree").and_then(Value::as_bool).unwrap_or(false),
                 "sandbox_enabled": true
@@ -961,6 +971,7 @@ fn work_hub_start_and_policy_refusal_plain_and_json() {
     );
     let start_out = String::from_utf8_lossy(&start.stdout);
     assert!(start_out.contains("Started work session ws_202"), "{start_out}");
+    assert!(start_out.contains("this session only") && start_out.contains("Project settings stay unchanged"), "{start_out}");
     assert!(
         start_out.contains(&format!("http://127.0.0.1:{}/app/#/work/s/ws_202", daemon.port)),
         "{start_out}"
@@ -973,9 +984,10 @@ fn work_hub_start_and_policy_refusal_plain_and_json() {
             "start",
             "demo-repo",
             "--harness",
-            "freehand",
+            "codex",
             "--trust",
             "strict",
+            "--remember",
             "--json",
         ],
         &scratch,
@@ -983,6 +995,7 @@ fn work_hub_start_and_policy_refusal_plain_and_json() {
     assert!(start_json.status.success());
     let start_doc: Value = serde_json::from_slice(&start_json.stdout).expect("valid start JSON");
     assert_eq!(start_doc["session"]["id"], "ws_202");
+    assert_eq!(start_doc["session_only"], false);
     assert_eq!(
         start_doc["web_url"],
         format!("http://127.0.0.1:{}/app/#/work/s/ws_202", daemon.port)
@@ -1026,9 +1039,42 @@ fn work_hub_start_and_policy_refusal_plain_and_json() {
     assert_eq!(body["harness"], "omp");
     assert_eq!(body["preset"], "vertex-fast");
     assert_eq!(body["trust_mode"], "ask");
+    assert_eq!(body["session_only"], true);
     assert_eq!(body["advisor"], true);
     assert_eq!(body["worktree"], true);
     assert_eq!(body["prompt"], "Fix the parser");
+}
+
+#[test]
+fn work_turbo_is_a_local_session_request_not_a_saved_or_unchecked_grant() {
+    let scratch = ScratchDir::new("work-turbo");
+    let daemon = MockDaemon::start(scratch.eva_home(), CANARY_TOKEN.into());
+    scratch.configure_daemon(daemon.port, CANARY_TOKEN);
+
+    let args = ["work", "start", "demo-repo", "--yolo", "Explain the tests"];
+    for flags in [&args[..], &["work", "start", "demo-repo", "--trust", "smart", "--remember"]] {
+        let marked = run_eva_cmd(eva_command(flags, &scratch).env("EVA_STARTED_BY_EVA", "1"));
+        assert!(!marked.status.success(), "{flags:?}");
+    }
+    assert!(daemon.requests().iter().all(|request| request.method != "POST"));
+
+    let start = run_eva(&args, &scratch);
+    assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+    let shown = String::from_utf8_lossy(&start.stdout);
+    assert!(shown.contains("Allow everything requested for this session only") && shown.contains("Protected actions"), "{shown}");
+    let calls = daemon.requests();
+    let starts: Vec<_> = calls.iter().filter(|request| request.method == "POST").collect();
+    assert_eq!(starts.len(), 1);
+    let body = starts[0].body.as_ref().unwrap();
+    assert_eq!(body["trust_mode"], "turbo");
+    assert_eq!(body["session_only"], true);
+    assert!(body.get("allow_everything").is_none());
+
+    daemon.state.lock().unwrap().force_start_error = Some((403, json!({"error":"The computer is not at Turbo."})));
+    let denied = run_eva(&["work", "start", "demo-repo", "--trust", "bypass", "--json"], &scratch);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stdout).contains("The computer is not at Turbo."));
+    assert_eq!(daemon.requests().iter().filter(|request| request.method == "POST").count(), 2);
 }
 
 #[test]

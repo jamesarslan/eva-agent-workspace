@@ -69,11 +69,14 @@ impl LiveWorkSession {
         self.inner.lock().map(|mut inner| inner.clear_grants()).unwrap_or(false)
     }
 
-    /// The owner chose this together with Start.
-    pub(super) fn stop_asking(&self, actor: &str, boxes: Boxes) -> Result<(), String> {
-        self.db.stop_asking(&self.scope(), actor, boxes)?;
-        self.revoke_grants();
-        self.show_asking();
+    /// Check eligibility under the same lock as mode changes and new writers.
+    pub(super) fn stop_asking(&self, actor: &str, boxes: Boxes, turbo_only: bool) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(why) = self.cannot_stop_asking_locked(&inner) {
+            return Err(why.into());
+        }
+        self.db.save_permission(&self.scope(), actor, boxes, turbo_only)?;
+        inner.clear_grants();
         Ok(())
     }
 
@@ -206,6 +209,12 @@ impl LiveWorkSession {
         if !status_is_live(&inner.status) {
             return Some(NOT_RUNNING);
         }
+        if self.trust_mode() == super::TrustMode::ReadOnly {
+            return Some(super::native::READ_ONLY_ASKING);
+        }
+        if self.assignment.is_some() {
+            return Some("This job keeps the access you reviewed before starting it.");
+        }
         if let Some(why) = has_no_questions(self.harness, self.native_tools) {
             return Some(why);
         }
@@ -233,7 +242,7 @@ impl LiveWorkSession {
     }
 
     /// Tell every open window which mode counts.
-    fn show_asking(&self) {
+    pub(super) fn show_asking(&self) {
         let off = self.everything().is_some();
         let text = if off { "Eva allows everything in this session." } else { "Eva asks again in this session." };
         self.append_event("status", json!({"state": "asking", "asking_off": off, "text": text}));
@@ -337,6 +346,10 @@ fn note_elsewhere(db: &crate::db::EvaDb, session: &str) {
 }
 
 impl WorkSessionManager {
+    pub(crate) fn allow_for_session(&self, actor: &str, id: &str, boxes: Boxes) -> Result<(), String> {
+        self.get_live(id).ok_or(NOT_RUNNING)?.stop_asking(actor, boxes, false)
+    }
+
     /// Why "Allow everything" is not on offer in this session, in a sentence.
     pub(crate) fn cannot_stop_asking(&self, id: &str) -> Option<String> {
         match self.get_live(id) {
@@ -348,7 +361,7 @@ impl WorkSessionManager {
     /// The mode of a running session, for the terminal. `None` where Eva has no say.
     pub(crate) fn mode_label(&self, id: &str) -> Option<&'static str> {
         let live = self.get_live(id).filter(|live| has_no_questions(live.harness, live.native_tools).is_none())?;
-        Some(live.mode().label())
+        Some(if live.trust_mode() == super::TrustMode::ReadOnly { "Read only" } else { live.mode().label() })
     }
 
     pub(crate) fn asks_again(&self, id: &str) -> bool {

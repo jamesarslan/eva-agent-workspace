@@ -1,6 +1,6 @@
 [package]
 name = "eva-runtime"
-version = "0.31.0"
+version = "0.32.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -52,6 +52,8 @@ eva-templates = { path = "../eva-templates" }
 eva-terminal = { path = "../eva-terminal" }
 eva-turns = { path = "../eva-turns" }
 eva-video = { path = "../eva-video" }
+eva-visuals = { path = "../eva-visuals" }
+eva-images = { path = "../eva-images" }
 eva-voice = { path = "../eva-voice" }
 eva-web = { path = "../eva-web" }
 eva-webtools = { path = "../eva-webtools" }

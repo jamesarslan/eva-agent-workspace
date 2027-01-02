@@ -1,6 +1,6 @@
 [package]
 name = "eva-cli"
-version = "0.31.0"
+version = "0.32.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -81,6 +81,8 @@ eva-turns = { path = "../eva-turns" }
 eva-voice = { path = "../eva-voice", optional = true }
 eva-web = { path = "../eva-web", optional = true }
 eva-video = { path = "../eva-video" }
+eva-visuals = { path = "../eva-visuals" }
+eva-images = { path = "../eva-images" }
 eva-webtools = { path = "../eva-webtools" }
 eva-worklevel = { path = "../eva-worklevel" }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }

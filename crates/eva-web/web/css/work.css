@@ -956,6 +956,7 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
   color: var(--text-muted);
   font-size: var(--text-sm);
 }
+.work-launch-remember:has(:disabled) { cursor: default; }
 .work-launch-remember input[type="checkbox"] { margin: 0; width: 17px; height: 17px; }
 
 .work-check-copy {

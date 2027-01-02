@@ -1,5 +1,4 @@
-// The top of the Tools page: what every chat can do already, with an example of how to ask for it, and
-// what still needs one more step. The apps of the page itself follow below.
+// Chat tools and setup links. Opening this page never installs a battery.
 import { el } from "./dom.js";
 import { commandBox, icon } from "./components.js";
 import { request, voiceRequest } from "./api.js";
@@ -38,6 +37,10 @@ const BATTERIES = [
       "Office files and notebooks have a built-in reader. Text from PDFs needs pdftotext from Poppler. Extracted text can reach your model.", true],
     ["pictures", "Pictures", "Ask about a photo or screenshot.",
       "Choose a model that can see images. It receives the picture. Eva can resize large images locally with sips, ImageMagick or FFmpeg.", true],
+    ["visuals", "Charts, pictures and PDFs", "Make a chart, schedule, drawing or printable report.",
+      "Built in. Your model receives the data and Eva makes the file locally. Other agents can use eva mcp visuals."],
+    ["image-generation", "AI images", "Create original photographs and artwork from a description.",
+      "Choose an image model under Models. It receives the prompt and can use a subscription limit or incur charges."],
     ["video", "Video", "Inspect frames or cut a clip.",
       "Use FFmpeg or supported Mac tools for local processing. Frames or video can go to your model.", true],
     ["sculta", "3D models (Sculta)", "Build or inspect a 3D model.",
@@ -94,60 +97,84 @@ export function toolGuide() {
 function line(sign, title, says, end) {
   return el("li", { class: "tool-row" }, icon(sign), stack(el("strong", { text: title }), says), end);
 }
-const included = () => el("span", { class: "tool-on" }, icon("check"), "On");
+const included = (label = "Built in") => el("span", { class: "tool-on", text: label });
 
 /** Web search with its switch. Without an answer from Eva there is a link to Settings instead. */
 function webSearch() {
-  const says = sub("“Search the web for …”"), state = el("span", { text: "…" });
+  const says = sub("Checking search settings…"), state = el("span", { attrs: { "aria-live": "polite" } });
   const box = el("input", { type: "checkbox", disabled: true, attrs: { role: "switch", "aria-label": "Web search" } });
-  const end = el("label", { class: "tool-switch" }, state, box);
+  const end = el("label", { class: "tool-switch models-switch" }, state, box,
+    el("span", { class: "model-switch", attrs: { "aria-hidden": "true" } }));
   let setting = null;
   function draw() {
     const on = setting.enabled && setting.sources !== "off";
     if (setting.enabled && !on && !setting.resume_sources) {
-      says.textContent = "Off. Choose where Eva may search in Settings.";
+      says.textContent = "Select a search provider in Settings.";
       end.replaceWith(link("Choose source", "#/settings"));
       return;
     }
     box.checked = on;
     box.disabled = !setting.enabled;
     state.textContent = on ? "On" : "Off";
-    says.textContent = on ? "“Search the web for …”"
-      : setting.enabled ? "Off. Eva sends no searches. She can still open pages, also in her browser."
-      : "Switched off in Eva’s settings file, together with reading pages.";
+    says.textContent = on ? "Find sources on the web."
+      : setting.enabled ? "You can still open links."
+      : "Search and page reading are disabled on this host.";
   }
   box.addEventListener("change", async () => {
     box.disabled = true;
+    end.setAttribute("aria-busy", "true");
+    state.textContent = "Saving…";
     try {
       setting = await updateWebSearch(setting, { sources: box.checked ? setting.resume_sources : "off" });
     } catch (error) { flash(failure(error)); }
+    end.removeAttribute("aria-busy");
     draw();
   });
   request(SEARCH).then((answer) => { setting = answer; draw(); })
-    .catch(() => end.replaceWith(link("Open Settings", "#/settings")));
+    .catch(() => {
+      says.textContent = "Couldn’t load search settings.";
+      end.replaceWith(link("Settings", "#/settings", "quiet"));
+    });
   return line("search", "Web search", says, end);
 }
 
 function voice() {
-  const says = sub("Speak instead of typing. Press the microphone in the message box.");
-  const end = el("span", {}, link("Open a chat", "#/chat"));
-  voiceRequest().then((answer) => { if (answer?.ready) end.replaceChildren(included()); }).catch(() => {});
+  const says = sub("Checking voice input…");
+  const end = el("span", { attrs: { "aria-live": "polite" } });
+  function unavailable(message) {
+    says.textContent = message;
+    end.replaceChildren(link("Open chat", "#/chat", "quiet"));
+  }
+  voiceRequest().then(answer => {
+    if (!answer?.ready) return unavailable("Use the microphone in chat to check setup.");
+    says.textContent = "Dictate a message in chat.";
+    end.replaceChildren(included("Ready"));
+  }).catch(() => unavailable("Couldn’t check voice input."));
   return line("mic", "Voice", says, end);
 }
 
+function destination(sign, title, description, target) {
+  const label = stack(el("strong", { text: title }), sub(description));
+  const options = { class: "tool-row tool-destination", attrs: { "aria-label": title } };
+  const props = typeof target === "string" ? { href: target }
+    : { type: "button", on: { click: target }, attrs: { ...options.attrs, "aria-haspopup": "dialog" } };
+  return el("li", {}, el(props.href ? "a" : "button", { ...options, ...props }, icon(sign), label, icon("chevron")));
+}
+
 export function toolsFront() {
-  return stack(
-    head("Included. Just ask in a chat."),
-    el("ul", { class: "tool-list" },
+  const group = (name, ...items) => el("section", {}, head(name), el("ul", { class: "tool-list" }, items));
+  return el("div", { class: "tools-columns" },
+    group("In chat",
       webSearch(),
-      line("computer", "Browser", sub("“Open this page and tell me …” A chat asks you before it uses the browser."), included()),
-      line("folder", "Files and commands", sub("In the folder that you choose for a chat."), included())),
-    head("Need one more step"),
-    el("ul", { class: "tool-list" },
-      voice(),
-      line("plugins", "Your apps", sub("Mail, calendars, code and other services."), link("Browse apps", "#/connectors")),
-      line("library", "Skills", sub("Ways of working that Eva reads when a job needs them."), link("Open skills", "#/market")),
-      line("packs", "Packs", sub("Larger extras for this computer."), link("Open packs", "#/packs")),
-      line("list", "Suggestions", sub("What Eva would like to remember or turn into a skill."),
-        action("Look", () => reviewSuggestions({ id: "eva", name: "Eva" })))));
+      line("computer", "Browser", sub("Open and interact with pages."), included()),
+      line("folder", "Files and commands", sub("Use the selected project folder."), included()),
+      line("notice-page", "Charts and PDFs", sub("Rendered locally from your data."), included()),
+      voice()),
+    group("Manage",
+      destination("models", "AI images", "Choose a model and set usage limits.", "#/models?focus=images"),
+      destination("shield", "Agent access", "Choose which agents can use each app.", "#/agents"),
+      destination("library", "Skills", "Browse and install task instructions.", "#/market"),
+      destination("packs", "Packs", "Install optional tools on this computer.", "#/packs"),
+      destination("list", "Suggestions", "Review proposed memories and skills.",
+        () => reviewSuggestions({ id: "eva", name: "Eva" }))));
 }

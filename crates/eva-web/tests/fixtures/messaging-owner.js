@@ -45,7 +45,7 @@
   const projects = Array.from({ length: 34 }, (_, i) => ({ id: "p" + i, name: i < 2 ? "Orbit" : "Area " + i }));
   const bot = { id, kind: "telegram", label: "Updates", state: "pairing", bot_name: "example_bot", project_ids: [],
     expires_at: new Date(Date.now() + 580000).toISOString(), pair_url: url };
-  let report = { preview: false, can_connect: true, legacy_telegram: false, projects, accounts: [] };
+  let report = { linked_whatsapp: "Waiting for a linked phone.", preview: false, can_connect: true, legacy_telegram: false, projects, accounts: [] };
   const original = window.fetch, open = window.open;
   const writes = [], launches = [], violations = [];
   let reads = 0, delay, release, fail = false, timer;
@@ -70,7 +70,10 @@
       const data = JSON.parse(opts.body);
       writes.push(data);
       if (fail) return Response.json({ error: secret }, { status: 400 });
-      if (data.kind === "telegram") report.accounts = [bot];
+      if (data.action === "link_phone") report.device = { id, state:"pairing", number:data.number, contacts:data.contacts };
+      else if (data.action === "phone_code") return Response.json({grid:Array(21).fill("1".repeat(21))});
+      else if (data.action === "phone_senders") report.device.contacts = data.contacts;
+      else if (data.kind === "telegram") report.accounts = [bot];
       else if (data.kind === "whatsapp") report.accounts = [{ id, kind: "whatsapp", label: "Helper",
         state: "checking", webhook_url: callback, project_ids: data.project_ids }];
       else if (data.action === "existing") report.accounts = [{ id, kind: "telegram", label: "@example_bot", state: "ready",
@@ -93,6 +96,7 @@
     draw();
     $("#settings-cat-messaging").click();
     await wait(() => find("Add bot"), "owner permissions");
+    check(panel().textContent.includes("Waiting for a linked phone."), "linked device status");
     click("Add bot");
     const token = field("token");
     check(token.type === "password" && token.autocomplete === "new-password" && !token.value &&
@@ -273,6 +277,31 @@
     draw();
     $("#settings-cat-messaging").click();
     await wait(() => find("Add bot"), "remembered sign-in");
+    fail = false;
+    report.device = {state:"available"};
+    await refresh();
+    click("Link WhatsApp");
+    const phones = panel().querySelectorAll('input[type="tel"]');
+    phones[0].value = "+15550120000";
+    phones[1].value = "+15550120001";
+    $(".msg-setup input[required][type=checkbox]").click();
+    click("Show QR code");
+    await wait(() => $(".msg-qr") && !$(".msg-qr").hidden, "pairing code");
+    check(writes[9].scan.length === 32 && writes[10].scan === writes[9].scan, "private scan");
+    report.device.state = "paired";
+    report.linked_whatsapp = "Connected.";
+    await refresh();
+    click("Edit people");
+    click("Add person");
+    const inputs = panel().querySelectorAll(".msg-setup input:not([type=checkbox])");
+    inputs[2].value = "Other";
+    inputs[3].value = "+15550120002";
+    $(".msg-setup input[type=checkbox]").click();
+    $(".msg-setup input[required][type=checkbox]").click();
+    click("Save people");
+    await wait(() => find("Edit people"), "saving allowed people");
+    check(writes[11].id === id && writes[11].contacts.length === 2 && writes[11].contacts[0].can_send && !writes[11].contacts[1].can_send && !writes[11].contacts[1].can_choose_bots && panel().textContent.includes("Other · …0002"), "allowed people");
+    check(!panel().textContent.includes("1555012"), "phone numbers visible outside edit");
     click("Add bot");
     const remembered = field("token");
     remembered.value = secret;
@@ -284,7 +313,7 @@
     draw("eva-web-preview");
     await wait(() => $(".msg-status")?.textContent.includes("Could not"), "inconsistent preview");
     check(!find("Add bot") && !find("Add number") && !panel().querySelector("input"), "preview accepted a live form");
-    check(!violations.length && writes.length === 9 && launches.length === 1, "transport boundary");
+    check(!violations.length && writes.length === 12 && launches.length === 1, "transport boundary");
     return "ok";
   } finally {
     release?.();

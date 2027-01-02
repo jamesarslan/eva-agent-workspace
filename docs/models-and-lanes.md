@@ -7,16 +7,22 @@ Eva separates local model selection (`eva recommend`, `eva models`, `eva serve`,
 ## Native presets
 
 Choose **Models → Native presets** or run [`eva native`](commands.md#eva-native).
-A preset has two roles. The main model answers and handles any changes. The worker
-model investigates separate questions and reports back. Leave the worker blank
-to use the main model for both. Helpers can make additional model calls. A
-different worker can see the assignment and the files it reads.
+The main model answers and handles any changes. The worker investigates separate
+questions and reports back. Leave the worker blank to use the main model for both.
+You can also assign a planner, reviewer, researcher or individual read tools.
+Helpers can make additional model calls and see their assignments and the files
+they read. **A worker is not a backup.** A preset pins the lineup. If the main
+model cannot answer, Eva does not use another model or billing account instead.
 
 Save a name and choose **Use as default** to apply it on this computer. Saving
 alone leaves the current selection in place. Eva uses exact IDs for enabled,
-compatible model lanes in `eva.toml`. A missing model needs attention. Eva
-keeps the names and IDs in `native-presets.json` in the Eva data folder. The
-preset contains no keys, sign-ins, tools, approval settings or sandbox choices.
+compatible model lanes in `eva.toml`. Each needs a unique ID, a model name and
+permission to answer (`purposes` omitted or including `reasoning`). Use `vertex`,
+`openai` (including OpenRouter) or `codex` with Codex's own sign-in and no key.
+A `cli` entry runs a whole program and cannot act as a Native worker. A missing
+or skipped lane needs attention. `eva native list` shows the saved choices, not
+a live test of the servers or subscriptions. Eva keeps names and IDs in
+`native-presets.json` in the Eva data folder, not credentials or permissions.
 
 ![The daily-work preset shows the main model and its read-only worker before you choose Use as default](images/native-presets.png)
 
@@ -40,6 +46,66 @@ chats and tool-enabled Work keep their existing helper tools. The main model
 can handle the entire request itself. A preset does not turn a
 text-only session into a tool session or switch another program to Eva Native.
 Classic and external runners keep their own configuration.
+
+### Example: Vertex first, a local backup, or named specialists
+
+These are two different choices. Start with two lanes in `<EVA_HOME>/eva.toml`.
+Set `chat_engine` at the top level, replace the example project and local model
+with your own, and restart Eva. This example uses a Google Cloud sign-in;
+[other ways to sign in](#gemini-on-google-vertex-ai) are described below.
+
+```toml
+chat_engine = "harness"
+
+[[lanes]]
+id = "carbon"
+kind = "vertex"
+model = "gemini-4-carbon"
+thinking_level = "high"
+project_id = "example-project"
+location = "global"
+
+[[lanes]]
+id = "desk"
+kind = "openai"
+base_url = "http://127.0.0.1:8080/v1"
+model = "demo-model"
+```
+
+For automatic backup in the running Eva, use the order, **without** an active
+preset. In Models, allow the next model to take over. Check the whole list:
+omitted lanes follow the ones you name. Use `eva lanes skip NAME` for each one
+you do not want, or set `enabled = false` in the file and restart Eva.
+
+```sh
+eva native clear
+eva lanes order carbon desk
+eva lanes use carbon
+eva lanes order
+```
+
+For named specialists instead, try a preset once before making it the default:
+
+```sh
+eva native add coding --primary carbon --worker desk --role planner=carbon --role reviewer=desk --role researcher=desk --tool read_file=desk
+eva run --preset coding "Review the parser"
+eva native use coding
+eva native list
+```
+
+`eva native clear` returns unpinned Native jobs to automatic selection. For a
+single local run use `eva run --lane desk "Review the parser"`. Standalone
+terminal runs do not inherit the running service's backup list. To give one
+agent a primary and **only** the backups you choose, use its own model and
+backup choices in Agents instead of pinning a preset.
+
+For an optional OpenRouter lane, use `eva lanes add router --service openrouter
+--model MODEL --key-from-vault` with the provider's full model ID. Adding a lane
+also puts it in the file order. Do not leave it enabled as an automatic backup
+if you only want it on request. For the [Codex lane](#a-chatgpt-plan-as-a-lane),
+set `model` explicitly before using it in a preset. Claude and Grok plans stay
+in Claude Code and Grok Build (`/login claude`, `/login grok`); they are not
+Native API keys or preset lanes.
 
 ## Switching models during a folder chat
 
@@ -122,7 +188,7 @@ model = "gemini-4-neon"
 
 **Signed in** means Google Cloud accepted the sign-in on this computer. It does not confirm access to that model, permission to charge the project or remaining quota. If the check fails, verify the host user, Google Cloud CLI and project before changing an existing sign-in.
 
-When a Google Cloud sign-in is missing or has run out before any output arrives, Chat, Work, `eva` and `eva run` answer with the same Gemini model through an enabled Vertex API key lane or saved key model if Eva already has one, and say so once per session (unless a Google Cloud project was asked for on purpose). Transient errors such as HTTP 429, 5xx or timeouts never switch sign-ins. When no API key is available, a Work session stays in **Needs you** with the command to sign in again.
+When a Google Cloud sign-in is missing or has run out before any output arrives, Chat, Work, `eva` and `eva run` can use the same Gemini model through an enabled Vertex API key lane or saved key model and say so once per session. This can change the bill even when you named the lane. An explicit project, a Native preset or switching off takeover prevents this automatic key retry. An agent's own backup list does not gain an extra account. Transient errors such as HTTP 429, 5xx or timeouts never trigger this sign-in retry. When no API key is available, a Work session stays in **Needs you** with the command to sign in again.
 
 ### Changing over from `[models.tier1_vertex_adc]`
 
@@ -312,7 +378,9 @@ Whether a model can take over depends on the default:
 
 | The default for chats is | When it does not answer |
 | --- | --- |
-| A model of the settings file, such as Google Vertex or a model on this computer | The next one takes over. You can switch that off. |
+| A hosted model in the settings file, such as Google Vertex | The next one takes over. You can switch that off. |
+| A model on this computer or home network | An all-local order can take over. When the list also includes a hosted model, subscription or program, only the first model answers until you allow takeover. Eva remembers this switch when you change defaults. |
+| A Native preset | Only the main model answers. Worker and specialist choices apply to delegated work. |
 | A model of an account, such as an API key or a ChatGPT plan in Eva Native | The first time, one line asks whether the next one may take over, because the chat then goes to another provider. Until you answer, only this model answers. Eva remembers your choice when you choose another default. |
 | A program with a sign-in of its own, such as Codex, Claude Code or OMP | It answers by itself. No other model can take over. |
 

@@ -7,7 +7,7 @@ import { browserControls, browserState } from "./plugin-browser.js";
 import { MY_CHROME, myChromeBody } from "./plugin-my-chrome.js";
 import { accountProviders, accountControls, handleAccountReply } from "./account-hub.js";
 import { appsChanged, connectBox, connectSheet } from "./plugin-connect.js";
-import { appHref, appMark, yourPlugins } from "./plugin-rows.js";
+import { accountState, appHref, appMark, yourPlugins } from "./plugin-rows.js";
 import { appPage, leaveAppPage, noSuchApp } from "./app-page.js";
 import { reviewProjects } from "./plugin-sharing.js";
 import { missingLauncher } from "./chat-plugins.js";
@@ -16,8 +16,12 @@ import { clear, el } from "./dom.js";
 import { guardSavedText } from "./secrets.js";
 import { chip, commandBox, empty, icon, mark, notice, panel, skeleton } from "./components.js";
 import {
-  adapterActions, configNotice, launcherIssue, launcherNotice, offerAdapter, pluginCategory, pluginGroups, pluginSetupGuide,
+  adapterActions, cliChoice, cliMethod, configNotice, launcherIssue, launcherNotice, offerAdapter, pluginCategory, pluginGroups, pluginSetupGuide,
 } from "./plugin-setup.js";
+
+// Directory searches and display names are not sign-in fields. Keep secret inputs
+// separate so a password manager can still help with a real integration key.
+const plainText = { autocomplete: "off", spellcheck: "false", "data-1p-ignore": "", "data-lpignore": "true" };
 
 function pluginStateInfo(plugin) {
   const accounts = plugin.accounts || [];
@@ -179,7 +183,7 @@ function cliLoginControl(input, saving, notion) {
           fillInput(input, result.workspace_id);
           fillInput(connection, result.connection_id);
           message.textContent = result.workspace_name
-            ? "Connected to " + result.workspace_name + "." : "Workspace and connection verified.";
+            ? "Signed in to " + result.workspace_name + "." : "Workspace and connection verified.";
           return;
         }
         const login = result?.login;
@@ -272,6 +276,16 @@ function buildPluginAccountForm({
           label.reportValidity();
           return;
         }
+        // A blank workspace selects the default for the check only. Saving
+        // must always bind both IDs, even if the CLI later changes its default.
+        if (notionCli && !isEdit && ["workspace_id", "connection_id"].some(key => !notionId(state.fields?.[key]))) {
+          const check = form.querySelector("[data-check-notion-login]");
+          if (check) {
+            form.querySelector(".plugin-guide-meta [role=status]").textContent = "Check your Notion sign-in to fill both IDs before saving.";
+            check.focus();
+            return;
+          }
+        }
         for (const f of catalogFields) {
           if (!f || !f.key || !f.required) continue;
           if (f.secret) {
@@ -351,7 +365,7 @@ function buildPluginAccountForm({
           disabled: Boolean(saving),
           placeholder: "work",
           required: true,
-          attrs: { autocomplete: "off", spellcheck: "false", maxlength: preview ? 48 : null },
+          attrs: { ...plainText, maxlength: preview ? 48 : null },
           on: {
             input: (ev) => {
               ev.target.setCustomValidity("");
@@ -372,6 +386,12 @@ function buildPluginAccountForm({
     if (!field || !field.key) continue;
     const inputId = prefix + "-f-" + field.key;
     const isSecret = Boolean(field.secret);
+    const checkedId = notionCli && !isEdit && ["workspace_id", "connection_id"].includes(field.key);
+    const required = !fixedScope && field.required && !checkedId && !(isSecret && isEdit);
+    const help = checkedId ? field.key === "workspace_id"
+      ? "Leave blank to check the default workspace."
+      : "The sign-in check fills both IDs. Eva saves them with this page."
+      : fixedScope ? "" : field.help;
     const example = plugin.id === "blender" && field.key === "blender_path" && {
       macos: "/Applications/Blender.app",
       windows: "C:\\Program Files\\Blender Foundation\\Blender 5.3",
@@ -387,12 +407,13 @@ function buildPluginAccountForm({
       value: val,
       disabled: Boolean(saving),
       readOnly: fixedScope,
-      required: Boolean(!fixedScope && field.required && !(isSecret && isEdit)),
+      required: Boolean(required),
       placeholder:
         isSecret && isEdit
           ? "Leave blank to keep"
           : example || field.placeholder || (typeof field.default === "string" ? field.default : ""),
-      attrs: { autocomplete: "off", spellcheck: "false" },
+      attrs: { ...(isSecret ? { autocomplete: "off", spellcheck: "false" } : plainText),
+        "aria-describedby": help && !example ? inputId + "-help" : null },
       on: {
         input: (ev) => {
           if (fixedScope) return;
@@ -472,14 +493,14 @@ function buildPluginAccountForm({
           "label",
           { class: "field-label", attrs: { for: inputId } },
           field.label || field.key,
-          field.required && !(isSecret && isEdit)
+          required
             ? el("span", { class: "plugin-req-mark", text: " *" })
             : null,
         ),
         inputControl,
         example ? el("small", { class: "hint" },
           "Optional. Leave blank for documentation or if Eva can find Blender. Example on this host ", el("code", { text: example })) :
-          field.help ? el("small", { class: "hint", text: field.help }) : null,
+          help ? el("small", { class: "hint", id: inputId + "-help", text: help }) : null,
       ),
     );
   }
@@ -573,12 +594,25 @@ function buildPluginsSection({
   const catalog = el("div", { class: "plugin-catalog", id: "plugin-catalog" });
   const categories = [...new Set([...plugins, ...providers].map(pluginCategory))].sort();
   const examples = plugins.some(p => p.preview === true);
+  // A service can have many independent accounts. Match each account, not
+  // just its parent service, and combine the match with text search below.
+  const savedViews = new Map([
+    ["issues", ["Needs attention", (p,a) => accountState(p,a).tone === "warn"]],
+    ["untested", ["Not tested yet", (p,a) => !a.paused && !a.tested]],
+    ["paused", ["Switched off", (p,a) => a.paused]],
+    ["native", ["Shared with Eva Native", (p,a) => !a.paused && a.enabled_harnesses?.includes("eva")]],
+    ["omp", ["Shared with OMP Chat", (p,a) => !a.paused && a.omp_chat_tools?.length]],
+    ["folders", ["OMP in all trusted folders", (p,a) => !a.paused && a.omp_all_folders && a.omp_chat_tools?.length]],
+    ["projects", ["Connected to a project", (p,a) => a.enabled_projects?.length]],
+  ]);
   const select = el("select", {
     id: "plugins-filter", attrs: { "aria-label": "Filter plugins" },
     on: { change: () => onSearchChange(searchQuery) },
   }, el("option", { value: "", text: "All categories" }),
     transferredPlugins ? el("option", { value: "transfer", text: "From transfer" }) : null,
     savedOnly ? null : el("option", { value: "new", text: "Available" }),
+    savedOnly ? el("optgroup", {attrs:{label:"Saved connections"}}, [...savedViews].map(([value,[text]]) =>
+      el("option", {value, text}))) : null,
     el("optgroup", { attrs: { label: "Categories" } }, categories.map(name =>
       el("option", { value: "category:" + name, text: name }))));
   if (category && [...select.options].some(o => o.value === category)) select.value = category;
@@ -593,11 +627,15 @@ function buildPluginsSection({
     ...plugins.filter(p => !direct.has(p.id) || expandedPluginIds?.has(p.id))];
   const matches = words => words.filter(Boolean).join(" ").toLowerCase().includes(query);
   const results = !query ? list : list.flatMap(p => {
-    if (matches([p.label, p.id, p.vendor, p.summary, p.category, pluginCategory(p)])) return [p];
+    if (matches([p.label, p.id, p.vendor, p.summary, p.category, pluginCategory(p), cliMethod(p)?.label])) return [p];
     const accounts = (p.accounts || []).filter(a => matches([a.label, a.name, a.id, ...(a.allowed_tools || [])]));
     return accounts.length ? [{ ...p, accounts }] : [];
   });
-  const filtered = !scope ? results : results.filter(p => {
+  const matchAccount = savedViews.get(scope)?.[1];
+  const filtered = matchAccount ? results.flatMap(p => {
+    const accounts = (p.accounts || []).filter(a => matchAccount(p, a));
+    return accounts.length ? [{...p, accounts}] : [];
+  }) : !scope ? results : results.filter(p => {
     if (scope === "transfer") return transferredPlugins?.ids.includes(p.id);
     const saved = p.added || p.accounts?.length;
     return scope === "new" ? !saved : scope === "category:" + pluginCategory(p);
@@ -607,7 +645,7 @@ function buildPluginsSection({
     el("div", {class:"app-search"}, icon("search"), el("input", {
       type: "search", id: "plugins-search-input", class: "plugins-search-input",
       placeholder: "Search apps and accounts", value: searchQuery || "",
-      attrs: { "aria-label": "Search plugins, accounts and tools" },
+      attrs: { ...plainText, "aria-label": "Search plugins, accounts and tools" },
       on: { input: ev => onSearchChange(ev.target.value) },
     })), select));
   if (examples) wrap.append(el("p", {
@@ -655,8 +693,10 @@ function buildPluginsSection({
 
   for (const [category, items, quick] of pluginGroups(listed.filter(p => !p.add), !query && !scope)) {
     const rows = el("div", { class: category === "Quick picks" ? "rows plugin-quick-tasks" : "rows" });
-    catalog.append(el("section", { class: "plugin-group" },
-      el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));
+    const optional = items.every(item => cliMethod(item) && !item.accounts?.length && !item.added);
+    catalog.append(el("section", { class: optional ? "plugin-group plugin-methods" : "plugin-group" },
+      el("h2", { class: optional ? "sr-only" : "plugin-list-heading" }, category,
+        items.length > 1 ? el("span", { text: String(items.length) }) : null), rows));
     for (const plugin of items) {
       if (plugin === desktopEntry) {
         rows.append(desktopRow(desktopJob));
@@ -665,6 +705,8 @@ function buildPluginsSection({
       const st = pluginStateInfo(plugin);
       const pluginId = plugin.id || plugin.label || "plugin";
       const accounts = pluginAccountsList(plugin);
+      const method = optional && cliMethod(plugin);
+      const needsProgram = cliMethod(plugin) && plugin.setup.missing_launcher;
       // For a new account this one offers the sign-in too. Neither can repair a sign-in.
       const unfinished = plugin.added && plugin.needs_key;
       const noCommand = unfinished && accounts.some(a => a.signed_in && a.needs_key);
@@ -686,7 +728,10 @@ function buildPluginsSection({
         const signIn = signInCard(plugin, addFormOpen);
         // The page of a connected app has its own setup.
         if (!plugin.preview && plugin.setup && !signIn && (addFormOpen || !accounts.length)) {
-          body.append(pluginSetupGuide(plugin, onRetry, list, review));
+          // A filtered CLI search can hide the ordinary account. Offer it
+          // only then, so a saved account is never presented as a second setup.
+          const choices = method && filtered.some(p => p.id === method.provider) ? [] : list;
+          body.append(pluginSetupGuide(plugin, onRetry, choices, review));
         }
         for (const account of accounts) body.append(el("a", { class: "plugin-account-link", href: appHref(account.id) },
           el("span", { text: account.label || account.name || plugin.label }), icon("chevron")));
@@ -695,10 +740,12 @@ function buildPluginsSection({
         const supported = plugin.setup?.missing_launcher !== "unsupported";
         if (signIn) {
           body.append(signIn);
+          const choice = cliChoice(plugin, list, review);
+          if (choice) body.append(el("div", { class: "plugin-guide-meta" }, choice));
           if (plugin.added && addFormOpen) body.append(el("div", { class: "plugin-add-bar" }, el("button", {
             class: "btn sm quiet", type: "button", text: "Close", on: { click: () => onCloseAccountForm(addFormKey) },
           })));
-        } else if (supported && addFormOpen) {
+        } else if (supported && addFormOpen && !needsProgram) {
           if (plugin.sign_in && !plugin.preview) body.append(el("div", { class: "plugin-add-bar" }, el("button", {
             class: "btn sm quiet", type: "button", text: "Sign in with the browser instead",
             on: { click: () => { byKey.delete(pluginId); onOpenAddAccount(plugin); } },
@@ -715,7 +762,7 @@ function buildPluginsSection({
               onCancel: plugin.added ? onCloseAccountForm : null,
             }),
           );
-        } else if (supported && plugin.id !== MY_CHROME) {
+        } else if (supported && plugin.id !== MY_CHROME && !needsProgram) {
           body.append(
             el(
               "div",
@@ -738,7 +785,7 @@ function buildPluginsSection({
       // Secondary collapsible CLI helper + Terminal jump (kept in disclosure body
       // so native <details> hides it while closed and tests/assistive tools can read it).
       // My Chrome takes one account, so its command has nothing left to do once added.
-      if (!trialPage && !plugin.preview && !noCommand && plugin.setup?.missing_launcher !== "unsupported" &&
+      if (!trialPage && !plugin.preview && !noCommand && !needsProgram && plugin.setup?.missing_launcher !== "unsupported" &&
           !(plugin.id === MY_CHROME && plugin.added)) body.append(
         el(
           "details",
@@ -769,11 +816,11 @@ function buildPluginsSection({
         class: "disclosure-summary is-no-mark",
         attrs: !plugin.added && plugin.setup?.missing_launcher !== "unsupported" ? { "data-plugin-setup": pluginId } : {},
       },
-      appMark(plugin), el("div", { class: "row-main" },
-        el("span", { class: "row-title", text: plugin.label || plugin.id || "Plugin" }),
-        summary ? el("span", { class: "row-meta", text: summary }) : null),
-      el("span", { class: "plugin-row-state" },
-        needsSetup ? chip(st.label, "warn") : accounts.length > 1 ? chip(accounts.length + " accounts") :
+      method ? null : appMark(plugin), el("div", { class: "row-main" },
+        el("span", { class: "row-title", text: method ? method.label : plugin.label || plugin.id || "Plugin" }),
+        summary && !method ? el("span", { class: "row-meta", text: summary }) : null),
+      method ? el("span", { class: "row-meta", text: "Optional" }) : el("span", { class: "plugin-row-state" },
+        needsSetup && !isOpen ? chip(st.label, accounts.length ? "warn" : "") : accounts.length > 1 ? chip(accounts.length + " accounts") :
           plugin.preview || isOpen ? null : el("span", { class: "plugin-row-action", text: accounts.length ? "Manage" : "Add" }))), body);
       if (onTogglePlugin) {
         // Native toggle runs in a later task. A pending tools refresh can
@@ -879,24 +926,38 @@ function buildKitsSection({ kits, expandedKitIds, onToggleKit }) {
   return p.el;
 }
 
-function formatMcpTransport(transport) {
-  if (!transport || typeof transport !== "object") return "Unknown transport";
-  if (transport.kind === "http") {
-    return "HTTP/SSE: " + (transport.url || "");
-  }
-  const cmd = String(transport.command || "").trim();
-  const args = Array.isArray(transport.args) ? transport.args.filter(Boolean) : [];
-  return "Local command: " + (args.length ? cmd + " " + args.join(" ") : cmd);
-}
-
 function formatMcpValidationTarget(transport) {
   if (!transport || typeof transport !== "object") return "";
   if (transport.kind === "http") {
     return String(transport.url || "").trim();
   }
-  const cmd = String(transport.command || "").trim();
-  const args = Array.isArray(transport.args) ? transport.args.filter(Boolean) : [];
-  return args.length ? cmd + " " + args.join(" ") : cmd;
+  const display = text => !text || /[\s"\\]/.test(text) ? JSON.stringify(text) : text;
+  return [transport.command, ...(transport.args || [])].map(display).join(" ");
+}
+
+// Servers connected by pasting a command or URL are managed as accounts.
+// The older custom server list is independent and has no per-tool choices.
+function accountServers(plugins) {
+  const servers = plugins.flatMap(plugin => plugin.preview || !["http", "stdio"].includes(plugin.transport) ? []
+    : (plugin.accounts || []).map(account => ({ plugin, account })));
+  if (!servers.length) return null;
+  const group = panel("MCP connections", { count:servers.length, id:"mcp-accounts" });
+  const rows = el("div", { class:"rows" });
+  for (const {plugin, account} of servers) {
+    const state = accountState(plugin, account);
+    const omp = account.omp_chat_tools?.length || 0;
+    const scope = !omp || account.paused ? "" : account.omp_all_folders ? "OMP in all trusted folders"
+      : !account.only_for && account.enabled_projects?.length && account.enabled_harnesses?.includes("omp")
+        ? "OMP in connected projects" : "OMP Chat";
+    const info = [plugin.transport === "http" ? "HTTP" : "Local command", state.text,
+      account.read_only && "Read only", scope, omp && !account.paused && (omp === 1 ? "1 shared OMP tool" : omp + " shared OMP tools")];
+    rows.append(el("a", { class:"row", href:appHref(account.id), attrs:{"data-managed-mcp":account.id} },
+      appMark(plugin), el("span", { class:"row-main" },
+        el("strong", { class:"row-title", text:account.label || plugin.label }),
+        el("span", { class:"row-meta", text:info.filter(Boolean).join(" · ") })), icon("forward")));
+  }
+  group.body.append(el("p", { class:"hint", text:"Open a connection to test it, change tool rules or share it with another program." }), rows);
+  return group.el;
 }
 
 function buildCustomMcpSection({
@@ -916,6 +977,9 @@ function buildCustomMcpSection({
   mcpValidationErrorById = {},
   mcpActionErrorById = {},
   onMcpFormChange,
+  onMcpEdit,
+  onMcpCommandApproval,
+  onMcpRefresh,
   onMcpKindChange,
   onMcpAddSubmit,
   onMcpToggleEnabled,
@@ -929,6 +993,9 @@ function buildCustomMcpSection({
     count: mcpUnavailable ? null : list.length,
     id: "custom-mcp-servers-panel",
   });
+  if (onMcpRefresh) sectionPanel.body.append(el("div", { class:"mcp-server-actions" },
+    el("button", { class:"btn sm", type:"button", text:"Refresh servers", disabled:mcpLoading || mcpAdding ||
+      !!mcpValidatingId || !!mcpTogglingId || !!mcpDeletingId, on:{ click:onMcpRefresh } })));
 
   if (mcpLoading && !list.length && !mcpUnavailable) {
     sectionPanel.body.append(skeleton(3, "custom MCP servers"));
@@ -968,12 +1035,25 @@ function buildCustomMcpSection({
       const isDeleting = mcpDeletingId === id;
       const isConfirming = mcpConfirmValidateId === id;
       const isValidating = mcpValidatingId === id;
-      const busy = isToggling || isDeleting || isValidating;
+      const busy = !!(mcpLoading || mcpAdding || mcpTogglingId || mcpDeletingId || mcpValidatingId || mcpForm.revision);
       const validation = mcpValidationById[id] || null;
       const valError = mcpValidationErrorById[id] || "";
       const actionError = mcpActionErrorById[id] || "";
       const targetText = formatMcpValidationTarget(server.transport);
       const isHttp = server.transport && server.transport.kind === "http";
+      const approval = !isHttp && server.revision && onMcpCommandApproval;
+      const review = (title, label, action, confirm) => {
+        card.querySelector(".mcp-review")?.remove();
+        const accept = el("button", {type:"button", class:"btn sm primary", text:label,
+          attrs:{"data-mcp-action":action}, on:{click:confirm}});
+        const box = el("div", {class:"mcp-confirm-box mcp-review", attrs:{role:"region", "aria-label":title}},
+          el("div", {class:"mcp-confirm-title", text:title}),
+          el("div", {class:"mcp-confirm-target", text:targetText}),
+          el("div", {class:"mcp-server-actions"}, accept,
+            el("button", {type:"button", class:"btn sm", text:"Cancel", on:{click:() => box.remove()}})));
+        card.append(box);
+        accept.focus();
+      };
 
       const card = el(
         "li",
@@ -992,9 +1072,12 @@ function buildCustomMcpSection({
             { class: "session-row-badges" },
             chip(isHttp ? "HTTP/SSE" : "Local command"),
             isEnabled ? chip("Enabled", "ok") : chip("Disabled"),
+            approval ? chip(server.approved_command ? "CLI approved" : "CLI approval required") : null,
           ),
         ),
-        el("div", { class: "mcp-server-transport", text: formatMcpTransport(server.transport) }),
+        el("div", { class: "mcp-server-transport", text: targetText }),
+        server.transport?.env_keys?.length ? el("p", { class:"hint",
+          text:"When enabled, this command can receive " + server.transport.env_keys.join(", ") + "." }) : null,
         el(
           "div",
           { class: "mcp-server-actions" },
@@ -1014,17 +1097,29 @@ function buildCustomMcpSection({
             class: "btn sm",
             type: "button",
             disabled: busy,
-            text: isValidating ? "Testing…" : "Test in sandbox",
+            text: isValidating ? "Testing…" : "Test connection",
             attrs: { "data-mcp-action": "test", "data-mcp-id": id },
             on: { click: () => onMcpRequestValidate(id) },
           }),
+          server.revision && onMcpEdit ? el("button", {
+            class:"btn sm", type:"button", text:"Edit", disabled:busy,
+            attrs:{"data-mcp-action":"edit","data-mcp-id":id}, on:{ click:() => onMcpEdit(server) },
+          }) : null,
+          approval ? el("button", {
+            class:"btn sm", type:"button", text:server.approved_command ? "Revoke CLI approval" : "Review for CLI", disabled:busy,
+            attrs:{"data-mcp-action":"command","data-mcp-id":id},
+            on:{click:() => server.approved_command ? onMcpCommandApproval(id, false)
+              : review("Allow Eva’s CLI to run this command when the server is enabled? It can read files and use the network as your user.",
+                "Approve for CLI", "confirm-command", () => onMcpCommandApproval(id, true))},
+          }) : null,
           el("button", {
             class: "btn sm quiet",
             type: "button",
             disabled: busy,
             text: isDeleting ? "Removing…" : "Remove",
             attrs: { "data-mcp-action": "remove", "data-mcp-id": id },
-            on: { click: () => onMcpDelete(id) },
+            on: { click: () => server.revision ? review("Remove " + (server.name || id) + " from Eva?",
+              "Remove server", "confirm-remove", () => onMcpDelete(id)) : onMcpDelete(id) },
           }),
         ),
       );
@@ -1039,16 +1134,17 @@ function buildCustomMcpSection({
             "div",
             {
               class: "mcp-confirm-box",
-              attrs: { "data-mcp-confirm": id, role: "region", "aria-label": "Confirm sandbox test" },
+              attrs: { "data-mcp-confirm": id, role: "region", "aria-label": "Confirm connection test" },
             },
             el("div", {
               class: "mcp-confirm-title",
               text: isHttp
-                ? "Approve connecting to this HTTP/SSE endpoint in the sandbox?"
-                : "Approve running this local command in the sandbox?",
+                ? "Connect to this address to list its tools?"
+                : "Run this command to list its tools?",
             }),
             el("div", {
-              text: "Eva will run the server with a clean environment (no host secrets) to list its tools:",
+              text: isHttp ? "The server will see the request from this computer."
+                : "Eva uses a temporary folder and passes only PATH. The program can still access files and the network as your user.",
             }),
             el("div", { class: "mcp-confirm-target", text: targetText }),
             el(
@@ -1057,7 +1153,7 @@ function buildCustomMcpSection({
               el("button", {
                 class: "btn sm primary",
                 type: "button",
-                disabled: isValidating,
+                disabled: busy,
                 text: isValidating ? "Testing…" : "Approve & run test",
                 attrs: { "data-mcp-action": "confirm-validate", "data-mcp-id": id },
                 on: { click: () => onMcpConfirmValidate(id) },
@@ -1089,7 +1185,7 @@ function buildCustomMcpSection({
             { class: "mcp-tools-result-head" },
             el("span", {
               text:
-                "Sandbox test passed" +
+                "Connection test passed" +
                 (validation.server_name ? " · " + validation.server_name : "") +
                 (typeof validation.elapsed_ms === "number" ? " (" + validation.elapsed_ms + " ms)" : ""),
             }),
@@ -1135,7 +1231,8 @@ function buildCustomMcpSection({
         },
       },
     },
-    el("h3", { class: "group-label", text: "Add a server" }),
+    el("h3", { class: "group-label", text: mcpForm.revision ? "Edit server" : "Add a server" }),
+    el("p", { class:"hint", text:"For sign-ins, keys and per-tool permissions, use Add custom MCP at the top of Connectors. Keep secrets out of the command, arguments and address here." }),
     el(
       "div",
       { class: "mcp-transport-picker", attrs: { role: "group", "aria-label": "Server transport" } },
@@ -1166,6 +1263,7 @@ function buildCustomMcpSection({
           id: "mcp-server-id",
           name: "id",
           value: mcpForm.id || "",
+          readOnly: !!mcpForm.revision,
           placeholder: "demo-tools",
           required: true,
           on: { input: (ev) => onMcpFormChange("id", ev.target.value) },
@@ -1205,7 +1303,7 @@ function buildCustomMcpSection({
         ? el(
             "div",
             { class: "mcp-field" },
-            el("label", { attrs: { for: "mcp-server-args" }, text: "Arguments (space-separated)" }),
+            el("label", { attrs: { for: "mcp-server-args" }, text: "Arguments (spaces or a JSON list)" }),
             el("input", {
               type: "text",
               id: "mcp-server-args",
@@ -1233,6 +1331,12 @@ function buildCustomMcpSection({
           )
         : null,
     ),
+    mcpForm.envKeys?.length ? el("div", {},
+      el("p", { class:"hint", text:"Saving removes access to " + mcpForm.envKeys.join(", ") + "." }),
+      kind === "stdio" ? el("label", {}, el("input", {
+        type:"checkbox", id:"mcp-pass-env", checked:!!mcpForm.passEnv,
+        on:{ change:event => onMcpFormChange("passEnv", event.target.checked) },
+      }), " Keep sharing these values with the edited command when enabled") : null) : null,
     mcpFormError ? notice("danger", mcpFormError) : null,
     el(
       "div",
@@ -1240,10 +1344,12 @@ function buildCustomMcpSection({
       el("button", {
         class: "btn sm primary",
         type: "submit",
-        disabled: Boolean(mcpAdding),
-        text: mcpAdding ? "Adding…" : "Add server",
+        disabled: !!(mcpAdding || mcpValidatingId || mcpTogglingId || mcpDeletingId || mcpLoading),
+        text: mcpAdding ? "Saving…" : mcpForm.revision ? "Save and disable" : "Add server",
       }),
-      el("span", { class: "muted", text: "New servers start disabled." }),
+      mcpForm.revision && el("button", { type:"button", class:"btn sm", text:"Cancel", disabled:mcpAdding,
+        on:{ click:() => onMcpEdit(null) } }),
+      el("span", { class: "muted", text: mcpForm.revision ? "Review the updated server before enabling it again." : "New servers start disabled." }),
     ),
   );
 
@@ -1479,13 +1585,14 @@ export function renderPlugins(root, props) {
   const start = firstSetup && !pluginFormSavingKey && !error && !searchQuery && (!category || category === "new")
     ? pluginSetupButton(plugins, changed) : null;
   const page = el("div", { class: "view plugins-hub" },
-    el("div", { class: "page-head" },
-      el("div", { class: "page-head-main" },
-        el("h1", { class: "title", text: "Connectors", tabindex: -1 }),
-        el("a", { class:"link all-tools", href:"#/connections", text:"All tools" })),
-      el("div", { class: "page-head-actions" },
-        fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" }) : null,
-        start, addMcp)));
+    el("h1", { class: "sr-only", text: "Connectors", attrs: { tabindex: "-1" } }));
+  // Keep the way back available even while the catalog loads or if it fails.
+  if (fromSetup) page.append(el("div", { class: "page-head" },
+    el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" })));
+  const related = el("nav", { class: "connector-links", attrs: { "aria-label": "Related settings" } },
+    el("a", { class:"link", href:"#/connections", text:"All tools" }),
+    el("a", { class:"link", href:"#/models", text:"Models" }),
+    el("a", { class:"link", href:"#/machines", text:"Computers" }));
 
   if (loading && !pluginsData && !kitsData) {
     const loadPanel = panel("Loading plugins");
@@ -1502,7 +1609,7 @@ export function renderPlugins(root, props) {
       text: "Try again",
       on: { click: onRetry },
     });
-    page.append(notice("danger", error, { title: "Could not load plugins", actions: [retryBtn] }));
+    page.append(notice("danger", error, { title: "Could not load plugins", actions: [retryBtn] }), related);
     root.append(page);
     return;
   }
@@ -1560,7 +1667,8 @@ export function renderPlugins(root, props) {
     nav.children[target].focus();
     nav.children[target].click();
   });
-  page.append(el("div", { class: "plugin-nav" }, nav));
+  page.append(el("div", { class: "plugin-nav" }, nav,
+    el("div", { class: "page-head-actions" }, start, addMcp)));
   if (activeTab === "kits") page.dataset.category = category;
   if (activeTab === "kits") {
     if (kitsLoading && !kitsData) {
@@ -1598,7 +1706,11 @@ export function renderPlugins(root, props) {
       el(
         "div",
         { class: "mcp-section" },
-        buildCustomMcpSection({
+        accountServers(plugins),
+        el("div", {class:"mcp-custom"}, buildCustomMcpSection({
+          onMcpEdit: props.onMcpEdit,
+          onMcpCommandApproval: props.onMcpCommandApproval,
+          onMcpRefresh: props.onMcpRefresh,
           mcpLoading,
           mcpUnavailable,
           mcpError,
@@ -1622,12 +1734,13 @@ export function renderPlugins(root, props) {
           onMcpCancelValidate,
           onMcpConfirmValidate,
           onMcpDelete,
-        }),
+        })),
       ),
     );
   }
 
-  if (activeTab !== "kits") {
+  page.append(related);
+  if (activeTab !== "kits" && !searchQuery?.trim() && !category) {
     const tools = el("div", {class:"connector-extras"}, videoAbility(),
       !trialPage ? el("a", { class:"plugin-terminal", id:"plugins-open-terminal",
         href:"#/terminal?preset=eva-plugins-list", text:"Open in Terminal" }) : null);

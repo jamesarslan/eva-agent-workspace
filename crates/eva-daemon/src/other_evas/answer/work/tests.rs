@@ -519,16 +519,19 @@ async fn many_events_come_page_by_page_without_a_gap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_harmless_command_runs_and_a_risky_one_wants_a_yes_for_exactly_itself() {
     let there = there(Vec::new());
     assert_eq!(ran(there.work(run(1, "echo hi")).await), (Some(0), "hi".into()));
-    assert_ne!(ran(there.work(run(9, "ls no-such-folder")).await).0, Some(0));
+    let mut missing = run(9, "ls no-such-folder");
+    if let Work::Run { project, .. } = &mut missing {
+        *project = Some(there.project.clone());
+    }
+    assert_ne!(ran(there.work(missing).await).0, Some(0));
 
     let marker = there.home.join("made");
     let make = format!("mkdir {}", marker.display());
     let (reason, stamp) = asks(there.work(run(2, &make)).await);
-    assert_eq!(reason, "WRITE_OUTSIDE WORK_OUTSIDE");
+    assert_eq!(reason, if cfg!(windows) { "WRITE_OUTSIDE WORK_OUTSIDE WINDOWS_SHELL" } else { "WRITE_OUTSIDE WORK_OUTSIDE" });
     assert!(!marker.exists());
     // Another command, a second try with the same stamp and an invented one do not fit.
     assert_eq!(there.work(yes(2, "mkdir /tmp/other", &stamp)).await, Err(No::Changed));
@@ -546,7 +549,6 @@ async fn a_harmless_command_runs_and_a_risky_one_wants_a_yes_for_exactly_itself(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn a_command_ends_after_its_time_and_hides_known_secrets() {
     let there = there(Vec::new());
     let slow = Work::Run { ticket: ticket(1), command: "echo first; sleep 20".into(), project: Some(there.project.clone()), seconds: 1, stamp: None, yes: false };
@@ -577,7 +579,6 @@ async fn wiping_and_evas_own_settings_are_refused_and_the_home_folder_is_no_proj
 
 /// What the owner allowed their other Evas here counts for another Eva alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(windows, ignore = "the other computer needs macOS or Linux for work and commands")]
 async fn work_goes_on_freely_only_for_another_eva_and_only_where_the_owner_allowed_it() {
     let there = there(vec![sse_text("Hello."); 7]);
     let marker = there.home.join("free");
@@ -593,8 +594,17 @@ async fn work_goes_on_freely_only_for_another_eva_and_only_where_the_owner_allow
     asks(there.work(run(7, &make)).await);
     assert!(free(&there.started(8, "Hello").await.session).is_none(), "the yes at the other computer is missing");
     assert!(!marker.exists());
+    #[cfg(windows)]
+    {
+        // A shell write outside a project still asks with either box ticked.
+        let (reason, _) = asks(there.work_freely(run(20, &make)).await);
+        assert!(reason.contains("WINDOWS_SHELL"));
+        crate::other_evas::free::tests::allow_others(&there.st.db, Boxes { in_my_name: false, deletes: false });
+    }
     assert_eq!(ran(there.work_freely(run(3, &make)).await).0, Some(0));
     assert!(marker.is_dir());
+    #[cfg(windows)]
+    crate::other_evas::free::tests::allow_others(&there.st.db, Boxes::default());
     // What the owner left ticked still asks.
     let (reason, _) = asks(there.work_freely(run(4, &format!("rm -r {}", marker.display()))).await);
     assert!(reason.contains("DELETE"), "{reason}");

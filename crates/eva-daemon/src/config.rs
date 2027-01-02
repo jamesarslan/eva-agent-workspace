@@ -817,6 +817,9 @@ pub struct ServerConfig {
     /// Optional verified hub owner for Native Work, Usage and agent notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_access: Option<crate::work_access::Owner>,
+    /// Offer per-chat automatic approvals only with both verified desktop grants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hosted_chat_permissions: bool,
     /// Independent owner grant for reviewed Chat assistants, including mobile browsers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_access: Option<crate::work_access::Owner>,
@@ -1081,7 +1084,7 @@ pub struct LaneConfig {
     pub id: String,
     #[serde(default)]
     pub label: String,
-    /// Backend kind: `"vertex"`, `"openai"`, or `"cli"`.
+    /// Backend kind: `"vertex"`, `"openai"`, `"codex"`, or `"cli"`.
     pub kind: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -1536,6 +1539,20 @@ impl EvaConfig {
         lanes
     }
 
+    /// Check the exact file entry, including one just saved in Models. A
+    /// duplicate ID or a legacy tier must not be used by a shared preset.
+    pub(crate) fn preset_eligible(&self, id: &str) -> bool {
+        let state = self.lane_secrets.read();
+        let mut rows = merge_lanes(&self.lanes, &state.added_lanes)
+            .filter(|row| row.enabled && row.id == id);
+        let Some(row) = rows.next() else { return false };
+        let sources = [&row.api_key, &row.api_key_env, &row.api_key_vault, &row.api_key_file];
+        rows.next().is_none() && eva_helpers::presets::eligible(
+            &row.id, &row.kind, &row.model, sources.iter().filter(|s| !s.trim().is_empty()).count(),
+            !row.credentials_file.trim().is_empty(),
+        )
+    }
+
     /// Add a newly saved file-backed lane to the running daemon without requiring a restart.
     pub(crate) fn add_live_lane(&self, lane: LaneConfig) {
         let home = eva_router::default_home();
@@ -1601,7 +1618,7 @@ impl EvaConfig {
     /// that is only the first of the order, and none when that one is not ready.
     pub fn answering_lanes(&self) -> Vec<eva_router::Lane> {
         let mut lanes = self.effective_lanes();
-        if self.only_first_answers() {
+        if self.only_first_answers(&lanes) {
             crate::stand_ins::only_first(&mut lanes);
         }
         let not_ready = self.lane_not_ready_reasons();
@@ -1609,8 +1626,8 @@ impl EvaConfig {
         lanes
     }
 
-    pub(crate) fn only_first_answers(&self) -> bool {
-        self.lane_choice.get().is_some_and(|choice| choice.takes_over == Some(false))
+    pub(crate) fn only_first_answers(&self, lanes: &[eva_router::Lane]) -> bool {
+        !crate::stand_ins::takes_over(&crate::stand_ins::First::Order, self.lane_choice.get().as_ref(), lanes)
     }
 
     pub(crate) fn google_key(&self) -> Option<eva_router::ApiKey> {
@@ -2117,6 +2134,7 @@ impl Default for ServerConfig {
             bind: default_bind(),
             cf_access_allowed_emails: Vec::new(),
             work_access: None,
+            hosted_chat_permissions: false,
             chat_access: None,
             browser_access: None,
             new_app_full_access: false,

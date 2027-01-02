@@ -3,15 +3,21 @@
 /// Whether every server that listens at this port was started by a command of this run. The same
 /// port can belong to several, one for each address of this computer, and a browser picks one. So a
 /// single other one is enough for a no, and so is one whose program nobody may look at.
-pub(super) fn by_this_run(port: u16) -> bool {
-    listeners(port).is_some_and(|all| !all.is_empty() && all.iter().all(|holders| !holders.is_empty() && holders.iter().all(|pid| is_marked(*pid))))
+pub fn by_this_run(port: u16) -> bool {
+    by_mark(port, eva_harness::run_mark())
+}
+
+/// The daemon has many active sessions. A process-wide mark alone cannot
+/// identify a server started by a particular Work session.
+pub fn by_mark(port: u16, expected: &str) -> bool {
+    !expected.is_empty() && listeners(port).is_some_and(|all| !all.is_empty() && all.iter().all(|holders| !holders.is_empty() && holders.iter().all(|pid| is_marked(*pid, expected))))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn is_marked(pid: u32) -> bool {
+fn is_marked(pid: u32, expected: &str) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let pid = Pid::from_u32(pid);
-    let mark = format!("{}={}", eva_harness::RUN_MARK, eva_harness::run_mark());
+    let mark = format!("{}={}", eva_harness::RUN_MARK, expected);
     let mut system = System::new();
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing().with_environ(UpdateKind::Always));
     system.process(pid).is_some_and(|program| program.environ().iter().any(|entry| entry.to_str() == Some(mark.as_str())))
@@ -106,7 +112,7 @@ fn listeners(_port: u16) -> Option<Vec<Vec<u32>>> {
     None
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn is_marked(_pid: u32) -> bool {
+fn is_marked(_pid: u32, _expected: &str) -> bool {
     false
 }
 
@@ -184,9 +190,11 @@ held = [s.accept() for _ in range(99)]
             // Without Python, or without that kind of address, there is nothing to look at.
             let Some((port, mut program)) = start(port, mark) else { return };
             let counted = by_this_run(port);
+            let session = by_mark(port, "another-run");
             let _ = program.kill();
             let _ = program.wait();
             assert_eq!(counted, counts, "{mark}");
+            assert_eq!(session, mark == "another-run");
         }
     }
 }

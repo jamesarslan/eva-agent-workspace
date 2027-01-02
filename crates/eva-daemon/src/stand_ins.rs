@@ -38,10 +38,20 @@ pub(crate) fn first(cfg: &EvaConfig, db: &EvaDb) -> First {
 }
 
 /// Whether the next model answers when `first` cannot.
-pub(crate) fn takes_over(first: &First, choice: Option<&LaneChoice>) -> bool {
+pub(crate) fn takes_over(first: &First, choice: Option<&LaneChoice>, lanes: &[Lane]) -> bool {
     let chosen = choice.and_then(|c| c.takes_over);
     match first {
-        First::Order => chosen != Some(false),
+        First::Order => chosen.unwrap_or_else(|| {
+            // A local default is not permission to send a conversation to
+            // a service, subscription or command-line agent. An all-local
+            // order still works without asking.
+            let local = |l: &Lane| crate::model_catalog::address_place(l.kind.service_url()).is_local();
+            let mut answerers = lanes.iter().filter(|l| l.enabled && l.matches_purpose(ModelPurpose::Reasoning));
+            !answerers.next().is_some_and(local) || answerers.all(local)
+                && !choice.is_some_and(|c| c.order.iter().any(|id| {
+                    !c.off.contains(id) && !lanes.iter().any(|l| &l.id == id)
+                }))
+        }),
         First::Account(_) => chosen == Some(true),
         First::Program => false,
     }
@@ -96,7 +106,7 @@ impl Asked<'_> {
         let first = first(&st.cfg, &st.db);
         engine == ChatEngine::Harness
             && matches!(first, First::Account(_))
-            && takes_over(&first, Some(&choice))
+            && takes_over(&first, Some(&choice), &[])
             && on_default(&first, Some(profile), self.selector)
             && !has_own_model(&st.db, self.dot_id)
             && own_lanes(&st.cfg, &st.db).into_iter().chain(others(&st.cfg, &st.db, &first, &choice))
@@ -137,12 +147,19 @@ pub(crate) async fn prepare(
     if !matches!(engine, ChatEngine::Harness | ChatEngine::Classic) {
         return None;
     }
-    let choice = st.cfg.lane_choice.get();
+    let choice = st.cfg.lane_choice.get()?;
     let first = first(&st.cfg, &st.db);
-    if !takes_over(&first, choice.as_ref()) || !on_default(&first, profile, selector) || has_own_model(&st.db, dot_id) {
+    if !on_default(&first, profile, selector) || has_own_model(&st.db, dot_id) {
         return None;
     }
-    let choice = choice.unwrap_or_default();
+    let file = if first == First::Order && choice.takes_over.is_none() {
+        st.cfg.effective_lanes()
+    } else {
+        Vec::new()
+    };
+    if !takes_over(&first, Some(&choice), &file) {
+        return None;
+    }
     let mut lanes = Vec::new();
     let mut relays = Vec::new();
     for lane in others(&st.cfg, &st.db, &first, &choice) {
@@ -333,10 +350,10 @@ mod tests {
     fn an_account_has_no_stand_in_until_the_owner_says_so() {
         let said = |takes_over| Some(LaneChoice { takes_over, ..Default::default() });
         let account = First::Account("shared:demo".into());
-        assert!(!takes_over(&account, None) && !takes_over(&account, said(None).as_ref()));
-        assert!(takes_over(&account, said(Some(true)).as_ref()));
-        assert!(takes_over(&First::Order, None) && !takes_over(&First::Order, said(Some(false)).as_ref()));
-        assert!(!takes_over(&First::Program, said(Some(true)).as_ref()));
+        assert!(!takes_over(&account, None, &[]) && !takes_over(&account, said(None).as_ref(), &[]));
+        assert!(takes_over(&account, said(Some(true)).as_ref(), &[]));
+        assert!(takes_over(&First::Order, None, &[]) && !takes_over(&First::Order, said(Some(false)).as_ref(), &[]));
+        assert!(!takes_over(&First::Program, said(Some(true)).as_ref(), &[]));
     }
 
     #[test]

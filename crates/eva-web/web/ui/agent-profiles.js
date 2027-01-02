@@ -104,7 +104,8 @@ function loginService(row) {
 
 function looksOffline(err) {
   if (err?.status === 0 || err?.status === 502 || err?.status === 504) return true;
-  if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+  // The daemon contacts the provider. The browser's own network status
+  // cannot distinguish a rejected sign-in from an unreachable provider.
   const text = [err?.code, err?.serverError, err?.message, err?.outputTail].filter(Boolean).join(" ");
   if (err?.status === 503 && err?.code !== "storage_unavailable" && !/storage|vault|update accounts/i.test(text)) return true;
   return /\b(offline|network|internet|dns|resolv|lookup|connect|connection|unreachable|timed?\s*out|timeout|econnrefused|enotfound|enetunreach|ehostunreach|eai_again|socket|tls|ssl|handshake|could not reach|cannot reach|couldn.?t reach)\b/i.test(text);

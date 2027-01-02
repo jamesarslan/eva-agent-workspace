@@ -142,7 +142,9 @@ For a research brief, open a direct Eva Native chat with web reading available. 
 
 Private notes accompany the agent's direct chats across its projects. Keep sensitive project details out of personal preferences. Optional chat search looks for relevant passages in up to 1,000 recent messages from other completed chats for that agent and project. It can send up to four excerpts to the selected model per search. It builds the search index in memory. When you ask what was done on a day, such as today, it lists every other chat of that day with that agent and project, at most 20: how each one began and its last answer. With chat search off, Eva says that it only sees the current chat.
 
-Use **Review suggestions** after a successful Native reply. Read and edit proposed instructions, notes and jobs before applying them. A suggestion does not launch a session or change the agent on its own. Eva keeps up to 16 pending suggestions per agent and expires old ones after 30 days.
+Use **Review suggestions** after a Native reply to read proposed instructions, notes, skills and jobs. Opening a draft leaves the agent and its sessions unchanged. Each agent keeps up to 16 pending drafts plus 6 from reviews of finished work. Drafts expire after 30 days. Discarding one keeps the original chat.
+
+On the hub, a verified Chat owner can review and discard drafts, including from a phone. A verified Work owner can also do this from a desktop browser in Turbo. To keep a fact or preference, choose **Edit memory**, add the text to the notebook, review it and choose **Save notes**. Open Eva on the computer running it to apply other drafts or review setup cards.
 
 ### Skills that Eva writes herself
 

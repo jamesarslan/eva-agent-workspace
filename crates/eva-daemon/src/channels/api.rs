@@ -267,8 +267,15 @@ impl Hub {
             accounts.push(data);
         }
         accounts.sort_by_key(|a| a["label"].as_str().unwrap_or("").to_lowercase());
-        Ok(json!({"preview":false, "can_connect":self.can_connect(),
-            "legacy_telegram":self.legacy(), "existing_telegram":self.existing_option(), "projects":projects,"agents":agents,"accounts":accounts}))
+        #[cfg(unix)]
+        let device = self.st.db.whatsapp.report();
+        #[cfg(not(unix))]
+        let device = Value::Null;
+        Ok(
+            json!({"device":device,"preview":false, "can_connect":self.can_connect(),
+            "linked_whatsapp": *self.linked.lock().unwrap_or_else(|e| e.into_inner()),
+            "legacy_telegram":self.legacy(), "existing_telegram":self.existing_option(), "projects":projects,"agents":agents,"accounts":accounts}),
+        )
     }
 
     async fn connect(&self, mut link: Link, keys: Keys) -> Result<()> {
@@ -419,6 +426,13 @@ impl Hub {
         if !input.is_object() {
             return Err(INVALID);
         }
+        #[cfg(unix)]
+        if matches!(
+            input["action"].as_str(),
+            Some("link_phone" | "phone_senders" | "unlink_phone")
+        ) {
+            return self.st.db.whatsapp.edit(self, &input);
+        }
         if input.get("action").is_some() {
             return self
                 .edit_link(serde_json::from_value(input).map_err(|_| INVALID)?)
@@ -430,9 +444,12 @@ impl Hub {
         self.connect(link, keys).await
     }
 
-    fn response(&self) -> Response {
+    fn response(&self, phone_owner: bool) -> Response {
         match self.report() {
-            Ok(v) => {
+            Ok(mut v) => {
+                if !phone_owner {
+                    v["device"] = Value::Null;
+                }
                 let mut r = Json(v).into_response();
                 r.headers_mut().insert(
                     axum::http::header::CACHE_CONTROL,
@@ -445,39 +462,105 @@ impl Hub {
     }
 }
 
-pub(super) async fn status(State(hub): State<Hub>, headers: HeaderMap) -> Response {
+async fn phone_owner(
+    hub: &Hub,
+    peer: crate::asking_off::Peer,
+    headers: &HeaderMap,
+    write: bool,
+) -> bool {
+    let mut local = headers.clone();
+    if !write && !local.contains_key("origin") {
+        if let Some(origin) = local
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| format!("http://{h}").parse().ok())
+        {
+            local.insert("origin", origin);
+        }
+    }
+    crate::agent_spaces::same_desktop(peer.clone(), &local)
+        || crate::work_access::chat_owner(&hub.st, peer, headers, write).await
+}
+
+pub(super) async fn status(
+    State(hub): State<Hub>,
+    peer: crate::asking_off::Peer,
+    headers: HeaderMap,
+) -> Response {
     if let Err(r) = crate::work_sessions_api::check_owner(&hub.st.cfg, &headers) {
         return r;
     }
-    hub.response()
+    hub.response(phone_owner(&hub, peer, &headers, false).await)
 }
 
 pub(super) async fn change(
     State(hub): State<Hub>,
+    peer: crate::asking_off::Peer,
     headers: HeaderMap,
     payload: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
     if let Err(r) = crate::work_sessions_api::check_owner(&hub.st.cfg, &headers) {
         return r;
     }
-    computer_change(State(hub), payload).await
+    let owner = phone_owner(&hub, peer, &headers, true).await;
+    update(hub, payload, owner).await
 }
 
 pub(super) async fn computer_status(State(hub): State<Hub>) -> Response {
-    hub.response()
+    hub.response(true)
 }
 
 pub(super) async fn computer_change(
     State(hub): State<Hub>,
     payload: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    update(hub, payload, true).await
+}
+
+async fn update(
+    hub: Hub,
+    payload: std::result::Result<Json<Value>, JsonRejection>,
+    owner: bool,
+) -> Response {
     let Ok(Json(input)) = payload else {
         return reject(StatusCode::BAD_REQUEST, INVALID);
     };
+    if !owner
+        && matches!(
+            input["action"].as_str(),
+            Some("phone_code" | "link_phone" | "phone_senders" | "unlink_phone")
+        )
+    {
+        return reject(StatusCode::FORBIDDEN, CANNOT);
+    }
+    #[cfg(unix)]
+    if input["action"] == "phone_code" && hub.can_connect() {
+        let grid = hub
+            .st
+            .db
+            .whatsapp
+            .code(&input)
+            .and_then(|s| eva_pair::QrMatrix::new(&s))
+            .map(|code| {
+                let n = code.width() as isize;
+                (0..n)
+                    .map(|y| {
+                        (0..n)
+                            .map(|x| if code.is_dark(x, y) { '1' } else { '0' })
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+            });
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(json!({"grid":grid})),
+        )
+            .into_response();
+    }
     // Finish vault + database updates even if the browser closes during setup.
     tokio::spawn(async move {
         match hub.apply(input).await {
-            Ok(()) => hub.response(),
+            Ok(()) => hub.response(owner),
             Err(err) => reject(StatusCode::BAD_REQUEST, err),
         }
     })

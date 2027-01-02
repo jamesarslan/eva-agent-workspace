@@ -39,10 +39,10 @@ export function workBox({ input, access, omp, files, send, stop, voice, copyDraf
   return {
     row, model,
     /** Draw the row for this session. `own` names an access that nobody can change here. */
-    sync({ session: next, live, own, closed }) {
+    sync({ session: next, live, own, closed, level }) {
       session = next;
       project = session?.project_name || "";
-      apps = appEntries(session);
+      apps = access.readOnly(session) ? null : appEntries(session);
       const key = JSON.stringify([session?.project_id, project]);
       if (key !== shown) {
         shown = key;
@@ -53,7 +53,7 @@ export function workBox({ input, access, omp, files, send, stop, voice, copyDraf
         folder.replaceChildren(icon("folder"), el("span", { class: "box-pick-text", text: project }));
       }
       plus.update({ disabled: closed });
-      mode.update(access.mode({ id: "work-access", own, live }));
+      mode.update(access.mode({ id: "work-access", own, live, level }));
     },
     /** What the buttons at the end say. While the agent works, a text can wait or change its course. */
     buttons({ busy, hasText, sendWord = "", sendTitle, sendDisabled, steerWord, steerTitle, steerOff = "", steerDisabled, canStop, stopping }) {

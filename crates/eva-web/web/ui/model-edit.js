@@ -2,7 +2,7 @@
 // list names. Both change the menu on the server at once.
 import { announce, el, formatDateTime } from "./dom.js";
 import { customSelect, icon } from "./components.js";
-import { changeModelMenu, readModelMenu } from "./api.js";
+import { changeModelMenu, currentSessionRevision, readModelMenu } from "./api.js";
 import { fill, modelFacts } from "./model-menu.js";
 import { loadMenu, menuView, refreshMenu, rowName } from "./model-store.js";
 
@@ -42,20 +42,34 @@ export async function openEditModels(wanted = "") {
       picker, el("div", { class: "model-edit-tools" }, search, all, none), list, status),
     el("div", { class: "model-edit-foot" }, refresh, add));
   let account = null;
+  const session = currentSessionRevision();
+  let version = 0;
+  const active = request => root.open && session === currentSessionRevision() && request === version;
+  function lock(busy) {
+    picker.inert = list.inert = busy;
+    search.disabled = add.disabled = refresh.disabled = busy;
+    all.disabled = none.disabled = busy;
+  }
 
   async function load(id) {
+    const request = ++version;
+    lock(true);
+    status.textContent = "Loading models…";
     const menu = await loadMenu({ force: true });
     const accounts = menu?.accounts || [];
     const next = firstAccount(accounts, id);
-    if (!root.open) return;
+    if (!active(request)) return;
     if (!next) {
       account = null;
       picker.replaceChildren();
+      status.textContent = "";
+      add.hidden = refresh.hidden = true;
       return fill(list, el("p", { class: "model-menu-note", text: "No account is connected yet. Add one in Models." }));
     }
     const answer = await readModelMenu({ account: next.id }).catch(error => ({ problem: error?.message }));
-    if (!root.open) return;
-    account = answer.accounts?.[0] || null;
+    if (!active(request)) return;
+    account = answer.accounts?.find(a => a.id === next.id) || null;
+    lock(false);
     status.textContent = answer.problem || account?.problem || "";
     fill(picker, customSelect({
       id: "model-edit-account", ariaLabel: "Account", value: next.id, wideMenu: true,
@@ -94,6 +108,8 @@ export async function openEditModels(wanted = "") {
       el("label", {}, box, el("span", { class: "model-switch", attrs: { "aria-hidden": "true" } }),
         el("span", { class: "model-edit-text" }, el("span", { text: rowName(row) }),
           el("small", { text: [rowName(row) === row.model ? "" : row.model, ...facts].filter(Boolean).join(" · ") }))),
+      account.can_check ? el("button", { type:"button", class:"btn sm quiet", text:"Check",
+        attrs:{ "aria-label":"Check " + rowName(row), "data-check-model":row.id }, on:{click:() => review(row)} }) : null,
       el("button", { type: "button", class: "btn icon sm quiet model-edit-star" + (row.favourite ? " is-on" : ""),
         attrs: { "aria-pressed": String(row.favourite), "aria-label": "Favourite: " + rowName(row) },
         on: { click: () => save(() => changeModelMenu({ action: "favourite", account: account.id, model: row.id, on: !row.favourite }),
@@ -102,14 +118,45 @@ export async function openEditModels(wanted = "") {
         on: { click: () => save(() => changeModelMenu({ action: "forget", account: account.id, model: row.id }), () => load(account.id)) } }) : null);
   }
 
+  // Listing models often needs no key. Asking one for a short reply is a
+  // separate, possibly billable action and never changes the default.
+  function review(row) {
+    const request = version;
+    const id = account.id;
+    const name = rowName(row);
+    const send = el("button", { type:"button", class:"btn sm primary", text:"Send check", on:{click:async () => {
+      if (!active(request) || !send.isConnected) return;
+      lock(true);
+      status.textContent = "Asking " + name + "…";
+      try {
+        const answer = await changeModelMenu({action:"check", account:id, model:row.id});
+        if (!active(request)) return;
+        status.textContent = answer.works ? name + " answered." : name + " · " + (answer.problem || "No answer.");
+        await loadMenu({force:true});
+      } catch (error) {
+        if (active(request)) status.textContent = error?.message || "The check failed.";
+      } finally {
+        if (active(request)) { lock(false); draw(); }
+      }
+    } } });
+    status.replaceChildren("Send a short request to " + row.id + " with " + account.name + "? The provider may charge for it. ",
+      send, " ", el("button", { type:"button", class:"btn sm", text:"Cancel", on:{click:() => { status.textContent = account.problem || ""; }} }));
+    send.focus();
+  }
+
   async function save(send, then) {
+    const request = version;
+    lock(true);
     status.textContent = "";
     try {
       await send();
-      then();
+      if (active(request)) then();
     } catch (error) {
+      if (!active(request)) return;
       status.textContent = error?.message || "The change could not be saved.";
     }
+    if (!active(request)) return;
+    lock(false);
     draw();
     loadMenu({ force: true });
   }
@@ -122,13 +169,14 @@ export async function openEditModels(wanted = "") {
   }
 
   async function ask() {
+    const request = version;
     const id = account.id;
-    refresh.disabled = true;
+    lock(true);
     status.textContent = "Asking for the list…";
     const problem = await refreshMenu({ account: id });
-    if (!root.open) return;
-    refresh.disabled = false;
+    if (!active(request)) return;
     await load(id);
+    if (!active(request + 1) || account?.id !== id) return;
     if (problem) status.textContent = problem;
     else if (!status.textContent) status.textContent = "The list is up to date.";
   }
@@ -163,7 +211,7 @@ export function openAddModel(wanted = "", then = null) {
     const empty = busy || !now || !input.value.trim();
     check.hidden = !now?.can_check;
     check.disabled = add.disabled = empty;
-    hint.textContent = !now ? "" : now.can_check ? "Exactly as the provider writes it. Check sends one short question to this model, which can cost a fraction of a cent."
+    hint.textContent = !now ? "" : now.can_check ? "Exactly as the provider writes it. Check sends one short question. The provider may charge for it."
       : "Exactly as the provider writes it. Eva finds out whether it works when you use it.";
     input.placeholder = now?.kind === "openrouter" ? "maker/model-name, or its page on OpenRouter" : now?.kind === "google" ? "gemini-model-name" : "model-name";
   }

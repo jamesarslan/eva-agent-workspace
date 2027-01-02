@@ -187,7 +187,7 @@
 .model-edit-text small { color: var(--text-muted); font-size: 11px; }
 .model-edit-star .icon { color: var(--text-faint); }
 .model-edit-star.is-on .icon { color: var(--warn); fill: currentColor; }
-.model-edit-status { min-height: 1.2em; color: var(--text-muted); font-size: var(--text-xs); }
+.model-edit-status { min-height: 1.2em; color: var(--text-muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .model-edit-status:empty { display: none; }
 .model-edit-foot { display: flex; flex-wrap: wrap; gap: var(--space-3); padding: var(--space-4) var(--space-6); border-top: 1px solid var(--border); }
 #model-add .model-edit-foot { justify-content: flex-end; }

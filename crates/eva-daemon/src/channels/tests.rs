@@ -31,12 +31,15 @@ impl Clients for Fixture {
             &mut *self.ready.lock().unwrap(),
         )))
     }
-    fn send(&self, l: &Link, _: &Keys, text: &str) -> Result<()> {
+    fn send(&self, l: &Link, _: &Keys, text: &str, current: &dyn Fn() -> bool) -> Result<()> {
         let delay = self.pause_next.lock().unwrap().take();
         if let Some(resume) = delay {
             resume
                 .recv_timeout(Duration::from_secs(60))
                 .map_err(|_| "test send stopped")?;
+        }
+        if !current() {
+            return Err("The connection changed.");
         }
         self.sent
             .lock()
@@ -899,7 +902,7 @@ async fn provider_transports_handle_actual_api_shapes_only_against_loopback() {
             if kind == Kind::Telegram {
                 client.updates(&keys, 42).unwrap();
             }
-            client.send(&l, &keys, "<plain> & no link").unwrap();
+            client.send(&l, &keys, "<plain> & no link", &|| true).unwrap();
         }
     })
     .await
@@ -1137,6 +1140,7 @@ async fn direct_text_uses_plan_only_metadata_and_preserves_chat_history_without_
         let captured = calls.lock().unwrap();
         assert_eq!(captured.len(), 3);
         for req in captured.iter() {
+            assert_eq!(req["max_tokens"], 8192);
             let prompt = req.to_string();
             assert!(
                 prompt.contains("Orbit") && prompt.contains("Rust"),

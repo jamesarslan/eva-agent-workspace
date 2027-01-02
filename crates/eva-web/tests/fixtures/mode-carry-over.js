@@ -1,4 +1,4 @@
-// A chosen mode carries over to new chats and new Eva Native Work sessions (when allowed).
+// A mode belongs to one chat or one Work session. Older browsers saved a cross-session choice.
 // "Allow everything" does not carry over by itself, and its two boxes start off.
 (async () => {
   const q = sel => document.querySelector(sel);
@@ -38,11 +38,14 @@
       const data = await res.json();
       const demo = (data.projects || []).find(p => p.id === "p_demo");
       if (demo) demo.last_profile = null;
+      const older = data.projects?.find(p => p.id === "p_web");
+      if (older) older.last_profile = { harness: "omp", preset: "fast", trust_mode: "turbo" };
       return Response.json(data);
     }
     if (url.pathname === "/api/local/presets" && (opts.method || "GET") === "GET") {
       const data = await res.json();
       data.native_work_tools = true;
+      data.trust_modes.push({ id: "turbo", label: "Allow everything", allowed: true, default: true });
       data.work_default = { harness: "eva", preset: "lane:demo", model_connection: "", agent_model: "" };
       if (!data.presets.some(p => p.harness === "eva" && p.name === "lane:demo")) {
         data.presets.push({ id: "eva:lane:demo", source: "eva_lane", name: "lane:demo", harness: "eva", label: "Demo", ready: true });
@@ -54,14 +57,18 @@
   const ID = "chat-composer-mode";
   const shows = val => wait(() => boxKit.value(ID) === val, "mode " + val + ", got " + boxKit.value(ID));
   try {
+    localStorage.setItem("eva.mode.last", "ask");
     location.hash = "#/";
     await wait(() => q("#chat-input") && q("#" + ID), "Chat");
     await newChat();
+    await shows("smart");
     await boxKit.pick(ID, "edits");
     await shows("edits");
 
-    // Pressing New chat keeps the last chosen mode.
+    // Starting over discards a selection made in an empty draft.
     await newChat();
+    await shows("smart");
+    await boxKit.pick(ID, "edits");
     await shows("edits");
     q("#chat-input").value = "Hello in edits";
     q("#chat-input").dispatchEvent(new Event("input", { bubbles: true }));
@@ -70,23 +77,33 @@
     check(sent[0] === "edits", "sent mode: " + sent[0]);
     await shows("edits");
 
-    // After a message is sent, pressing New chat still carries over Accept edits.
+    // After sending, neither New chat nor a fresh Work launch inherits the choice.
     await newChat();
-    await shows("edits");
-
-    // A new Work session with Eva Native takes the same mode.
+    await shows("smart");
     location.hash = "#/work";
     (await wait(() => q('[data-work-launcher="p_demo"]'), "Work launcher")).click();
-    await wait(() => q('dialog[open] input[data-trust="edits"]'), "trust radios");
-    check(q('dialog[open] input[data-trust="edits"]').checked, "Work launcher did not take Accept edits");
-    q('dialog[open] [aria-label="Close"]').click();
+    await wait(() => q('dialog[open] [data-launcher-submit]:enabled'), "trust radios");
+    check(q('input[data-trust="experienced_engineer"]').checked, "Work inherited another chat’s mode");
+    q('input[data-trust="strict"]').click();
+    check(localStorage.getItem("eva.mode.last") === "ask", "a launcher choice changed the browser’s old preference");
+    q('dialog[open] .work-dialog-actions button[type="button"]').click();
     await wait(() => !q("dialog[open]"), "dialog closed");
+
+    // An older host can still list Turbo and return it in a saved profile.
+    const older = await wait(() => q('[data-work-start="p_web"]'), "older project");
+    check(older.textContent === "Choose access", "a legacy full-access profile offered an immediate start");
+    older.click();
+    await wait(() => q('dialog[open] [data-launcher-submit]:enabled'), "review old access");
+    check(!q("#work-trust-turbo") && !q("#work-launch-everything").checked && q("#work-trust-strict").checked,
+      "legacy full access was restored without review");
+    q('dialog[open] .work-dialog-actions button[type="button"]').click();
+    await wait(() => !q("dialog[open]"), "review closed");
 
     // "Allow everything" starts with its two boxes OFF and does not carry over to the next new chat.
     location.hash = "#/";
     await wait(() => q("#chat-input") && q("#" + ID), "back in Chat");
     await newChat();
-    await shows("edits");
+    await shows("smart");
     await boxKit.pick(ID, "everything");
     const boxes = await wait(() => {
       const list = [...document.querySelectorAll('#allow-all-dialog input[data-box]')];
@@ -96,9 +113,9 @@
     q("#allow-all-confirm").click();
     await shows("everything");
     await newChat();
-    await shows("edits");
+    await shows("smart");
 
-    // When the remembered mode is not allowed (Safe level), New chat falls back to Ask for everything.
+    // The computer’s Safe level still limits a new chat to Ask for everything.
     safeLevel = true;
     q("#refresh-btn").click();
     await shows("strict");

@@ -265,6 +265,7 @@ function drawList() {
       el("strong", { text: more.title })),
     field,
     el("div", { class: "box-list-rows", attrs: { role: "menu", "aria-label": more?.title || list.label } }, rows),
+    !more && list.caption && el("p", { class: "box-list-note", text: list.caption }),
     note && el("p", { class: "box-list-note" + (problem ? " is-problem" : ""), text: note, attrs: { role: "status" } }),
   ].filter(Boolean);
   // The search field stays where it is, so that it keeps the focus and the caret.

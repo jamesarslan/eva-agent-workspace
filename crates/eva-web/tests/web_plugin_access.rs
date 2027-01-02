@@ -8,6 +8,11 @@ use eva_web::preview::{PreviewScenario, PreviewServer};
 use std::time::Instant;
 
 #[test]
+fn tools_refresh_readiness_and_open_image_settings_without_writes() {
+    check_plugins(include_str!("fixtures/tools-home.js"), PreviewScenario::NothingSetUp);
+}
+
+#[test]
 fn tools_guide_previews_the_terminal_batteries_without_installing() {
     // Keep the full workspace list and Balanced in sync without starting Eva,
     // running a setup check or relying on what happens to be installed here.
@@ -54,6 +59,11 @@ fn the_catalogue_connects_an_app_and_a_project_only_with_a_press() {
         include_str!("fixtures/plugin-catalogue.js"),
         PreviewScenario::NothingSetUp,
     );
+}
+
+#[test]
+fn mcp_edits_bind_the_reviewed_server_and_keep_argument_boundaries() {
+    check_plugins(include_str!("fixtures/mcp-edit.js"), PreviewScenario::NothingSetUp);
 }
 
 #[test]

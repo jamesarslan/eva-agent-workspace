@@ -13,11 +13,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Default)]
-struct DbModelChoices {
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct DbModelChoices {
     order: Vec<String>,
-    off: Vec<String>,
+    pub(crate) off: Vec<String>,
+    takes_over: Option<bool>,
+    #[serde(skip)]
     eva_preset: Option<String>,
+    #[serde(skip)]
     api_default_pinned: bool,
 }
 
@@ -36,22 +40,15 @@ fn read_db_choices(data_dir: &Path) -> DbModelChoices {
     let setting = |key: &str| -> Option<String> {
         conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
     };
-    let mut out = DbModelChoices::default();
-    if let Some(raw) = setting("models.order") {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(arr) = val["order"].as_array() {
-                out.order = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
-            }
-            if let Some(arr) = val["off"].as_array() {
-                out.off = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
-            }
-        }
-    }
-    if let Some(raw) = setting("harness_defaults") {
+    let mut out: DbModelChoices = setting("models.order")
+        .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+    if let Some(raw) = setting("harness.defaults") {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             let eva = &val["local"]["eva"];
             if eva["default_account_id"].as_str().is_some_and(|s| !s.is_empty()) {
                 out.api_default_pinned = true;
+            } else if eva["default_preset"] == "default" {
+                return out;
             } else if let Some(preset) = eva["default_preset"].as_str().and_then(|s| s.strip_prefix("lane:")) {
                 out.eva_preset = Some(preset.to_string());
             }
@@ -59,15 +56,23 @@ fn read_db_choices(data_dir: &Path) -> DbModelChoices {
     }
     if out.eva_preset.is_none()
         && !out.api_default_pinned
-        && setting("default_provider_id").is_some_and(|s| !s.trim().is_empty())
+        && setting("model_router.default_provider").is_some_and(|s| !s.trim().is_empty())
     {
         out.api_default_pinned = true;
     }
     out
 }
 
+/// Folder chat can resolve an expired sign-in before it asks the connector.
+pub(crate) fn key_retry_choices(data_dir: &Path) -> Option<DbModelChoices> {
+    let choices = read_db_choices(data_dir);
+    (choices.takes_over != Some(false)).then_some(choices)
+}
+
 fn to_router_lane(lane: &ConfiguredLane, has_key: bool) -> Option<Lane> {
-    if lane.kind != "vertex" || crate::lane_credentials_file(lane).is_some() {
+    if lane.kind != "vertex" || !crate::harness_cmd::usable(lane) || crate::lane_credentials_file(lane).is_some()
+        || lane.reach.policy.as_ref().is_some_and(|p| p.read_only)
+    {
         return None;
     }
     Some(Lane {
@@ -144,7 +149,7 @@ fn find_key_stand_in_with_home(
     lanes: &[ConfiguredLane],
     home: &Path,
 ) -> Option<ConfiguredLane> {
-    let choices = read_db_choices(data_dir);
+    let choices = key_retry_choices(data_dir)?;
     let excluded: Vec<&str> = choices.off.iter().map(String::as_str).collect();
     let failed = failed_adc_lane(failed_lane_id, failed_project, model, thinking);
     let router_lanes: Vec<Lane> = lanes
@@ -172,7 +177,9 @@ fn find_key_stand_in_with_home(
         &router_lanes,
         &excluded,
     )?;
-    lanes.iter().find(|lane| lane.id == found.id).cloned()
+    let mut matching = lanes.iter().filter(|lane| lane.id == found.id);
+    let chosen = matching.next()?;
+    matching.next().is_none().then(|| chosen.clone())
 }
 
 /// Whether the model asked first by Chat, Work, or `eva` needs Google sign-in and has no API key
@@ -192,7 +199,7 @@ pub(crate) fn first_model_needing_google_signin(
     let key_candidates: Vec<Lane> = configured_lanes
         .iter()
         .chain(saved_google.iter())
-        .filter(|lane| lane.kind == "vertex" && !choices.off.iter().any(|id| id == &lane.id))
+        .filter(|lane| choices.takes_over != Some(false) && lane.kind == "vertex" && !choices.off.contains(&lane.id))
         .filter(|lane| {
             if !lane.reach.inline_key.is_empty() {
                 true
@@ -207,7 +214,7 @@ pub(crate) fn first_model_needing_google_signin(
         .filter_map(|lane| to_router_lane(lane, true))
         .collect();
 
-    let needs_signin = |lane: &ConfiguredLane| -> Option<String> {
+    let needs_signin = |lane: &ConfiguredLane, allow_key: bool| -> Option<String> {
         if lane.kind != "vertex" || lane.key_spec.is_some() || !lane.reach.inline_key.is_empty() {
             return None;
         }
@@ -227,13 +234,17 @@ pub(crate) fn first_model_needing_google_signin(
             model,
             &lane.reach.thinking_level,
         );
-        if eva_turns::google_key::has_stand_in(&failed, ModelPurpose::Reasoning, &key_candidates, &excluded) {
+        if allow_key && eva_turns::google_key::has_stand_in(&failed, ModelPurpose::Reasoning, &key_candidates, &excluded) {
             return None;
         }
         Some(eva_turns::google_key::readable_model_name(model))
     };
 
-    // 1. Chat & Work default (respecting `models.order` and `harness_defaults`).
+    let preset = eva_helpers::presets::selected(data_dir, None).ok().flatten();
+    let pinned = preset.as_ref().and_then(|p| configured_lanes.iter().find(|l| {
+        l.id == p.primary && !choices.off.contains(&l.id) && crate::harness_cmd::usable(l)
+    }));
+    // 1. Chat & Work default (respecting `models.order` and `harness.defaults`).
     if !choices.api_default_pinned {
         let mut ordered: Vec<&ConfiguredLane> = Vec::with_capacity(configured_lanes.len());
         for id in &choices.order {
@@ -252,14 +263,18 @@ pub(crate) fn first_model_needing_google_signin(
                 .copied()
                 .chain(saved_google.iter())
                 .find(|l| l.id == id),
-            None => ordered.iter().copied().find(|l| l.kind != "cli"),
+            None if preset.is_some() => pinned,
+            None => ordered.iter().copied().find(|l| crate::harness_cmd::usable(l)),
         };
-        if let Some(name) = daemon_first.and_then(needs_signin) {
+        if let Some(name) = daemon_first.and_then(|l| needs_signin(l, choices.eva_preset.is_some() || preset.is_none())) {
             return Some(name);
         }
     }
 
     // 2. `eva` / `eva run` default (`settings.toml`, or first usable lane in `eva.toml` / saved).
+    if preset.is_some() {
+        return pinned.and_then(|l| needs_signin(l, false));
+    }
     if let Some(set) = settings {
         if set.provider.source != ValueSource::Default && set.provider.value == Provider::Vertex {
             let model = set
@@ -284,7 +299,7 @@ pub(crate) fn first_model_needing_google_signin(
         .iter()
         .find(|l| crate::harness_cmd::usable(l))
         .or_else(|| saved_google.iter().find(|l| crate::harness_cmd::usable(l)));
-    first_cli.and_then(needs_signin)
+    first_cli.and_then(|l| needs_signin(l, true))
 }
 
 #[cfg(test)]
@@ -333,6 +348,31 @@ mod tests {
                 ..LaneReach::default()
             },
         }
+    }
+
+    #[test]
+    fn a_key_cannot_bypass_the_owners_takeover_switch_or_worker_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let db = Connection::open(data.join("eva.db")).unwrap();
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO settings VALUES ('model_router.default_provider', 'demo');
+            INSERT INTO settings VALUES ('models.order', '{\"takes_over\":false}');").unwrap();
+        assert!(read_db_choices(data).api_default_pinned);
+        db.execute("INSERT INTO settings VALUES ('harness.defaults', ?1)", [r#"{"local":{"eva":{"default_preset":"default"}}}"#]).unwrap();
+        assert!(!read_db_choices(data).api_default_pinned);
+        let mut lane = vertex_lane("key", "", "gemini-4-carbon", Some(LaneKeySource::InlinePresent));
+        lane.reach.inline_key = "made-up-key".into();
+        let pick = |lane: &ConfiguredLane| find_key_stand_in_with_home(
+            data, Some("adc"), "demo", "gemini-4-carbon", "high", std::slice::from_ref(lane), data,
+        );
+        assert!(pick(&lane).is_none());
+        db.execute("UPDATE settings SET value='{}' WHERE key='models.order'", []).unwrap();
+        assert_eq!(pick(&lane).unwrap().id, "key");
+        lane.reach.policy = Some(crate::lanes_cmd::LanePolicy {
+            purposes: vec![ModelPurpose::Compaction], ..Default::default()
+        });
+        assert!(pick(&lane).is_none());
     }
 
     #[test]

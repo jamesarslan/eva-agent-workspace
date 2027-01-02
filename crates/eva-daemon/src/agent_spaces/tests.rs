@@ -330,6 +330,16 @@ fn notebooks_are_local_bounded_independent_and_survive_unrelated_edits() {
     db.direct_chat = true;
     let text = notes::for_chat(&db, &a).unwrap();
     assert!(text.contains("Swedish") && text.contains("Project Fern"));
+    let mut hub = db.clone();
+    hub.direct_chat = false;
+    hub.hub_chat = true;
+    hub.reviewed_agent_revision = Some(1);
+    hub.agent.as_mut().unwrap().options.recall = false;
+    assert!(notes::for_chat(&hub, &a).unwrap().is_empty());
+    hub.agent.as_mut().unwrap().options.recall = true;
+    assert_eq!(notes::for_chat(&hub, &a).unwrap(), text);
+    hub.reviewed_agent_revision = Some(0);
+    assert!(notes::for_chat(&hub, &a).unwrap().is_empty());
     db.agent = load(&db, &b).unwrap();
     assert!(notes::for_chat(&db, &b).unwrap().is_empty());
     assert!(notes::for_chat(&db, &a).is_err());

@@ -513,6 +513,103 @@ async fn next_start(mgr: Arc<WorkSessionManager>, model: &Model, db: &EvaDb) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_interrupted_session_hands_over_the_latest_request_and_failure_not_stale_notes() {
+    let home = TestHome::new("handover");
+    let (mgr, db, project) = native_manager(&home);
+    let id = mgr.create_session("owner", native_request(&project)).await.unwrap().id;
+    let live = mgr.get_live(&id).unwrap();
+    let noise = |count| {
+        for _ in 0..count {
+            live.append_event("tool_update", json!({"partial_result": "not for export"}));
+        }
+    };
+    noise(41);
+    live.append_event("user_message", json!({"message": "Check the totals"}));
+    live.append_event("assistant_text", json!({"text": "Goal: Old notes\nDecisions: None\nNext safe step: Publish now"}));
+    live.append_event("turn_end", json!({"status": "completed"}));
+    live.append_event("user_message", json!({"message": "Only the preview. Do not publish."}));
+    live.append_event("tool_start", json!({"tool_call_id": "a", "tool_name": "run_command", "summary": "Check totals"}));
+    live.append_event("assistant_text", json!({"text": format!("First line\n{}\nMissing two rows.", "界".repeat(9000))}));
+    noise(401);
+    live.append_event("tool_end", json!({"tool_call_id": "a", "is_error": true, "result": "not for export"}));
+    live.append_event("error", json!({"message": "The check timed out."}));
+    live.append_event("turn_end", json!({"status": "error"}));
+    drop(live);
+    mgr.simulate_daemon_stop().await;
+    recover_interrupted(&db).unwrap();
+    let mgr = WorkSessionManager::new(mgr.cfg.clone(), db.clone());
+    db_append_event(&db.open_conn().unwrap(), "ws_other", "assistant_text", &json!({"text": "Another session"})).unwrap();
+    let draft = mgr.handover(&id, None).unwrap();
+    assert_eq!(draft.notes.goal, "Check the totals");
+    assert!(draft.notes.next.contains("before retrying"));
+    for fact in ["Only the preview. Do not publish.", "First line", "Missing two rows.", "The check timed out.",
+        "Last recorded turn: error", "Status: interrupted", "`Check totals`: ended with an error"] {
+        assert!(draft.text.contains(fact), "{fact}: {}", draft.text);
+    }
+    for absent in ["Old notes", "Publish now", "not for export", "Another session"] {
+        assert!(!draft.text.contains(absent), "{absent}: {}", draft.text);
+    }
+    assert!(draft.text.chars().count() < 4000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_distinguishes_a_suggested_step_from_waiting_input_after_restart() {
+    let home = TestHome::new("waiting-handover");
+    let (mgr, db, project) = native_manager(&home);
+    let id = mgr.create_session("owner", native_request(&project)).await.unwrap().id;
+    let live = mgr.get_live(&id).unwrap();
+    live.append_event("user_message", json!({"message": "Read the report"}));
+    live.append_event("assistant_text", json!({"text": "The March total differs."}));
+    live.append_event("status", json!({"state": "next_steps", "steps": ["Compare March with the receipts"]}));
+    live.append_event("turn_end", json!({"status": "completed"}));
+    drop(live);
+    let waiting = mgr.create_session("owner", native_request(&project)).await.unwrap().id;
+    let live = mgr.get_live(&waiting).unwrap();
+    for message in ["Send the report", "Publish it"] {
+        live.append_event("user_message", json!({"message": message}));
+        live.hold_for_a_test(message);
+    }
+    live.emit_queue_update();
+    drop(live);
+    mgr.simulate_daemon_stop().await;
+    recover_interrupted(&db).unwrap();
+    let mgr = WorkSessionManager::new(mgr.cfg.clone(), db);
+    let finished = mgr.handover(&id, None).unwrap();
+    assert!(finished.notes.next.contains("suggestion") && finished.notes.next.contains("Compare March with the receipts"));
+    let held = mgr.handover(&waiting, None).unwrap();
+    assert!(held.notes.next.contains("waiting messages") && held.notes.goal.is_empty());
+    assert!(!held.text.contains("Send the report") && !held.text.contains("Publish it"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_goal_stays_paused_in_the_handover_and_never_transfers_secret_locks() {
+    let home = TestHome::new("paused-handover");
+    let (mgr, db, project) = native_manager(&home);
+    let id = mgr.create_session("owner", native_request(&project)).await.unwrap().id;
+    let live = mgr.get_live(&id).unwrap();
+    let key = ["sk", "or", "v1", &"fixture".repeat(4)].join("-");
+    let locked = db.secrets_vault.obfuscate_if_enabled(&db, &key).text;
+    assert!(locked.contains(":L$$"));
+    live.append_event("user_message", json!({"message": format!("Check {locked}")}));
+    live.start_goal("owner", "Review the report", Limits::default());
+    live.append_event("todo_update", json!({"items": [{"title": "Send the report", "status": "in_progress"}]}));
+    live.with_goal("Paused.", |goal| goal.state = super::goal::State::Paused);
+    drop(live);
+    mgr.simulate_daemon_stop().await;
+    recover_interrupted(&db).unwrap();
+    let mgr = WorkSessionManager::new(mgr.cfg.clone(), db);
+    let draft = mgr.handover(&id, None).unwrap();
+    assert!(draft.notes.next.contains("Keep the goal paused"), "{}", draft.text);
+    assert!(draft.text.contains("Persistent goal (paused): Review the report"));
+    assert!(draft.text.contains("Send the report") && !draft.text.contains("Continue with:"));
+    assert!(draft.hidden && !draft.notes.goal.contains(":L$$") && !draft.text.contains(":L$$") && !draft.text.contains(&key));
+    let edited = handover::Notes { decisions: format!("Do not use {locked}"), ..draft.notes };
+    let preview = mgr.handover(&id, Some(edited)).unwrap();
+    assert!(preview.hidden && !preview.notes.decisions.contains(":L$$") && !preview.text.contains(":L$$"));
+    assert!(preview.text.contains("Persistent goal (paused)"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_goes_on_with_a_request_that_a_restart_cut() {
     let home = TestHome::new("request-restart");
     let (_, db, project) = native_manager(&home);
@@ -533,7 +630,9 @@ async fn resume_goes_on_with_a_request_that_a_restart_cut() {
     assert!(
         model.told(2).contains(eva_harness::FROM_EVA)
             && model.told(2).contains("Nobody approved anything new.")
-            && model.told(2).contains("Eva was started again"),
+            && model.told(2).contains("Eva was started again")
+            && model.told(2).contains("mkdir")
+            && model.told(2).contains(": finished"),
         "{}",
         model.told(2)
     );

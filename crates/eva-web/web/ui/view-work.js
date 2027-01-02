@@ -5,7 +5,7 @@ import { keptImages, ompSession, planCard, workSkillPicker } from "./work-omp.js
 import { draftHere, keepMessage, keptMessage, onResume, openDraft, restoreScroll, takeDraft } from "./drafts.js";
 import { handoff, relayCard } from "./watch-sources.js";
 import { boxIsOpen } from "./message-box.js";
-import { chatModes, lastChosenMode, rememberMode, toWorkTrust } from "./box-mode.js";
+import { chatModes, fullTrust, toWorkTrust } from "./box-mode.js";
 import { filesWent, goodFiles, sendWithSession, sentFiles, workFiles } from "./chat-attachments.js";
 import { takeFiles } from "./file-drop.js";
 import { fileLinks } from "./work-links.js";
@@ -266,9 +266,10 @@ function harnessLabel(raw) {
 // for older servers and for the moment before presets have loaded.
 function trustLabel(raw) {
   const key = String(raw || "").trim().toLowerCase();
+  if (key === "read_only") return "Read only";
   const id = key === "auto" || key === "smart" ? "experienced_engineer"
-    : key === "bypass" || key === "bypass_all" || key === "full_auto" ? "turbo"
-    : key === "strict" || key === "ask" || key === "edits" || key === "experienced_engineer" || key === "turbo" ? key
+    : fullTrust(key) ? "turbo"
+    : key === "strict" || key === "ask" || key === "edits" || key === "experienced_engineer" ? key
     : defaultTrust("", "eva") || "ask";
   if (id === "turbo") return ALLOW_ALL_LABEL;
   const list = state.presets && Array.isArray(state.presets.trust_modes) ? state.presets.trust_modes : [];
@@ -282,7 +283,7 @@ function trustLabel(raw) {
 // server names their access separately (`agent_access`).
 function accessLabel(harness, raw) {
   const own = state.presets?.agent_access?.[harness];
-  if (!Array.isArray(own)) return trustLabel(raw);
+  if (!Array.isArray(own) || harness === "eva") return trustLabel(raw);
   const key = String(raw || "").trim().toLowerCase();
   const id = key === "accept_edits" ? "edits" : key;
   return (own.find((m) => m.id === id) || own[own.length - 1])?.label || trustLabel(raw);
@@ -383,21 +384,17 @@ function workPresetLabel(session) {
   return listed ? shortLabel(listed) : (preset.startsWith("lane:") ? session.current_model || "Saved model" : preset);
 }
 
-// The trust mode a profile actually runs with: its saved choice, else the remembered or usual mode.
 function effectiveTrust(profile) {
-  if (!profile) return "";
-  const saved = String(profile.trust_mode || "").trim().toLowerCase();
-  if (saved === "turbo") return "turbo";
-  return defaultTrust(saved, profile.harness);
+  return profile ? defaultTrust(profile.trust_mode, profile.harness) : "";
 }
 
-function profileSummary(profile) {
+function profileSummary(profile, trust) {
   if (!profile || typeof profile !== "object") return "";
   const parts = [harnessLabel(profile.harness)];
   if (profile.preset) parts.push(workPresetLabel(profile));
   if (profile.model_connection) parts.push(workConnectionInfo(state.presets, profile.harness, profile.model_connection).label);
   if (profile.agent_model) parts.push(modelAndLevel(profile.agent_model));
-  const mode = profile.trust_mode || ("trust_mode" in profile || profile.native_tools ? effectiveTrust(profile) : "");
+  const mode = "trust_mode" in profile || profile.native_tools ? trust : "";
   if (mode) parts.push(profile.native_tools ? "Project tools · " + trustLabel(mode) : accessLabel(profile.harness, mode));
   return parts.join(" · ");
 }
@@ -419,14 +416,14 @@ function trustModes(harness = "") {
   const safe = level === "safe";
   if (list && list.length) {
     return list
-      .filter((m) => m && m.id)
+      .filter((m) => m && m.id && !fullTrust(m.id))
       .map((m) => {
         const id = String(m.id);
         return {
           id,
           label: m.label || trustLabel(id),
           description: m.description || "",
-          allowed: m.allowed !== false && (id === "strict" || !safe),
+          allowed: m.allowed !== false && (id === "strict" || id === "read_only" || !safe),
           reason: m.reason || "",
           isDefault: Boolean(m.default),
         };
@@ -449,11 +446,9 @@ function defaultTrust(profileTrust, harness = "") {
   const allowed = (id) => modes.some((m) => m.id === id && m.allowed);
   const saved = String(profileTrust || "").toLowerCase();
   if (saved && allowed(saved)) return saved;
-  // This agent cannot ask first. Keep to reading for someone who wanted to be asked. When it
-  // cannot be held to reading either, the person has to choose.
-  if (["strict", "ask", "edits"].includes(saved) && !modes.some((m) => m.id === saved)) return allowed("strict") ? "strict" : "";
-  const remembered = harness === "eva" ? toWorkTrust(lastChosenMode()) : "";
-  if (remembered && allowed(remembered)) return remembered;
+  if (saved === "read_only") return "";
+  // Never replace a restriction the agent cannot honor with a more permissive default.
+  if (saved) return allowed("strict") ? "strict" : "";
   const marked = modes.find((m) => m.isDefault && m.allowed);
   if (marked) return marked.id;
   if (allowed("experienced_engineer")) return "experienced_engineer";
@@ -755,28 +750,44 @@ let preparedLaunch = null;
 
 // Chat may select a shared account, a managed API account, or an agent's
 // own sign-in. Never use a matching display name or another agent's default.
-export function routeFromChat(agent, profile, accountReport, mode = "") {
+export function routeFromChat(agent, profile, accountReport, mode = "", selector = "") {
   const harness = agent === "harness" ? "eva" : agent;
   if ((harness !== "eva" && !usesSignIns(harness) && !isAcp(harness)) || typeof profile !== "string") return null;
   let preset = harness === "eva" ? NATIVE_CHAT_DEFAULT : "default";
   let model_connection = profile;
-  if (profile && isSignIn(profile)) {
+  const native = {};
+  if (harness === "eva" && !profile && selector.startsWith("lane:")) {
+    // Match a complete selector, including any effort suffix. Never turn
+    // an explicit Native lane into the default model or a shared provider.
+    const lanes = (accountReport?.catalog || []).filter(row => row?.kind === "lane" &&
+      (row.selector === selector || row.thinking_levels?.some(level => row.selector + ":" + level === selector)));
+    const lane = lanes[0];
+    if (lanes.length !== 1 || !lane.ready || lane.can_use_in_work === false) return null;
+    preset = lane.selector;
+    native.lane = { preset, model: lane.model };
+    if (preset !== selector) native.agent_model = "thinking:" + selector.slice(preset.length + 1);
+  } else if (profile && isSignIn(profile)) {
     if (!signIns(accountReport).some(row => row.id === profile && row.agent === harness)) return null;
   } else if (profile) {
     const accounts = accountReport?.model_connections;
     if (!Array.isArray(accounts) || accounts.filter(row => row?.id === profile).length !== 1) return null;
     if (harness === "eva") {
-      if (!directChatAccounts(accountReport, "harness").some(row => row.id === profile)) return null;
+      const account = directChatAccounts(accountReport, "harness").find(row => row.id === profile);
+      if (!account) return null;
+      if (selector) {
+        if (!account.thinking_levels?.some(level => selector === "thinking:" + level)) return null;
+        native.agent_model = selector;
+      }
       const lane = profile.replace(/^shared:/, "");
       if (!/^[a-zA-Z0-9._-]+$/.test(lane) || nativeChatAccount(lane) !== profile) return null;
       preset = "lane:" + lane;
       model_connection = "";
     } else if (harness !== "omp" && harness !== "freehand") return null;
   }
-  const trust_mode = toWorkTrust(mode) || "strict";
+  const trust_mode = harness === "eva" && mode === "read_only" ? mode : toWorkTrust(mode) || "strict";
   return {
     harness, model_connection, chatSource: harnessLabel(harness),
-    sourceProfile: { harness, preset, model_connection, trust_mode },
+    sourceProfile: { harness, preset, model_connection, trust_mode, ...native },
   };
 }
 
@@ -784,10 +795,15 @@ function nativeChatAccount(lane) {
   return /^mc_[a-f0-9]{32}$/i.test(lane) ? lane : "shared:" + lane;
 }
 
-function nativeChatPresetAvailable(report, preset) {
+function nativeChatPresetAvailable(report, preset, reviewed) {
   if (!Array.isArray(report?.presets)) return false;
   const choices = report.presets.filter(row => row?.harness === "eva" && row.name === preset);
   if (choices.length !== 1 || choices[0].ready !== true) return false;
+  if (reviewed?.preset === preset && reviewed.agent_model &&
+      !choices[0].thinking_levels?.some(level => reviewed.agent_model === "thinking:" + level)) return false;
+  if (reviewed?.lane?.preset === preset) {
+    return choices[0].source === "eva_lane" && choices[0].id === "eva:" + preset && choices[0].model === reviewed.lane.model;
+  }
   if (preset === NATIVE_CHAT_DEFAULT) return choices[0].id === "eva:" + preset && choices[0].source === "builtin";
   // A removed provider can expose a previously shadowed local lane of the
   // same name. Require both the original account and a provider-backed preset.
@@ -1227,23 +1243,26 @@ function buildProjectRow(project, sessions, filterId) {
   metaBits.push(sandboxBadge(Boolean(project.sandbox_enabled)));
 
   const profile = quickProfile(project);
-  const lastProfile = profileSummary(profile);
+  const trust = effectiveTrust(profile);
+  const lastProfile = profileSummary(profile, trust);
   const needsModel = needsNativeModel(profile?.harness, profile?.preset);
   const needsAgent = missingAgent(profile?.harness, profile?.model_connection);
   const unavailable = state.presets && missingWorkPreset(profile?.harness, profile?.preset, profile?.model_connection);
-  const choose = needsAgent ? "Choose agent" : needsModel || unavailable ? "Choose model" : "";
+  const choose = needsAgent ? "Choose agent" : needsModel || unavailable ? "Choose model"
+    : fullTrust(profile?.trust_mode) || (profile && !trust) ? "Choose access"
+    : state.presets?.session_only_launch !== true ? "Options…" : "";
   // Options always opens the editor. Start now explicitly reuses the saved choices.
   let access = "";
   if (needsAgent) {
     metaBits.push(el("span", { text: harnessLabel(profile.harness) + " is not installed." }));
   } else if (profile?.harness === "eva") {
     access = needsModel ? "Choose a model to start." :
-      profile.native_tools ? "Project tools · " + trustLabel(effectiveTrust(profile)) :
+      profile.native_tools ? "Project tools · " + (trust ? trustLabel(trust) : "Choose access") :
       usesNativePreset(profile.preset) || (state.presets?.native_work_tools && String(profile.preset || "").startsWith("lane:")) ? "Messages only" :
       String(profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
     metaBits.push(el("span", { text: "Eva Native · " + access }));
   } else if (profile?.model_connection) {
-    const info = workConnectionInfo(state.presets, profile.harness, profile.model_connection, profile.trust_mode);
+    const info = workConnectionInfo(state.presets, profile.harness, profile.model_connection, trust);
     access = info.tools;
     metaBits.push(el("span", {
       class: "work-project-account", title: access,
@@ -1938,7 +1957,7 @@ function quickProfile(project) {
   const tools = profile?.harness === "eva" && !profile.model_connection && state.presets.native_work_tools === true &&
     !project.sandbox_enabled && (String(profile.preset || "").startsWith("lane:") ||
       (profile.preset === NATIVE_CHAT_DEFAULT && state.presets.native_default_tools === true));
-  return tools ? { ...profile, native_tools: true, trust_mode: effectiveTrust({ ...profile, native_tools: true, trust_mode: "" }) } : profile;
+  return tools ? { ...profile, native_tools: true, trust_mode: defaultTrust("", "eva") } : profile;
 }
 
 async function handleQuickStart(project) {
@@ -1948,12 +1967,13 @@ async function handleQuickStart(project) {
   state.hubBanner = null;
   renderHubIntoSlots();
   try {
-    const payload = { project_id: project.id };
+    const payload = { project_id: project.id, session_only: true };
     const profile = quickProfile(project) || workDefault(state.presets);
     const nativeReview = reviewedNativePreset(profile.harness, profile.preset);
+    const trust = effectiveTrust(profile);
     if ((profile.native_tools && (!state.presets?.native_work_tools || project.sandbox_enabled ||
         (profile.preset === NATIVE_CHAT_DEFAULT && !state.presets.native_default_tools))) ||
-        !defaultTrust(profile.trust_mode, profile.harness) ||
+        !trust || fullTrust(profile.trust_mode) || state.presets?.session_only_launch !== true ||
         needsNativeModel(profile.harness, profile.preset) || missingAgent(profile.harness, profile.model_connection) ||
         missingWorkPreset(profile.harness, profile.preset, profile.model_connection)) {
       state.startingProjectId = "";
@@ -1961,10 +1981,9 @@ async function handleQuickStart(project) {
       openLauncherDialog(project.id);
       return;
     }
+    if (profile.trust_mode) payload.trust_mode = trust;
     if (profile.native_tools) {
       payload.native_tools = true;
-      const chosen = profile.trust_mode || (toWorkTrust(lastChosenMode()) ? effectiveTrust(profile) : "");
-      if (chosen) payload.trust_mode = chosen;
       payload.harness = "eva";
       payload.preset = profile.preset;
     }
@@ -2198,32 +2217,45 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let explicitDefault = false;
   let refreshing = true;
   let launchCheckFailed = false;
-  let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
+  // A new Work session can reuse the previous account, not its live grants.
+  const accessProfile = (!options && choice?.fromSession) || (saved?.projectId && saved.projectId !== initProj?.id)
+    ? initProj?.last_profile : initProf;
+  let savedTrust = String(accessProfile?.trust_mode || "").toLowerCase();
+  if (accessProfile?.harness && accessProfile.harness !== selectedHarness && savedTrust !== "read_only") savedTrust = "strict";
   let selectedTrust = "";
   function initialTrust() {
-    if (!choice?.fromChat) return defaultTrust(selectedTrust || savedTrust, selectedHarness);
+    if (!choice?.fromChat) return defaultTrust(savedTrust, selectedHarness);
     const modes = trustModes(selectedHarness);
     const allowed = id => modes.some(m => m.id === id && m.allowed);
-    if (options?.trust_mode && allowed(options.trust_mode)) return options.trust_mode;
     if (savedTrust && allowed(savedTrust)) return savedTrust;
+    // A previous server or a different agent may not support Read only.
+    // Ask the user to choose instead of silently granting more access.
+    if (savedTrust === "read_only") return "";
     return allowed("strict") ? "strict" : "";
   }
   selectedTrust = initialTrust();
   let trustTouched = false;
   let canUseOnce = false;
-  // Keeping a project profile is independent of permission levels. A handoff
-  // from Chat starts as a one-off unless the user chooses to keep it.
   let canKeepProfile = false;
-  let nativeTools = initProf?.harness === "eva" ? initProf.native_tools !== false : true;
-  let rememberLaunch = options?.rememberLaunch ?? !choice?.fromChat;
+  let nativeTools = accessProfile?.harness === "eva" ? accessProfile.native_tools !== false : !choice?.fromSession;
+  // Saving is a choice for this launch, never part of a restored draft.
+  let rememberScope = "";
+  const rememberHint = el("span", { class: "work-check-desc", id: "work-remember-hint" });
   const rememberInput = el("input", {
     type: "checkbox", id: "work-launch-remember",
-    on: { change: event => { rememberLaunch = event.target.checked; } },
+    attrs: { autocomplete: "off", "aria-labelledby": "work-remember-title", "aria-describedby": rememberHint.id },
+    on: { change: () => {
+      rememberScope = rememberInput.checked ? launchScope(true) : "";
+      syncRemember();
+      syncLaunchLabel();
+    } },
   });
   const rememberRow = el("label", {
     class: "work-check-row work-launch-remember", htmlFor: rememberInput.id, hidden: true,
-    attrs: { title: "Keep the agent, account, preset and access for this project. Main model overrides and tool selections stay in this session." },
-  }, rememberInput, el("span", { text: "Remember these settings for Start now" }));
+  }, rememberInput, el("span", { class: "work-check-copy" },
+    el("span", { class: "work-check-title", id: "work-remember-title", text: "Save as project defaults" }), rememberHint));
+  const legacySave = el("span", { class: "hint", hidden: true,
+    text: "This version of Eva saves settings, including access, for future sessions in this project." });
   let once = null;
   let advisor = Boolean(initProf && initProf.advisor);
   const hasGit = (p) => Boolean(p?.git_branch);
@@ -2301,6 +2333,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     explicitDefault = false;
     nativeTools = profile.harness !== "eva" || profile.native_tools !== false;
     savedTrust = String(profile.trust_mode || "").toLowerCase();
+    if (profile.harness && profile.harness !== selectedHarness && savedTrust !== "read_only") savedTrust = "strict";
     advisorCheck.checked = advisor = Boolean(profile.advisor);
     worktreeCheck.checked = worktree = hasGit(p) && (profile.worktree ?? Boolean(p?.active_sessions));
     trustTouched = false;
@@ -2365,11 +2398,13 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         ? "Native project tools are unavailable in an OS sandbox."
         : nativeInput.disabled
           ? "Choose a ready, direct model to use files and commands."
+          : nativeInput.checked && selectedTrust === "read_only"
+            ? "Read only. The model can list, search and read project files. Commands, edits, web and apps are off."
           : nativeInput.checked
             ? "Keep conversation history, edit files and run commands. The model may receive project contents."
             : "Messages only. Each question goes to the model on its own.";
     }
-    accessDetails.hidden = nativeMessagesOnly() && state.presets?.native_work_tools === true;
+    accessDetails.hidden = nativeMessagesOnly() && state.presets?.native_work_tools === true && Boolean(selectedTrust) && selectedTrust !== "read_only";
     goalField.hidden = !usingNativeTools();
     modelButton.update({ persistent: usingNativeTools() ? goal.panel : null });
   }
@@ -2377,7 +2412,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   // Carry the ID through unsupported agents too, so the picker blocks launch
   // until the user picks a compatible agent or explicitly changes accounts.
   function carryChatAccount(next) {
-    if (!reviewedProfile) return;
+    if (!reviewedProfile || (selectedHarness === "eva" && reviewedProfile.lane?.preset === selectedPreset)) return;
     if (selectedHarness === "eva" && !connection && selectedPreset.startsWith("lane:") &&
         (reviewingNativePreset() || nativeChatPresetAvailable(state.presets, selectedPreset))) {
       reviewedNative = selectedPreset;
@@ -2389,6 +2424,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         connection = "";
       }
     }
+  }
+  function switchHarness(next) {
+    if (selectedHarness === next) return;
+    everything.reset();
+    if (once) {
+      selectedTrust = once.previous;
+      once = null;
+    }
+    // Smart and a program’s own settings can have the same ID but different powers.
+    const own = agent => ["codex", "claude", "freehand"].includes(agent);
+    if ((own(selectedHarness) || own(next)) && ["experienced_engineer", "edits"].includes(selectedTrust || savedTrust)) {
+      selectedTrust = savedTrust = "strict";
+    }
+    selectedHarness = next;
   }
   harnessGroup.setAttribute("aria-describedby", harnessHint.id);
   const harnessBtns = HARNESS_CHOICES.map((h) => {
@@ -2407,7 +2456,6 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             checkCliAgent();
             return;
           }
-          everything.reset();
           const profile = findProject()?.last_profile;
           // A project's shared default belongs to its agent. Keep explicit
           // choices, account handoffs and unavailable pins visible for review.
@@ -2415,7 +2463,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           const savedPin = profile?.harness === selectedHarness && profile.model_connection === connection;
           const inherited = connection === inheritedConnection && !current?.blocked && (!savedPin || current?.row?.shared === true);
           carryChatAccount(h.id);
-          selectedHarness = h.id;
+          switchHarness(h.id);
           const preferred = defaults(selectedHarness);
           const saved = profile?.harness === selectedHarness;
           if (!choice && !explicitDefault && (!connection || inherited)) {
@@ -2429,6 +2477,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             : saved ? String(profile.preset || "") : connection ? "default" : preferred.preset);
           const usual = saved ? profile : preferred;
           if (!choice && (usual.model_connection || "") === connection && usual.preset === selectedPreset) loadAgentModel(usual.agent_model);
+          if (selectedHarness === "eva" && reviewedProfile?.preset === selectedPreset) loadAgentModel(reviewedProfile.agent_model);
           buildTrustOptions();
           syncHarnessButtons();
           syncPresets();
@@ -2685,10 +2734,35 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const onceBox = el("div", { class: "work-once", hidden: true },
     el("div", {}, onceTitle, onceHint), onceButton);
-  const launchScope = () => JSON.stringify([selectedProjectId, selectedHarness, effectiveWorkPreset(), sessionPrimary(), connection, worktree, advisor]);
+  const launchScope = (withAccess = false) => JSON.stringify([selectedProjectId, selectedHarness, effectiveWorkPreset(),
+    sessionPrimary(), connection, worktree, advisor, usingNativeTools(), withAccess && selectedTrust]);
+  let everythingScope = "";
+  const savesProfile = () => !once && !everything.chosen() && (!canKeepProfile || (rememberInput.checked && Boolean(rememberScope)));
+
+  function syncRemember() {
+    const temporary = once || everything.chosen();
+    if (rememberInput.checked && (temporary || rememberScope !== launchScope(true))) {
+      rememberInput.checked = false;
+      rememberScope = "";
+    }
+    rememberRow.hidden = !canKeepProfile || !findProject();
+    rememberInput.disabled = Boolean(temporary) || refreshing;
+    rememberHint.textContent = temporary ? "This access is for this session only. Project settings stay unchanged."
+      : rememberInput.checked ? "Start now will reuse these settings, including access. OMP model overrides and tool selections stay in this session."
+      : "This session only. Select to reuse the agent, account, preset and access with Start now.";
+    legacySave.hidden = refreshing || canKeepProfile || Boolean(once) || !findProject();
+  }
 
   function syncSessionAccess() {
-    everything.sync((usingNativeTools() || selectedHarness === "omp") && Boolean(findProject()), usingNativeTools());
+    if (everything.chosen() && everythingScope && everythingScope !== launchScope()) {
+      everything.reset();
+      paintTrust();
+      syncProjectWarnings();
+    }
+    const native = usingNativeTools();
+    everything.sync(canKeepProfile && Boolean(selectedTrust) && selectedTrust !== "read_only" &&
+      (native || selectedHarness === "omp") && Boolean(findProject()), native);
+    everythingScope = everything.chosen() ? launchScope() : "";
     const show = canUseOnce && selectedHarness === "omp" && Boolean(findProject()) &&
       Array.isArray(state.presets?.trust_modes);
     const allowed = show && ["balanced", "turbo"].includes(currentWorkLevel()) &&
@@ -2700,10 +2774,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       paintTrust();
       syncProjectWarnings();
     }
-    rememberRow.hidden = !canKeepProfile || !findProject();
-    rememberInput.checked = !once && rememberLaunch;
-    rememberInput.disabled = Boolean(once) || refreshing;
-    onceBox.hidden = !show;
+    syncRemember();
+    onceBox.hidden = !show || everything.chosen();
     if (!show) return;
     onceBox.classList.toggle("is-selected", Boolean(once));
     const active = !once && selectedTrust === "experienced_engineer";
@@ -2763,7 +2835,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
 
   function presetUnavailable() {
     return missingWorkPreset(selectedHarness, selectedPreset, connection) ||
-      (reviewingNativePreset() && (!connectionReport || !nativeChatPresetAvailable(state.presets, selectedPreset)));
+      (reviewingNativePreset() && (!connectionReport || !nativeChatPresetAvailable(state.presets, selectedPreset, reviewedProfile)));
   }
 
   function conflict() {
@@ -2783,7 +2855,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         harness: selectedHarness, fixedProgram, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), cliModel, model_connection: connection,
         agent_model: selectedHarness === "eva" && !connection ? joinCliModel("", selectedThinking) : "",
         trust_mode: once?.previous ?? selectedTrust,
-        advisor, worktree, rememberLaunch, reviewedNative, native_tools: nativeTools,
+        advisor, worktree, reviewedNative, native_tools: nativeTools,
       },
       plugins: pluginPicker.draft(),
       skills: skillPicker.draft(),
@@ -2907,7 +2979,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   // plugin checks before a click or Enter can submit an older selection.
   function syncSubmit() {
     submitBtn.disabled = submitting || voiceListens("work-launch-voice") || refreshing || everything.pending() || files.reading() || launchCheckFailed || !folderRow.box.hidden || !state.presets || launchBlocked ||
-      !selectedTrust || primaryUnavailable() || presetUnavailable() ||
+      !selectedTrust || (selectedTrust === "read_only" && !usingNativeTools()) || primaryUnavailable() || presetUnavailable() ||
       needsNativeModel(selectedHarness, selectedPreset) || Boolean(conflict()) || Boolean(pluginPicker.waiting()) ||
       skillPicker.waiting();
     syncLaunchLabel();
@@ -2956,8 +3028,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       if (report) connectionReport = state.presets = report;
     }
     if (fixedProgram && work.harness !== selectedHarness) return;
-    if (work.harness !== selectedHarness) everything.reset();
-    selectedHarness = work.harness;
+    switchHarness(work.harness);
     connection = work.model_connection;
     inheritedConnection = null;
     explicitDefault = !connection;
@@ -3261,7 +3332,6 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             everything.reset();
             selectedTrust = savedTrust = m.id;
             trustTouched = true;
-            if (selectedHarness === "eva") rememberMode(m.id);
             syncTrust();
             syncProjectWarnings();
           },
@@ -3296,12 +3366,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
 
   // Nobody chose a mode for this project, so Eva uses the usual mode.
-  const usesUsualTrust = () => {
-    if (!["eva", "omp"].includes(selectedHarness) || once || savedTrust || choice?.fromChat ||
-        selectedTrust !== "experienced_engineer") return false;
-    const remembered = selectedHarness === "eva" ? toWorkTrust(lastChosenMode()) : "";
-    return !(remembered && trustModes(selectedHarness).some((m) => m.id === remembered && m.allowed));
-  };
+  const usesUsualTrust = () => ["eva", "omp"].includes(selectedHarness) && !once && !savedTrust &&
+    !choice?.fromChat && selectedTrust === "experienced_engineer";
 
   function paintTrust() {
     const modes = trustModes(selectedHarness);
@@ -3328,7 +3394,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     submitBtn.setAttribute("aria-busy", String(submitting || refreshing || files.reading()));
     submitBtn.textContent = submitting ? "Starting…" : refreshing ? "Checking setup…" : files.reading() ? "Reading files…"
       : voiceListens("work-launch-voice") ? "Finish dictation first"
-      : everything.chosen() ? "Start with everything allowed" : "Start session";
+      : everything.chosen() ? "Start with everything allowed" : savesProfile() ? "Start and save settings" : "Start session";
   }
 
   function syncProjectWarnings() {
@@ -3353,7 +3419,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     submitBtn.classList.toggle("danger", allOff);
     submitBtn.classList.toggle("primary", !allOff);
     syncLaunchLabel();
-    if (allOff) {
+    if (selectedTrust === "read_only" && !usingNativeTools()) {
+      warningsSlot.append(notice("warn", "Read only needs Native project tools. Enable them or choose another access mode."));
+    } else if (!selectedTrust && savedTrust === "read_only") {
+      warningsSlot.append(notice("warn", "Read only is unavailable here. Choose another access mode to continue."));
+    } else if (allOff) {
       warningsSlot.append(everything.warning());
     } else if (selectedTrust === "experienced_engineer" && !p.sandbox_enabled && !direct) {
       warningsSlot.append(
@@ -3510,7 +3580,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             if (persistent && !promptInput.value.trim()) throw new Error("Write the goal first.");
             if (everything.chosen()) payload.allow_everything = everything.boxes();
             const tools = pluginPicker.accounts();
-            if (canKeepProfile && !rememberLaunch && !once) payload.session_only = true;
+            if (canKeepProfile && !savesProfile()) payload.session_only = true;
             if (sessionPrimary()) payload.omp_primary = sessionPrimary();
             const agentModel = choosesCliModel() || (selectedHarness === "eva" && connection) ? joinCliModel(cliModel.model, cliModel.effort)
               : nativeLevels().includes(selectedThinking) && joinCliModel("", selectedThinking);
@@ -3543,7 +3613,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             if (reviewingNativePreset()) {
               const latest = await fetchLocalPresets().catch(() => null);
               if (state.openDialog !== dialog || !dialog.open) return;
-              if (!nativeChatPresetAvailable(latest, selectedPreset)) {
+              if (!nativeChatPresetAvailable(latest, selectedPreset, reviewedProfile)) {
                 connectionReport = latest;
                 if (latest) state.presets = latest;
                 syncPresets();
@@ -3607,7 +3677,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           promptSecrets,
           el("div", { class: "work-launch-tools" }, addFiles, files.chooser, launchMic),
         ),
-        el("div", { class: "work-launch-settings" }, optionsPanel, pluginPicker.box, skillPicker.box, rememberRow),
+        el("div", { class: "work-launch-settings" }, optionsPanel, pluginPicker.box, skillPicker.box, rememberRow, legacySave),
       ),
       el("div", { class: "work-launch-config" },
         el("div", { class: "field work-launch-agent" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup),
@@ -3893,9 +3963,8 @@ function openProjectOptionsDialog(project) {
       blastSlot.append(
         notice(
           "warn",
-          "This project's last session used " +
-            trustLabel(project.last_profile.trust_mode) +
-            " with the sandbox off, so routine commands could reach files outside the project.",
+          "With this project’s " + accessLabel(project.last_profile.harness, project.last_profile.trust_mode) +
+            " setting, routine commands could reach files outside the project.",
           { title: "Project sandbox off" },
         ),
       );
@@ -4131,15 +4200,20 @@ function mountSessionShell(host) {
     // The box grew. Someone at the end of the conversation stays there.
     if (latestBtn.hidden) scrollToBottom();
   } });
-  const box = workBox({ input: composerInput, access, omp,
-    copyDraft: state.ctx.workChat && (() => {
-      const session = state.session;
-      if (!session?.project_id || session.id !== state.sessionId || state.composerBusy) return;
-      const problem = voiceListens("work-voice") ? "Finish dictation before changing views."
-        : files.list().length ? "Remove attachments before moving this text to Chat."
-        : state.ctx.workChat(session.project_id, composerInput.value, session.id);
-      if (problem !== true) { state.composerError = problem; syncComposerButtons(); }
-    }),
+  const copyDraft = state.ctx.workChat && (() => {
+    const session = state.session;
+    if (!session?.project_id || session.id !== state.sessionId || state.composerBusy || state.resumeBusy) return;
+    const problem = voiceListens("work-voice") ? "Finish dictation before changing views."
+      : files.reading() || files.list().length || omp.reading() || omp.images().length ? "Remove attachments before moving this text to Chat."
+      : state.ctx.workChat(session.project_id, composerInput.value, session.id);
+    if (problem !== true) { state.composerError = problem; syncComposerButtons(); }
+  });
+  const chatBtn = el("button", {
+    id: "work-review-chat", class: "btn sm quiet", type: "button", text: "Chat",
+    title: "Copy the unsent text to a new chat. This conversation stays here.",
+    hidden: true, on: { click: () => copyDraft?.() },
+  });
+  const box = workBox({ input: composerInput, access, omp, copyDraft,
     files: () => ({ why: noFilesHere(), pick: noFilesHere() ? null : state.session?.harness === "omp" ? omp.addImages() : files.chooser.choose }),
     send: (mode) => handleComposerSubmit(mode || composerMode()), stop: () => handleInterruptSession(),
     voice: { draft: () => state.sessionId, late: keepSpoken, changed: () => syncComposerButtons(),
@@ -4278,7 +4352,7 @@ function mountSessionShell(host) {
         "div",
         { class: "work-session-head-top" },
         el("a", { class: "back-link", href: "#/work", text: "‹ Work" }),
-        el("div", { class: "work-session-head-actions" }, drawerBtn, interruptBtn, handoverBtn, endBtn),
+        el("div", { class: "work-session-head-actions" }, drawerBtn, interruptBtn, chatBtn, handoverBtn, endBtn),
       ),
       el("div", { class: "work-session-title-line" }, titleEl, manageSlot),
       nowEl,
@@ -4324,6 +4398,7 @@ function mountSessionShell(host) {
     interruptBtn,
     endBtn,
     handoverBtn,
+    chatBtn,
     drawerBtn,
     left: leftCard(leftSlot, state.sessionId, () => fromTerminal(state.session) || ["starting", "running", "needs_you"].includes(state.session?.status) || state.pendingApprovals.length > 0 || state.pendingQuestions.length > 0),
     panels,
@@ -5781,6 +5856,7 @@ function renderSessionHeader() {
   slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Stop turn";
   slots.endBtn.hidden = ended;
   slots.handoverBtn.hidden = !s;
+  slots.chatBtn.hidden = !s?.project_id || !state.ctx.workChat || Boolean(s.open_in_terminal);
   slots.endBtn.disabled = Boolean(state.headerActionBusy);
   slots.endBtn.textContent = state.headerActionBusy === "end" ? "Ending…" : "End session";
 
@@ -5843,7 +5919,7 @@ function reviewNewSession(slots) {
     fromSession: true,
     sourceProfile: {
       harness: s.harness, preset: s.preset, model_connection: s.model_connection,
-      native_tools: s.native_tools, trust_mode: s.trust_mode, advisor: s.advisor, worktree: s.worktree,
+      advisor: s.advisor, worktree: s.worktree,
     },
   });
   navigateTo("#/work?launch=review");
@@ -6317,7 +6393,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     const all = approval.covered;
     return appQuestion(approval.app, {
       id: reqId, cls: "work-approval-card", why: approval.reason, error: errText, busy, kind: allowKey,
-      everything: all && allowAllButton(access.asking, { disabled: busy }), notAll: all && whyNotAll(access.asking),
+      everything: all && allowAllButton(access.asking, { disabled: busy || access.busy() }), notAll: all && whyNotAll(access.asking),
       answer: (pick) => handleDecideApproval(reqId, { once: "allow", kind: "allow_session", reads: "allow_reads" }[pick] || pick),
     });
   }
@@ -6496,7 +6572,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     attrs: { "data-approval-action": "deny", "data-approval-id": reqId },
     on: { click: () => handleDecideApproval(reqId, "deny") },
   });
-  const everything = approval.covered && !approval.cut ? allowAllButton(access.asking, { disabled: busy }) : null;
+  const everything = approval.covered && !approval.cut ? allowAllButton(access.asking, { disabled: busy || access.busy() }) : null;
   card.append(el("div", { class: "work-approval-actions" }, allowBtn, allowSessionBtn, everything, denyBtn, !approval.cut && keysHint(canRemember)));
   const notAll = approval.covered && !approval.cut ? whyNotAll(access.asking) : null;
   if (notAll) card.append(notAll);
@@ -6882,8 +6958,8 @@ function pendingSignature() {
         (state.approvalError.get(a.request_id) || ""),
     )
     .join("|");
-  const { state: asking, busy } = access.asking;
-  return [qPart, aPart, busy, asking?.asking_off, asking?.offered, asking?.reason].join("##");
+  const { state: asking } = access.asking;
+  return [qPart, aPart, access.busy(), asking?.asking_off, asking?.offered, asking?.reason].join("##");
 }
 
 // Drawing the cards again keeps the focus on the same card or button.
@@ -6934,7 +7010,7 @@ function canSteerWorkQueue(checking = false) {
   return Boolean(session?.capabilities?.steer && composerMode() === "queue" &&
     (session.harness === "omp" || nativeGuidance(session)) &&
     !session.open_in_terminal && (checking || !sessionConnection().blocked) && !state.composerBusy &&
-    !state.resumeBusy && !state.headerActionBusy && !state.sessionSlots?.switching &&
+    !access.busy() && !state.resumeBusy && !state.headerActionBusy && !state.sessionSlots?.switching &&
     !state.pendingApprovals.length && !state.pendingQuestions.length &&
     !state.queue.some(item => item.mode === "next" && !item.held));
 }
@@ -7052,24 +7128,27 @@ function syncComposerButtons() {
 
   const connection = sessionConnection();
   const blocked = connection.blocked && !connection.checking;
-  slots.box.sync({ session: s, live, own: s ? sessionAccess(s) : "", closed: closed || state.composerBusy || state.resumeBusy });
+  slots.chatBtn.disabled = Boolean(state.composerBusy || state.resumeBusy || slots.switching);
+  slots.box.sync({ session: s, live, level: currentWorkLevel(), own: s ? sessionAccess(s) : "", closed: closed || state.composerBusy || state.resumeBusy });
   slots.box.buttons({
     busy, hasText,
     sendWord: state.composerBusy ? (resumable ? "Resuming…" : "Sending…") : busy ? "Queue" : "",
     sendTitle: busy ? "Send this when the turn ends (Enter)" : "Send (Enter)",
-    sendDisabled: blocked || closed || state.composerBusy || state.resumeBusy || slots.switching || !hasText || slots.omp.reading() || slots.files.reading() || (busy && !canQueue),
+    sendDisabled: access.busy() || blocked || closed || state.composerBusy || state.resumeBusy || slots.switching || !hasText || slots.omp.reading() || slots.files.reading() || (busy && !canQueue),
     steerWord: freehand ? "Interrupt & send" : "Steer",
     steerTitle: freehand ? "Cancel the current turn and send this next (Alt+Enter)"
       : !nativeGuidance(s) ? "Change direction during this turn (Alt+Enter)"
         : slots.files.ready() ? "Queue the message with its files for the next turn (Alt+Enter)"
           : "Guide the next step without stopping this one (Alt+Enter)",
     steerOff: s && !canSteer ? harnessLabel(s.harness) + " cannot change course in the middle of a turn." : "",
-    steerDisabled: blocked || closed || state.composerBusy || !canSteer || !hasText,
+    steerDisabled: access.busy() || blocked || closed || state.composerBusy || !canSteer || !hasText,
     canStop: canInterrupt, stopping: state.headerActionBusy === "interrupt",
   });
 
   if (closed) {
     slots.composerHint.textContent = "";
+  } else if (access.busy()) {
+    slots.composerHint.textContent = "Saving access…";
   } else if (connection.checking) {
     slots.composerHint.textContent = "Checking the model connection before sending…";
   } else if (blocked && isSignIn(s.model_connection)) {
@@ -7797,6 +7876,7 @@ async function loadEarlier() {
 // ---------------------------------------------------------------------------
 
 async function handleComposerSubmit(mode) {
+  if (access.busy()) return;
   if (voiceSends("work-voice", mode)) return;
   const slots = state.sessionSlots;
   if (!slots || slots.switching || state.composerBusy || state.resumeBusy || !state.session) return;
@@ -7996,7 +8076,7 @@ async function handleResumeSession(model = "") {
 async function handleSendHeld(shown, fromReceipt = false) {
   const slots = state.sessionSlots;
   const item = fromReceipt ? shown : currentQueueItem(state.queue, shown);
-  if (!slots || !state.session || state.composerBusy || !item ||
+  if (!slots || !state.session || access.busy() || state.composerBusy || !item ||
       (!item.held && !canSteerWorkQueue())) return;
   const before = state.lastSeq;
   const resuming = !isLiveSession(state.session);
