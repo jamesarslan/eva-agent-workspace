@@ -88,7 +88,12 @@ fn own_settings(harness: HarnessKind) -> Option<(&'static str, &'static str)> {
 /// The choices for one agent. `trust_mode_options` describes the agents that ask Eva.
 pub fn access_options(harness: HarnessKind, level: WorkLevel) -> Vec<TrustModeOption> {
     let Some((label, description)) = own_settings(harness) else {
-        return trust_mode_options(level);
+        let mut choices = trust_mode_options(level);
+        if harness == HarnessKind::Eva {
+            choices.insert(0, option(TrustMode::ReadOnly, level, READ_ONLY,
+                "Reads and searches project files and attachments. No edits, commands, apps or web tools."));
+        }
+        return choices;
     };
     let mut choices = Vec::new();
     match harness {
@@ -141,6 +146,9 @@ pub fn access_label(harness: HarnessKind, native_tools: bool, trust: TrustMode) 
     }
     if harness == HarnessKind::Eva && !native_tools {
         return "Messages only".to_string();
+    }
+    if trust == TrustMode::ReadOnly {
+        return READ_ONLY.to_string();
     }
     trust.mode().label().to_string()
 }

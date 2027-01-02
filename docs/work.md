@@ -10,11 +10,13 @@ For a question followed by a change, use one [project chat](web.md#the-message-b
 - **Separate Work session** (`#/work`, `eva work`) starts a coding tool that keeps running in a project folder. You talk to it, it reads and changes files and runs commands, and it asks you when it needs you. One project can have several sessions.
 - **Build** (`#/factories`) runs repeatable factory runs: a task goes through fixed steps, and checks prove the result before anything is kept.
 
-When you bring a draft from Chat, Work keeps the project fixed. Switching between Eva Native and OMP keeps the same shared account. Eva Native shows it as a model preset and OMP shows it under **Account**. If the agent cannot use it, choose a compatible agent or another account.
+Choose **Work** at the top of Chat to review your draft in a separate session. Work keeps the chosen project fixed. An explicit Native model and its effort stay selected. Eva checks the model again before starting. Switching between Eva Native and OMP keeps the same shared account. Eva Native shows it as a model preset and OMP shows it under **Account**. If the agent cannot use it, choose a compatible agent or another account.
 
 Check the model and access before starting. **Back to Chat**, Escape and the close button return to your original draft. Eva keeps what you changed in Work as an [unfinished form](web.md#unfinished-forms).
 
-Work starts the review with the mode of the chat, or **Ask for everything** when the chat has none. If your server lacks that option, choose access explicitly. Chat history, tool selections and approvals stay in Chat. Check [what each agent offers](#access-for-each-agent) before starting.
+Work starts the review with the mode of the chat, or **Ask for everything** when the chat has none. **Plan first** in Eva Native opens **Read only** with project tools, even if you previously allowed everything. If your server lacks that option, choose access explicitly. Chat history, tool selections and approvals stay in Chat. Check [what each agent offers](#access-for-each-agent) before starting.
+
+In a session, **Chat** copies the unsent text into a new chat in the same project. **Return** takes the edited text back to the original session. Remove attachments first. Moving the draft never sends it.
 
 ## Work in a folder from Chat
 
@@ -80,7 +82,7 @@ You need a [project](projects.md) first: the folder the tool works in.
   eva work start web-app --trust ask --worktree --attach
   ```
 
-  The project comes first (its name or its `p_…` id), then the first message. Options you leave out come from the project's last session. Other options: `--harness omp|freehand|claude|codex|eva`, `--trust strict|ask|edits|experienced_engineer`, `--advisor` (a second model reviews the work), `--worktree` (work in a separate Git work copy, kept in Eva's data folder) and `--attach` (follow the session in this terminal straight away).
+  The project comes first (its name or its `p_…` id), then the first message. Options you leave out come from the project's last session. Other options: `--harness omp|freehand|claude|codex|eva`, `--trust read-only|strict|ask|edits|smart|experienced_engineer|turbo`, `--advisor` (a second model reviews the work), `--worktree` (work in a separate Git work copy, kept in Eva's data folder) and `--attach` (follow the session in this terminal straight away).
 
 `eva work` on its own shows what needs you, your projects and the open sessions.
 
@@ -317,11 +319,16 @@ For requests a tool sends to Eva, the trust mode decides which Eva answers for y
 
 | Trust mode | Runs without asking | Asks you |
 |---|---|---|
+| **Read only** (`read-only`, Eva Native with project tools) | Listing, reading and searching project files and reading attachments. | Sensitive reads can still ask. Edits, commands, apps, web access and delegation are unavailable. |
 | **Ask for everything** (`strict`) | Reading and searching files in the project. | Every file change, command and helper agent. Searching the web, and reading web pages, files outside the project and files that may hold passwords or keys. |
 | **Ask for changes** (`ask`) | Reading and searching files in the project, and simple check commands such as `cargo test`, `npm test`, `pytest` and `git status` (one command, nothing chained or redirected). | File changes, helper agents, every other command and the reads that **Ask for everything** asks about. |
 | **Accept edits** (`edits`) | What **Ask for changes** lets run, and changes to files in the project. With Eva Native also [simple commands that `/undo` takes back](safety.md#work-session-policy-engine). | Every other command, helper agents and what **Ask for everything** asks about outside the project. |
 | **Smart** (`experienced_engineer`) | Normal work inside the project: reading, editing files and running commands. | Every helper agent. Changes to the project's own OMP settings in `.omp`. Steps that cannot be taken back: force-pushing, deleting with `rm -rf` outside the project folder, deploying, `kubectl delete`, `DROP TABLE`, `DROP DATABASE` and `TRUNCATE TABLE`, publishing a package, merging a pull request, sending email or messages, and sending data to another computer with `curl`. |
 | **Allow everything** (`turbo` as a saved choice) | Everything else, also outside the project. | Paying, sending and publishing in your name, deleting outside the project, and steps Eva cannot judge, until you untick [the two boxes](safety.md#allowing-everything-for-one-session). The agent can still enforce its own checks. |
+
+Use the shield to change the session's mode. Wait for the current turn to finish and clear any queued messages or pending decisions before entering or leaving **Read only**. Wait for the new mode to appear before sending the next message.
+
+**Turbo** is also a computer level. Raising the level makes broader access available. The mode you select still applies, including **Read only**.
 
 `eva work start PROJECT --yolo` is equivalent to `--trust turbo`. Add `--once` to use Turbo for
 just this session. Otherwise a successful launch saves Turbo for the project. Choose

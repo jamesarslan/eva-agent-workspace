@@ -66,7 +66,8 @@ impl TrustMode {
     /// everything" with both groups left on.
     pub(crate) fn mode(self) -> Mode {
         match self {
-            Self::Strict => Mode::Strict,
+            // Read only also removes the action tools before the turn starts.
+            Self::ReadOnly | Self::Strict => Mode::Strict,
             Self::Ask => Mode::Changes,
             Self::Edits => Mode::Edits,
             Self::ExperiencedEngineer => Mode::Smart,

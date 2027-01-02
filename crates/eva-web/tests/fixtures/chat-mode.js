@@ -54,7 +54,7 @@
     check(mode().closest(".box-row"), "not in the message box");
     await boxKit.open(ID);
     await wait(() => boxKit.row(ID, "everything"), "four modes");
-    check(boxKit.entries(ID).join() === "smart,edits,everything,more-modes", "modes: " + boxKit.entries(ID));
+    check(boxKit.entries(ID).join() === "plan,strict,ask,edits,smart,everything", "modes: " + boxKit.entries(ID));
     await boxKit.pick(ID, "ask");
     await shows("Ask for changes");
     check(chosen.at(-1).mode === "ask" && chosen.at(-1).thread_id === "th-main", "Eva does not hear the choice: " + JSON.stringify(chosen));
@@ -113,7 +113,7 @@
     await shows("Extra checks");
     await boxKit.close(ID);
     await boxKit.open(ID);
-    check(boxKit.entries(ID).join() === "ask,work,turn-off", "hosted modes: " + boxKit.entries(ID));
+    check(boxKit.entries(ID).join() === "plan,ask,work,turn-off", "hosted modes: " + boxKit.entries(ID));
     check(boxKit.row(ID, "ask")?.textContent.includes("similar reads"), "hosted checks and read choice");
     await boxKit.close(ID);
     await send("Read this page.");

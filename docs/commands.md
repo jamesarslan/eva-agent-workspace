@@ -1833,7 +1833,7 @@ eva preset import setup.json --apply                 # add reviewed choices
 eva work                                            # show the Work hub (Needs you, projects, active sessions)
 eva work connections [--json]                       # list saved accounts and host support
 eva work start [PROJECT] [--harness omp|freehand|claude|codex|eva] \
-  [--connection <ID|default>] [--preset <NAME|provider/model>] [--trust strict|ask|edits|smart|experienced_engineer|turbo] \
+  [--connection <ID|default>] [--preset <NAME|provider/model>] [--trust read-only|strict|ask|edits|smart|experienced_engineer|turbo] \
   [--once] [--project-tools] [--messages-only] [--saved-tools [--only-saved-tools]] [--advisor] [--worktree] [--attach|--wait] [PROMPT...]
 eva work start demo-repo --harness eva --connection chatgpt [--model <MODEL>] [--effort <LEVEL>]  # a ChatGPT plan
 eva work ls
@@ -1907,6 +1907,8 @@ With `--connection default` OMP keeps all its own tools, and `--advisor` and
 
 Add `--once` to try a different preset, account or access level without changing
 the project's settings for **Start now**. The session keeps its history.
+
+Use `eva work start demo-repo --harness eva --project-tools --trust read-only --once "Explain how the tests work"` to inspect a project without edits, commands, apps, web access or delegation. Sensitive reads can still ask. **Read only** requires Eva Native with project tools and applies even when this computer is at Turbo.
 
 `eva work start PROJECT --yolo` is shorthand for `--trust turbo`. This requires Turbo
 on the computer and saves Turbo for the project unless you add `--once`. Agent

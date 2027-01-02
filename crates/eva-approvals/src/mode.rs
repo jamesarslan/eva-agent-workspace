@@ -228,7 +228,7 @@ impl Mode {
             Self::Changes => "Looks and tests alone. Asks before changes and other commands.",
             Self::Edits => "Edits files in the project and tests alone. Asks before other commands.",
             Self::Smart => "Works in the project alone. Asks before risky steps and what leaves this computer.",
-            Self::Everything(_) => "Asks only about the groups you leave ticked.",
+            Self::Everything(_) => "Skips routine approvals here. Ticked groups and protected actions can still ask.",
             Self::Full => "Asks nothing: every command, every folder, the network.",
         }
     }

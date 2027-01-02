@@ -6312,7 +6312,7 @@ async function openChatTask(rawText, project, rendered) {
   const files = state.chatFiles;
   const source = composerKey();
   const revision = currentSessionRevision();
-  if (movingChat() || draft !== rawText || state.chatConnection || state.chatStreaming || state.chatCreatingThread ||
+  if (chatAsking().busy || movingChat() || draft !== rawText || state.chatConnection || state.chatStreaming || state.chatCreatingThread ||
       state.needsSignIn || state.chatRetry || state.route.name !== "chat") return;
   const explain = message => {
     state.chatSendIssue = message;
@@ -6330,7 +6330,8 @@ async function openChatTask(rawText, project, rendered) {
     const now = chatDestination();
     return revision === currentSessionRevision() && source === composerKey() && draft === state.chatDraft &&
       !state.needsSignIn && !state.chatRetry && !state.chatConnection && !state.chatStreaming &&
-      !state.chatCreatingThread && !movingChat() && project === now.project && rendered.agent === now.agent && rendered.profile === now.profile;
+      !state.chatCreatingThread && !movingChat() && project === now.project && rendered.agent === now.agent && rendered.profile === now.profile &&
+      !chatAsking().busy && (rendered.checking || (rendered.selector === now.selector && rendered.mode === now.mode));
   };
   const stillHere = () => state.route.name === "chat" && current();
   if (!stillHere()) return;
@@ -6342,7 +6343,9 @@ async function openChatTask(rawText, project, rendered) {
   const dest = chatDestination();
   const agent = rendered.agent;
   const profile = rendered.profile;
-  const route = (d = dest) => routeFromChat(agent, profile, state.chatAccounts, d.projectPolicy === "full" ? "smart" : d.projectPolicy);
+  const planning = agent === "harness" && dest.mode === "plan";
+  const route = (d = dest) => routeFromChat(agent, profile, state.chatAccounts,
+    planning ? "read_only" : d.projectPolicy === "full" ? "smart" : d.projectPolicy, d.selector);
   if (dest.issue && !dest.pluginIssue) {
     explain(dest.issue);
     return;
@@ -6368,7 +6371,7 @@ async function openChatTask(rawText, project, rendered) {
     } else if (CLI_MODEL_AGENTS.includes(match.harness) && refreshed.selector) {
       match.sourceProfile.agent_model = refreshed.selector;
     }
-    const allowEverything = refreshed.accessOptions && chatAsking().isOff()
+    const allowEverything = planning ? null : refreshed.accessOptions && chatAsking().isOff()
       ? boxesFor(chatAsking().state)
       : refreshed.accessOptions && refreshed.projectPolicy === "full"
         ? { in_my_name: false, deletes: false }
@@ -9885,9 +9888,9 @@ function chatDestination() {
   // Keep the requested mode on the wire. The daemon restricts non-local turns
   // and distinguishes a deliberate Strict choice (also asks before each page).
   const accessOptions = hosted && choices ? [{
-    hosted: true, canAllow: !space?.options?.ask_changes, id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
+    hosted: true, level, canAllow: !space?.options?.ask_changes, id: projectPolicy, label: projectPolicy === "strict" ? modeLabel("strict") : "Extra checks", allowed: true,
     description: "Hosted Chat checks changes and commands. You can allow similar reads in this chat when offered.",
-  }] : choices;
+  }] : choices?.map(option => ({ ...option, level })) || null;
   return { agent, profile, project, mode, projectTools, projectPolicy, modeChosen, accessOptions, nativeAccess, plugins, limitChange, review, ask, local, localPin, standIn, outsideWorker, sameModel, guarded, issue, pluginIssue, modelIssue: modelIssue && !space?.options.model.engine, checking: Boolean(checking || waitingForOmp || loadingHistory || loadingProject), routes, agentRouting, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent, unsent, selector, modelChange, retryChange, target, nativeReview, profileModel, switchKey };
 }

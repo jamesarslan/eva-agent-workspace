@@ -30,14 +30,14 @@
     key("Enter");
     expect(Math.abs(width() - before) < 1, "thread width did not reset");
   }
-  // Apps and the web follow the mode as well, so a chat without a project has the same three.
+  // Apps and the web follow the mode as well, so a chat without a project has the same choices.
   await boxKit.open("chat-composer-mode");
-  for (const mode of ["smart", "edits", "more-modes"]) expect(boxKit.row("chat-composer-mode", mode) && !boxKit.off("chat-composer-mode", mode), "missing mode " + mode);
+  for (const mode of ["plan", "strict", "ask", "edits", "smart"]) expect(boxKit.row("chat-composer-mode", mode) && !boxKit.off("chat-composer-mode", mode), "missing mode " + mode + ": " + boxKit.entries("chat-composer-mode"));
   await boxKit.close("chat-composer-mode");
   await boxKit.pick("chat-composer-project", "p_notes");
   // In a project the mode alone decides about changes.
   await boxKit.open("chat-composer-mode");
-  for (const mode of ["smart", "edits", "more-modes"]) expect(boxKit.row("chat-composer-mode", mode), "missing mode " + mode);
+  for (const mode of ["plan", "strict", "ask", "edits", "smart"]) expect(boxKit.row("chat-composer-mode", mode), "missing mode " + mode + ": " + boxKit.entries("chat-composer-mode"));
   await boxKit.pick("chat-composer-mode", "ask");
   await wait(() => boxKit.value("chat-composer-mode") === "ask", "the mode is not used");
   const task = "Check the folder.";

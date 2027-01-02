@@ -80,7 +80,7 @@ For questions and file changes, stay in the same Eva Native conversation. Choose
 
 To pick up the conversation on another device, open the same Eva server and select its title. On a paired desktop, open that title under the computer that runs Eva. The computer button next to **New chat** lets you choose where a new conversation will live. Inside a paired chat, **New chat** stays on that computer. For earlier messages, choose **Show earlier**.
 
-In **Work**, choose **Chats** beside a project to reopen an Eva chat or start one there. Use **Separate Work session** for a terminal agent, a sandbox or an independent job. That session keeps its own log. In an open session you can ask questions directly. **+ → Copy draft to new chat** copies unsent text only. **+ → Return draft to session** takes the text back.
+In **Work**, choose **Chats** beside a project to reopen an Eva chat or start one there. Use **Separate Work session** for a terminal agent, a sandbox or an independent job. That session keeps its own log. In an open session you can ask questions directly. **Chat** copies unsent text only and **Return** takes the text back. Both choices are also under **+**. Use **Work** at the top of an ordinary chat to review a separate session before starting it.
 
 Below the text is one row, the same in Chat and in Work:
 
@@ -210,13 +210,14 @@ Type `/` to see the commands. `/new` starts a chat, `/model` opens the model lis
 
 ### Eva Native in a project
 
-Choose a project and open the shield beside the folder. On a phone, tap the shield icon to see the mode name. Changing access keeps the conversation. To read files and make a plan without editing, use **+ → Plan first**.
+Choose a project and open the shield beside the folder. On a phone, tap the shield icon to see the mode name. Changing access keeps the conversation. To read files and make a plan without editing, choose **Plan first** from the shield or **+**. In the Work review, this selects **Read only** for Eva Native with project tools.
 
 ![Permission choices in a project chat on a phone](images/project-access-phone.png)
 
 - **Smart** handles routine work and asks about riskier steps.
 - **Accept edits** lets Eva change files and run tests. It asks before other commands except for simple ones that `/undo` can reverse.
-- **More** includes **Ask for changes** and **Ask for everything**. The first asks before edits and commands other than tests. The second asks before each change, command and web page.
+- **Ask for changes** asks before edits and commands other than simple checks.
+- **Ask for everything** asks before each change, command and web page.
 - **[Allow everything](safety.md#allowing-everything-for-one-session)** can run commands and change files without asking. Review the confirmation and the groups that still require approval. This choice applies to this conversation on its host.
 
 On a [configured hub](hosting.md#owner-access-for-native-work), the verified desktop owner can open **Extra checks → Allow everything** in a new or saved Native chat. Read the warning, choose exceptions and confirm. Use **Turn off** to ask again. To start a separate history, choose **Start Work** from the shield or **+ → Separate Work session**. Review the draft, files and project before starting.

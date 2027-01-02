@@ -271,6 +271,7 @@ fn launch_access(manager: &WorkSessionManager) -> Value {
     json!({
         "trust_modes": crate::work_policy::trust_mode_options(level),
         "agent_access": {
+            "eva": of(HarnessKind::Eva),
             "codex": of(HarnessKind::Codex),
             "claude": of(HarnessKind::Claude),
             "freehand": of(HarnessKind::Freehand),

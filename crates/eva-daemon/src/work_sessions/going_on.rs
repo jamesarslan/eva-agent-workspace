@@ -58,6 +58,10 @@ pub(super) struct Going {
 }
 
 impl Going {
+    pub(super) fn between_requests(&self) -> bool {
+        !self.open && !self.handoff && self.next.is_none() && self.answers.is_empty()
+    }
+
     fn new_request(&mut self) {
         *self = Self { answers: std::mem::take(&mut self.answers), ..Self::default() };
     }

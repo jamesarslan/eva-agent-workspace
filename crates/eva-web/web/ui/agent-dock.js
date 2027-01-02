@@ -265,7 +265,7 @@ function makeDock(viewHost, initial) {
         ],
       },{button:who,keyboard:event.detail===0})}},
       avatar(ctx.agent,ctx.settings,"sm"),el("strong",{text:ctx.agent.name}),icon("chevron"));
-    const title=el("div",{class:"studio chat-space-title"},who,chat.querySelector(":scope > .chat-proj-bar"),watch,side);
+    const title=el("div",{class:"studio chat-space-title"},who,chat.querySelector(":scope > .chat-proj-bar"),chat.querySelector("#chat-composer-form")?.reviewWork,watch,side);
     chat.prepend(title);
     if (visible) show(tab);
     else syncButtons();

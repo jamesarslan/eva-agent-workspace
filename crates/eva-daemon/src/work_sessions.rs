@@ -332,6 +332,8 @@ fn default_status_text(status: &str, last_error: Option<&str>) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustMode {
+    /// Only Eva Native project sessions can build a turn with no action tools.
+    ReadOnly,
     Strict,
     Ask,
     Edits,
@@ -342,6 +344,7 @@ pub enum TrustMode {
 impl TrustMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ReadOnly => "read_only",
             Self::Strict => "strict",
             Self::Ask => "ask",
             Self::Edits => "edits",
@@ -352,13 +355,14 @@ impl TrustMode {
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "read-only" => Ok(Self::ReadOnly),
             "strict" => Ok(Self::Strict),
             "ask" | "ask_on_writes" | "balanced" => Ok(Self::Ask),
             "edits" | "accept_edits" => Ok(Self::Edits),
             "smart" | "experienced_engineer" | "auto" => Ok(Self::ExperiencedEngineer),
             "turbo" | "bypass" | "bypass_all" | "full_auto" => Ok(Self::Turbo),
             other => Err(format!(
-                "Unknown trust_mode '{other}'. Choose strict, ask, edits, experienced_engineer, or turbo."
+                "Unknown trust_mode '{other}'. Choose read_only for Eva Native project tools, or strict, ask, edits, experienced_engineer or turbo."
             )),
         }
     }
@@ -374,7 +378,7 @@ impl TrustMode {
 
     pub fn required_work_level(self) -> WorkLevel {
         match self {
-            Self::Strict => WorkLevel::Safe,
+            Self::ReadOnly | Self::Strict => WorkLevel::Safe,
             Self::Ask | Self::Edits | Self::ExperiencedEngineer => WorkLevel::Balanced,
             Self::Turbo => WorkLevel::Turbo,
         }
@@ -382,6 +386,7 @@ impl TrustMode {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::ReadOnly => "Read only",
             Self::Strict => "The Ask for everything trust mode",
             Self::Ask => "The Ask for changes trust mode",
             Self::Edits => "Accept edits",
@@ -2951,6 +2956,9 @@ impl WorkSessionManager {
         let harness = HarnessKind::parse(&row.harness)
             .map_err(|m| WorkSessionError::bad_request("invalid_harness", m))?;
         let trust_mode = TrustMode::parse(&row.trust_mode).unwrap_or(TrustMode::Strict);
+        if trust_mode == TrustMode::ReadOnly && (harness != HarnessKind::Eva || !row.native_tools) {
+            return Err(WorkSessionError::conflict("read_only_unavailable", native::READ_ONLY_ONLY));
+        }
         let next_seq = db_next_seq(&self.db, &row.id).map_err(WorkSessionError::Internal)?;
         let queue = stop::saved_queue(&self.db, &row.id);
         let submission_ids = db_saved_submission_ids(&self.db, &row.id, &queue)
@@ -3763,6 +3771,15 @@ impl WorkSessionManager {
         }
         .filter(|_| trust_mode == TrustMode::ExperiencedEngineer && req.allow_everything.0.is_none());
         let trust_mode = bounds.earlier.map_or(trust_mode, |earlier| trust_mode.min(earlier));
+
+        if trust_mode == TrustMode::ReadOnly {
+            if harness != HarnessKind::Eva || !req.native_tools {
+                return Err(WorkSessionError::bad_request("read_only_unavailable", native::READ_ONLY_ONLY));
+            }
+            if req.allow_everything.0.is_some() {
+                return Err(WorkSessionError::conflict("cannot_stop_asking", native::READ_ONLY_ASKING));
+            }
+        }
 
         if req.allow_everything.0.is_some() {
             asking::can_start_without_asking(harness, req.native_tools, work_level)

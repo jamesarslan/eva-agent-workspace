@@ -52,6 +52,8 @@ mod web;
 pub(super) const REVIEW:&str="Choose a ready Eva Native model and a saved local project without an OS sandbox for project tools. You can also use messages only.";
 pub(super) const MOVED: &str =
     "The project folder or its access changed. Check the project and start a new session.";
+pub(super) const READ_ONLY_ONLY: &str = "Read only needs Eva Native with project tools.";
+pub(super) const READ_ONLY_ASKING: &str = "Leave Read only before allowing changes.";
 const DECLINED: &str = "The user declined this action";
 const SKILL_CALL: &str = crate::agent_spaces::own_skills::tool::NAME;
 const SKILL_OF_PERSON: &str = "This skill is yours, not one that Eva wrote.";
@@ -305,6 +307,14 @@ fn decide_call(
     let deny = |why: &str| ApprovalDecision::Deny(Some(why.into()));
     if let Err(m) = permit(live, cancel) {
         return deny(&m);
+    }
+    // A grant, a fresh approval and a second computer cannot add a tool that
+    // Read only removed. A sensitive project read still needs its usual check.
+    if live.trust_mode() == TrustMode::ReadOnly && (!matches!(judged, Judged::Here)
+        || req.kind != ToolKind::ReadOnly
+        || !matches!(req.tool_name.as_str(), "read_file" | "list_dir" | "search_files"))
+    {
+        return deny(READ_ONLY_ASKING);
     }
     // What the video tool asks and a change to the person's own skill are theirs to answer in every mode.
     let theirs = video::reason(req).or_else(|| (req.tool_name == SKILL_CALL).then(|| SKILL_OF_PERSON.into()));
@@ -700,13 +710,21 @@ fn turn(
     // The same name as in a chat, and not the one of its entry in the settings file.
     crate::local::menu::called::name_lanes(&live.db, &mut lanes);
     let purpose = ModelPurpose::Reasoning;
-    let worker = apps::worker(&live.db, live.assignment.as_ref())?;
-    let online = crate::agent_spaces::may_use_internet(worker.prefs.as_ref());
+    let read_only = live.trust_mode() == TrustMode::ReadOnly;
+    let mut worker = apps::worker(&live.db, live.assignment.as_ref())?;
+    if read_only {
+        worker.role = ToolRole::ReadOnly;
+    }
+    let online = !read_only && crate::agent_spaces::may_use_internet(worker.prefs.as_ref());
     let mut words = Words::new(WAITING);
-    words.say(SYSTEM);
-    words.say("For a bot or agent request, settle the outcome first. If unclear, ask before writing files whether the person wants an Eva agent in Agents, a standalone program, or both. Files alone never register an Eva agent. Guide them to Create agent in Work when available, or Agents. Only claim creation after verifying the saved agent. For ‘what now’ give one next action and how to tell it worked.");
-    words.about("task", HELPERS);
-    words.about(visuals::NAME, visuals::PROMPT);
+    if read_only {
+        words.say("This Work session is read only. Inspect project files and attachments, answer questions and propose changes. You cannot edit files, run commands, use apps, browse or delegate. Never claim to have made changes.");
+    } else {
+        words.say(SYSTEM);
+        words.say("For a bot or agent request, settle the outcome first. If unclear, ask before writing files whether the person wants an Eva agent in Agents, a standalone program, or both. Files alone never register an Eva agent. Guide them to Create agent in Work when available, or Agents. Only claim creation after verifying the saved agent. For ‘what now’ give one next action and how to tell it worked.");
+        words.about("task", HELPERS);
+        words.about(visuals::NAME, visuals::PROMPT);
+    }
     words.say(&format!(
         "{}\n\n{}{}",
         if cfg.web.enabled && online { web_sources::INSTRUCTION } else { "" },
@@ -726,22 +744,24 @@ fn turn(
     if let Some(plugins) = &plugins {
         words.say(&plugins.prompt());
     }
-    worker.say(&mut words, &plugins.as_ref().map(WorkPlugins::names).unwrap_or_default(), cards::Cards::offered(&live));
-    words.about("connect_app", cards::Cards::prompt(&live));
-    if live.assignment.is_none() {
+    if !read_only {
+        worker.say(&mut words, &plugins.as_ref().map(WorkPlugins::names).unwrap_or_default(), cards::Cards::offered(&live));
+        words.about("connect_app", cards::Cards::prompt(&live));
+        words.say(&computers::prompt(&live, &cfg, dot, agent.as_ref()));
+    }
+    if !read_only && live.assignment.is_none() {
         // The words about a goal have their own about the task list, and want no next steps.
         if goal.is_none() {
             words.say(&format!("{}\n\n{}", tasks::PROMPT, crate::next_steps::PROMPT));
         }
         words.say(&crate::programs::line(&live.db));
     }
-    words.say(&computers::prompt(&live, &cfg, dot, agent.as_ref()));
     if let Some(goal) = &goal {
         words.say(&goal.prompt());
     }
     let lessons = learn::Lessons::of(&live, &cfg, dot, agent.as_ref(), role, cap);
     lessons.say(&mut words);
-    let save_attached = files::tool(&live);
+    let save_attached = if read_only { None } else { files::tool(&live) };
     if save_attached.is_some() {
         words.say(&format!("\n\n{}", work_files::INSTRUCTION));
     }
@@ -770,7 +790,7 @@ fn turn(
     attached.extend(work_files::readable(&live.db, &live.id));
     let workspace = Workspace::new(&live.cwd).map_err(|_| MOVED.to_string())?.with_attached(attached);
     let (chosen, cwd) = (Arc::clone(&live), live.cwd.clone());
-    let workspace = workspace.with_command_mark(live.preview_mark.clone()).with_elsewhere(move |real| chosen.assignment.is_none() && modes::elsewhere(chosen.mode(), &cwd, real));
+    let workspace = workspace.with_command_mark(live.preview_mark.clone()).with_elsewhere(move |real| !read_only && chosen.assignment.is_none() && modes::elsewhere(chosen.mode(), &cwd, real));
     let store = ContextWindowStore::for_turns(&dir);
     let plugins = plugins.map(Arc::new);
     let ask = Arc::clone(&live);
@@ -839,7 +859,7 @@ fn turn(
     let now = crate::video::NowLane::default();
     let mut start = cfg.harness.work_config();
     // Strict asks before every command, so looking around must not need one.
-    start.tuning.core &= live.trust_mode() != TrustMode::Strict;
+    start.tuning.core &= !read_only && live.trust_mode() != TrustMode::Strict;
     let mut key_lanes = crate::vertex_accounts::google_key_lanes(&cfg, &live.db);
     crate::local::menu::called::name_lanes(&live.db, &mut key_lanes);
     let lane_options = {
@@ -919,20 +939,26 @@ fn turn(
         user_input: prompt,
         images: work_files::pictures(&live.db, &live.id, &files),
         lane_options,
-        extra_tools: web::tools(&live, &cfg, online, limit, &cancel_flag, &pages)
-            .into_iter()
-            .chain(pages.watch(plugins.as_ref().map(|plugins| plugins.tools()).unwrap_or_default()))
-            .chain([Box::new(helpers) as Box<dyn eva_harness::Tool>])
-            .chain(past::tools(&live, &cfg, dot, agent.as_ref()))
-            .chain(computers::tools(&live, &cfg, dot, agent.as_ref(), limit, &cancel_flag))
-            .chain(cards.tools(&live, if not_own { &theirs } else { &asked }, plugins.as_ref().map(|plugins| plugins.ready()).unwrap_or_default()))
-            .chain(video::tool(&live, &cfg, &now, meter.of_others(), !crate::agent_spaces::may_ask_others(agent.as_ref()), limit, &cancel_flag))
-            .chain([visuals::tool(&live.db, &attachments, &lessons.lane_read_only, false)])
-            .chain(keep)
-            .chain(save_attached)
-            .chain(tasks::tools(&live, &ledger))
-            .collect(),
-        extra_skills: skills,
+        // Even a tool labelled as reading can reach another computer or app.
+        // This mode uses only the harness's built-in project readers.
+        extra_tools: if read_only {
+            Vec::new()
+        } else {
+            web::tools(&live, &cfg, online, limit, &cancel_flag, &pages)
+                .into_iter()
+                .chain(pages.watch(plugins.as_ref().map(|plugins| plugins.tools()).unwrap_or_default()))
+                .chain([Box::new(helpers) as Box<dyn eva_harness::Tool>])
+                .chain(past::tools(&live, &cfg, dot, agent.as_ref()))
+                .chain(computers::tools(&live, &cfg, dot, agent.as_ref(), limit, &cancel_flag))
+                .chain(cards.tools(&live, if not_own { &theirs } else { &asked }, plugins.as_ref().map(|plugins| plugins.ready()).unwrap_or_default()))
+                .chain(video::tool(&live, &cfg, &now, meter.of_others(), !crate::agent_spaces::may_ask_others(agent.as_ref()), limit, &cancel_flag))
+                .chain([visuals::tool(&live.db, &attachments, &lessons.lane_read_only, false)])
+                .chain(keep)
+                .chain(save_attached)
+                .chain(tasks::tools(&live, &ledger))
+                .collect()
+        },
+        extra_skills: if read_only { Vec::new() } else { skills },
     };
     // The event and guidance callbacks run in sequence. Both can finish a message.
     let writes = std::cell::RefCell::new(Writes::default());

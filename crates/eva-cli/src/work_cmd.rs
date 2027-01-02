@@ -135,6 +135,9 @@ impl clap::builder::TypedValueParser for HarnessArgParser {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum TrustArg {
+    /// Eva Native with project tools. Read and search without edits, commands or apps.
+    #[value(name = "read-only", alias = "read_only")]
+    ReadOnly,
     Strict,
     Ask,
     Edits,
@@ -147,6 +150,7 @@ pub(crate) enum TrustArg {
 impl TrustArg {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::ReadOnly => "read_only",
             Self::Strict => "strict",
             Self::Ask => "ask",
             Self::Edits => "edits",
@@ -214,10 +218,10 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, requires = "project")]
     pub(crate) once: bool,
 
-    /// Strict asks before changes and commands. Ask allows familiar checks.
+    /// Read-only gives Eva Native project readers only. Strict asks before changes and commands. Ask allows familiar checks.
     /// Edits allows changing files in the project (and gives Codex or Claude Code write access in the project).
     /// Smart (also experienced_engineer or auto) handles routine project edits and checks.
-    /// Turbo (alias bypass) bypasses all Eva permission prompts when the computer is in Turbo.
+    /// Turbo (alias bypass) requests the widest Eva access when this computer is in Turbo. Protected actions can still ask.
     /// Defaults to the project's saved mode, else smart at Balanced and Turbo,
     /// strict at Safe.
     #[arg(long, value_enum)]
@@ -4361,6 +4365,9 @@ mod tests {
             Some(build_start_payload(&start))
         };
         let alias = payload(&["--yolo"]).unwrap();
+        let read = payload(&["--trust", "read-only", "--project-tools"]).unwrap();
+        assert_eq!(read["trust_mode"], "read_only");
+        assert_eq!(read["native_tools"], true);
         assert_eq!(alias["trust_mode"], "turbo");
         assert_eq!(alias, payload(&["--trust", "turbo"]).unwrap());
         let once = payload(&["--yolo", "--once"]).unwrap();
