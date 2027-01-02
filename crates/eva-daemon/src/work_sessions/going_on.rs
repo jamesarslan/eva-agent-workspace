@@ -312,10 +312,22 @@ impl LiveWorkSession {
 
     /// The person pressed Resume. Work that a restart of Eva cut goes on, as the button says.
     pub(super) fn work_returns(&self) {
-        let stopped = self.inner.lock().unwrap_or_else(|p| p.into_inner()).stopped;
-        if self.native_tools && self.assignment.is_none() && self.running_goal().is_none() && !stopped && was_cut(&self.db, &self.id) {
+        if !self.native_tools || self.assignment.is_some() {
+            return;
+        }
+        {
+            // The goal is saved before its status event. A restart in between must still
+            // respect Pause, and a running goal has its own continuation above.
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.stopped || inner.goal.as_ref().is_some_and(|g| matches!(g.state, State::Running | State::Paused)) {
+                return;
+            }
+        }
+        if was_cut(&self.db, &self.id) {
             self.append_event("status", json!({"state": "going_on", "text": "Eva goes on where the work stopped."}));
-            self.go_on_with(RESTARTED);
+            let context = handover::restart_context(&self.db, &self.id)
+                .unwrap_or_else(|_| " Eva could not read the last task and command records.".into());
+            self.go_on_with(&format!("{RESTARTED}{context}"));
         }
     }
 

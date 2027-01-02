@@ -509,11 +509,11 @@ Eva builds the card from facts it saved: the last task list the agent reported, 
 
 Choose **Create handover** at the top of a session to continue the work in a new session or with another person.
 
-1. Read the preview. Eva fills in the project, folder, branch, revision, changed files, tasks, open requests and last commands.
-2. Edit **Goal**, **Decisions** and **Next safe step**. Name anything that must stay paused. **Ask the agent to write these** sends the agent one message and fills the fields from its next answer.
+1. Read the preview. Eva shows the latest message and agent update in short, the state of a Persistent goal, any recent stop or error, tasks, open requests and the last commands it recorded. It checks the folder, branch, revision and changes now. For a project inside a larger repository, the list covers only the project folder.
+2. Edit **Goal**, **Decisions** and **Next safe step**. Name anything that must stay paused. **Ask the agent to write these** sends the agent one message. Open the preview again after it answers. Eva ignores notes from an earlier request and flags a pause or a pending decision before suggesting more work.
 3. Choose **Save file**, or **Start a new session with it** to open the Work launcher with the handover as its first message. Nothing starts until you confirm.
 
-Eva hides text that looks like a password, key or token before it shows the preview, and it checks every edit again before you can save. It cannot recognize every secret. The file also names folders on your computer, so read it before you share it.
+A handover does not grant approvals or send waiting messages. Eva hides text that looks like a password, key or token before it shows the preview, and it checks every edit again before you can save. A hidden key from the old session cannot be reused through the handover. Eva cannot recognize every secret. The file also names folders on your computer, so read it before you share it.
 
 ## Work copies
 
@@ -561,7 +561,7 @@ A Work session runs inside Eva's service. When Eva stops, restarts or updates, i
 - Approvals and questions that were waiting are dropped, and the session says how many expired.
 - Messages that waited in the queue go **on hold**, as after a [Stop](#what-stop-does). Your next message sends them first. You can also send or remove each one, before you resume too.
 - A session with a [Persistent](#persistent) goal resumes by itself.
-- Eva Native with project tools goes on with a request that was cut when you press **Resume**. It looks first at what the last step did.
+- Eva Native with project tools goes on with a request that was cut when you press **Resume**. Eva reminds it to check what the last step did, with up to five open tasks and three recent commands recorded for that request.
 - To carry on with another one, press **Resume**, or just send a message: Eva starts the tool again in the same folder with the same preset, trust mode and sandbox setting, reopens the tool's own session so it remembers the conversation, and then delivers your message. From the command line: `eva work resume <ID>`, or `eva work send <ID> <TEXT>`. OMP, Codex, Claude Code and Eva Native with project tools can do this.
 
 A session whose tool stopped on its own shows as **failed** with a short reason. When a model reply fails and omp tries again, the session shows a **retry** line instead; it fails only if omp gives up. It can be resumed the same way when the tool supports it. A session you ended stays ended.
