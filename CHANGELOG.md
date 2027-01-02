@@ -9,9 +9,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Playwright follows **Allow everything** in Native Work for ordinary public pages, project HTML previews and local servers Eva can verify belong to that session.
+- Work no longer saves Turbo as a project default. A mode change also removes the session’s previous grant. The launcher and terminal reject access the selected program cannot enforce.
+- Work handovers and interrupted tasks keep the latest request, unfinished tasks and command results. Paused and denied work stays stopped.
+- Verified hub owners can use a bot’s notes and search its previous chats with recall enabled. Linked phone chats stay out of automatic recall after disconnection.
+- Removing a WhatsApp sender retires their personal notes and access to previous chats. A repeated delivery attempt cannot resend the same file to the same person in one turn.
+- Battery checks skip paused and restricted connections. A dropped connection during local model discovery no longer stops the command.
+- Native presets check the selected account and show the difference between a configured default and a ready model. Backups respect your provider choices and cannot give routines more access.
 
 ### Added
 
+- Automatic Dream waits for Chat and Work to go quiet. After a restart, it can pick up eligible reviews that were waiting. Review and undo changes in the bot’s memory.
+- Use `eva work start PROJECT --trust edits` for one session. Add `--remember` to make that the project default.
 - Eva can [make charts, schedule pictures, simple drawings and PDFs](docs/batteries.md#make-a-chart-picture-or-pdf) as part of a reply. The built-in `visuals` battery works locally in Native Chat, Native Work and the terminal. Connected command-line agents can also return attachments in Chat. Other agents can use `eva_create_visual` over MCP.
 - [Linked WhatsApp chats](docs/messaging.md#get-a-chart-picture-or-pdf-in-a-reply) can receive a new picture or PDF directly in a reply. Sending a PNG or PDF from Native Chat to saved people still needs a separate review.
 - Linked WhatsApp users can ask about a photo and save personal notes across chats. Each starts with Eva only. Allow other bots separately in **Edit people**.
