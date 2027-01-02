@@ -153,11 +153,6 @@ fn a_large_file_that_changed_and_kept_its_size_and_time_is_sent_again() {
         part(20, 90),
     ]);
     assert!(results[1].contains("\nROW 50 of"), "{}", results[1]);
-    // Windows does not tell Eva when a file was really changed, so only the second call shows it there.
-    if cfg!(unix) {
-        assert!(results[2].contains("\nrow 50 of"), "{}", results[2]);
-        assert!(results[3].starts_with("You already have a.txt, lines 20-90,"), "nothing changed here: {}", results[3]);
-    } else {
-        assert!(results[3].contains("\nrow 50 of"), "{}", results[3]);
-    }
+    assert!(results[2].contains("\nrow 50 of"), "{}", results[2]);
+    assert!(results[3].starts_with("You already have a.txt, lines 20-90,"), "nothing changed here: {}", results[3]);
 }

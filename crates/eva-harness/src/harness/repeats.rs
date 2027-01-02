@@ -138,6 +138,23 @@ impl<'a> Visible<'a> {
         })
     }
 
+    /// Two writes can share a timestamp. Check a narrower read against the
+    /// actual lines in the earlier result, without opening the file again.
+    fn held_lines(&self, index: usize, offset: usize, text: &str) -> bool {
+        let Some(Message::Tool { content, .. }) = self.session.get(index) else { return false };
+        fn lines(result: &str) -> Option<(&str, &str)> {
+            if is_made_from_a_file(result) {
+                return None;
+            }
+            let (body, footer) = result.rsplit_once("\n[eva: lines ")?;
+            let (_, total) = footer.lines().next()?.strip_suffix(']')?.split_once(" of ")?;
+            total.parse::<usize>().ok()?;
+            Some((body, total))
+        }
+        let (Some((before, old_total)), Some((now, total))) = (lines(content), lines(text)) else { return false };
+        old_total == total && before.split('\n').skip(offset).take(now.split('\n').count()).eq(now.split('\n'))
+    }
+
     /// The message with the calls of the running step.
     fn running_calls(&self) -> Option<usize> {
         self.session[..self.step_start].iter().rposition(|message| matches!(message, Message::Assistant { .. }))
@@ -210,7 +227,9 @@ impl Repeats {
     /// The last time the model wrote this file, when that was the text it reads now. It writes a
     /// notebook as JSON, and reads its cells.
     fn as_written(&self, path: &Path, now: &FileFingerprint, output: &str) -> Option<&WrittenRecord> {
-        self.written_files.get(path).filter(|file| file.fingerprint == *now && !is_made_from_a_file(output))
+        // After a large write there is no content hash. Show the first read
+        // so later reads can be checked against its text.
+        self.written_files.get(path).filter(|file| now.small_hash.is_some() && file.fingerprint == *now && !is_made_from_a_file(output))
     }
 
     /// Where the model still has the lines that `key` asks for, and since which step.
@@ -224,7 +243,11 @@ impl Repeats {
         }
         let holds = |outer: &LineRange| outer.0 <= range.0 && range.1 <= outer.1;
         let mut reads = self.reads.iter().filter(|((file, shown, numbers), read)| {
-            let has_the_lines = || if shown == range { visible.was(read.shown_at, output) } else { !read.cut && holds(shown) };
+            let has_the_lines = || if shown == range {
+                visible.was(read.shown_at, output)
+            } else {
+                !read.cut && holds(shown) && visible.held_lines(read.shown_at, range.0 - shown.0, output)
+            };
             file == path && numbers == numbered && read.fingerprint == *now && has_the_lines()
         });
         reads.find(|(_, read)| visible.is_whole(read.shown_at)).map(|(_, read)| (read.shown_at, read.last_shown_step))
@@ -563,6 +586,24 @@ fn write_exact_canonical_json(value: &Value, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrower_read_checks_the_lines_even_when_file_metadata_matches() {
+        let messages = [Message::tool_result("first", "read_file", "a\nb\n\nc\n[eva: lines 8-11 of 20]\n", false)];
+        let visible = Visible { request: &messages, session: &messages, step_start: 1 };
+        let key = (PathBuf::from("a.txt"), (9, 10), false);
+        let fingerprint = FileFingerprint { len: 90_000, modified: None, changed: None, small_hash: None };
+        let mut turn = Repeats::default();
+        turn.reads.insert((key.0.clone(), (8, 11), false), ReadRecord {
+            cut: false, last_shown_step: 1, shown_at: 0, fingerprint: fingerprint.clone(), repeat_count: 1,
+        });
+        let held = |text| turn.has_already(&key, &fingerprint, text, &visible).is_some();
+        assert!(held("b\n\n[eva: lines 9-10 of 20]\n"));
+        assert!(!held("B\n\n[eva: lines 9-10 of 20]\n"));
+        assert!(!held("b\n\n[eva: lines 9-10 of 21]\n"));
+        assert!(!held("b\n[eva: lines 9-9 of 20; truncated]\n"));
+        assert!(!held("a\nb\n[eva: lines 9-10 of 20]\n"));
+    }
 
     #[test]
     fn a_handoff_and_repeated_file_failures_pause_only_the_relevant_actions() {
