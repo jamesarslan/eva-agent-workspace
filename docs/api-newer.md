@@ -1752,7 +1752,7 @@ The body names one `action`.
 
 Changes the model or the level of a session of Eva Native, Codex or Claude Code from its next message on. Send `harness`, `preset`, `model_connection` and `agent_model`. `GET /api/local/presets` has `session_choice: true` when this works. A change of the agent or the account, an ended session or a level that the model does not take returns `409` with the code `model_unavailable`.
 
-For a new session, `GET /api/local/presets` has `work_default` when the owner chose a default for Work: `harness`, `preset`, `model_connection` and `agent_model`, ready to send. A project’s `last_profile` has `agent_model` when its last session had one. A start that names none of these uses the project’s, and else the default. The default ends when its account is removed, and when a newer default is saved for its program or for every new session.
+For a new session, `GET /api/local/presets` has `work_default` when the owner chose a default for Work: `harness`, `preset`, `model_connection` and `agent_model`, ready to send. A project’s `last_profile` describes its last saved settings, not a session started with `session_only: true`. A start that names none of these uses the project’s settings, then the default. The default ends when its account is removed, and when a newer default is saved for its program or for every new session.
 
 ---
 

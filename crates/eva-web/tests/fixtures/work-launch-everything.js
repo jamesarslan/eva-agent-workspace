@@ -70,11 +70,24 @@
     // Both projects offer full access. A different project needs its own confirmation.
     const everything = q("#work-launch-everything");
     choose("p_notes");
-    check(!q(".work-everything").hidden && !everything.checked, "the first project");
+    const remember = q("#work-launch-remember");
+    check(!q(".work-everything").hidden && !everything.checked && !remember.checked, "the first project");
+    remember.click();
+    choose("p_api");
+    check(!remember.checked, "permission to save followed a project change");
+    choose("p_notes");
+    remember.click();
+    everything.click();
+    check(!remember.checked && remember.disabled, "full access could be saved as a project default");
+    const preset = q("#work-launch-preset");
+    const other = preset.value === "fast" ? "default" : "fast";
+    preset.value = other;
+    preset.dispatchEvent(new Event("change", { bubbles: true }));
+    check(preset.value === other && !everything.checked && !remember.checked, "changing the model replayed a grant");
     everything.click();
     q('.work-launch-footer input[data-box="in_my_name"]').click();
     choose("p_api");
-    check(!q(".work-everything").hidden && !everything.checked && !q(".allow-all-terms"), "access followed the project change");
+    check(!q(".work-everything").hidden && !everything.checked && !q(".allow-all-terms") && !remember.checked && !remember.disabled, "access followed the project change");
     everything.click();
     check(!q('.work-launch-footer input[data-box="in_my_name"]').checked, "a group followed the project change");
     const before = q("#work-launch-project").value;
@@ -114,7 +127,7 @@
     check(everything.checked && deletes.checked && submit().textContent === "Start with everything allowed", "typing lost the choice");
     submit().click();
     await wait(() => creates.length === 1, "the request");
-    check(creates[0].body.allow_everything.in_my_name === false && creates[0].body.allow_everything.deletes === true && creates[0].body.trust_mode !== "turbo" && creates[0].here === "active", JSON.stringify(creates));
+    check(creates[0].body.session_only === true && creates[0].body.allow_everything.in_my_name === false && creates[0].body.allow_everything.deletes === true && creates[0].body.trust_mode !== "turbo" && creates[0].here === "active", JSON.stringify(creates));
     // Closing and opening it again keeps the task and not this choice.
     await wait(() => !submit().disabled, "the answer");
     q('[aria-label="Close"]', q("dialog")).click();

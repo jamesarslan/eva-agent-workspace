@@ -84,7 +84,7 @@
     check(q("[data-launcher-submit]").textContent === "Start with everything allowed", "wrong submit label");
     q("[data-launcher-submit]").click();
     await wait(() => creates.length === 3 && !q("[data-launcher-submit]").disabled, "everything submit");
-    check(creates[2].allow_everything?.in_my_name === false && creates[2].allow_everything?.deletes === true,
+    check(creates[2].session_only === true && creates[2].allow_everything?.in_my_name === false && creates[2].allow_everything?.deletes === true,
       "Allow everything payload: " + JSON.stringify(creates[2]));
     await closeReview();
 
@@ -96,7 +96,7 @@
     check(!q("#work-launch-everything").checked && creates.length === 3, "a review started or inherited full access");
     q("[data-launcher-submit]").click();
     await wait(() => creates.length === 4 && !q("[data-launcher-submit]").disabled, "Read only submit");
-    check(creates[3].trust_mode === "read_only" && creates[3].native_tools && !creates[3].allow_everything,
+    check(creates.every(request => request.session_only === true) && creates[3].trust_mode === "read_only" && creates[3].native_tools && !creates[3].allow_everything,
       "Read only payload: " + JSON.stringify(creates[3]));
     await closeReview();
 

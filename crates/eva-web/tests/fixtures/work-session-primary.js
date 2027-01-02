@@ -84,8 +84,8 @@
   expect(draft.isConnected && draft.value.startsWith("Keep") && q("#work-launch-model").value === primary,
     "a rejected launch lost the chosen model or draft");
   const remember = q("#work-launch-remember");
-  expect(remember?.checked && !remember.disabled && !("session_only" in body), "missing Quick start preference");
-  remember.click();
+  expect(remember && !remember.checked && !remember.disabled && body.session_only === true, "saved a launch without permission");
+  expect(remember.closest("label").innerText.includes("This session only"), "unclear scope");
   const plugins = q("#work-launch-plugins");
   const apply = async () => {
     expect(!plugins.hidden, "missing project tools");
@@ -106,12 +106,19 @@
   await wait(() => plugins.querySelector('input[value="inspect_4"]')?.checked && !submit.disabled, "tools checked again");
   expect(creates.length === 1, "started without the picked tool");
   submit.click();
-  await wait(() => creates.length === 2, "launch with tools missing");
+  await wait(() => creates.length === 2 && !submit.disabled, "launch with tools missing");
   const pinned = creates[1];
   expect(pinned.session_only === true && pinned.trust_mode === body.trust_mode, "one session changed access");
   expect(pinned.harness === "omp" && pinned.preset === "fast" && pinned.model_connection === "" &&
     pinned.omp_primary?.selector === primary && pinned.omp_primary.effort === "high" && pinned.omp_tool_model === primary &&
     pinned.omp_plugins?.[0]?.account_id === "account-0" && pinned.omp_plugins[0].tools.join() === "inspect_4",
     "tool launch did not pin the reviewed model");
+  remember.click();
+  expect(submit.textContent === "Start and save settings", "save not disclosed at launch");
+  submit.click();
+  await wait(() => creates.length === 3 && !submit.disabled, "explicit save");
+  expect(!("session_only" in creates[2]) && creates[2].trust_mode === body.trust_mode, "project opt-in lost or changed access");
+  q("#work-trust-strict").click();
+  expect(!remember.checked && submit.textContent === "Start session", "opt-in followed an access change");
   return "ok";
 })();

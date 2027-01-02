@@ -15,26 +15,16 @@ const clock = (at) => new Date(at).toLocaleTimeString([], { hour: "2-digit", min
 
 export const modeLabel = (id) => LINES[id]?.[0] || "";
 
-const LAST_MODE_KEY = "eva.mode.last";
-const FOUR_MODES = new Set(["strict", "ask", "edits", "smart"]);
+// Older hosts may still list Turbo as a mode. It is not an ordinary choice:
+// a new grant goes through the warning and the session's own allowance.
+export const fullTrust = raw => ["turbo", "bypass", "bypass_all", "full_auto"].includes(String(raw || "").trim().toLowerCase());
 
-export const toChatMode = (id) => {
-  const key = String(id || "").trim().toLowerCase();
-  const mapped = key === "experienced_engineer" || key === "auto" ? "smart" : key;
-  return FOUR_MODES.has(mapped) ? mapped : "";
-};
+// Only an explicit Chat → Work review carries an ordinary mode across.
 export const toWorkTrust = (id) => {
-  const mode = toChatMode(id);
-  return mode === "smart" ? "experienced_engineer" : mode;
+  const mode = String(id || "").trim().toLowerCase();
+  if (mode === "smart" || mode === "auto" || mode === "experienced_engineer") return "experienced_engineer";
+  return ["strict", "ask", "edits"].includes(mode) ? mode : "";
 };
-export function lastChosenMode() {
-  try { return toChatMode(localStorage.getItem(LAST_MODE_KEY)); } catch { return ""; }
-}
-export function rememberMode(id) {
-  const mode = toChatMode(id);
-  if (!mode) return;
-  try { localStorage.setItem(LAST_MODE_KEY, mode); } catch { /* Optional browser choice */ }
-}
 
 // The modes of a chat with Eva Native. `reason` says why only the first one is there.
 export const chatModes = (reason) => Object.entries(LINES).map(([id, [label, description]]) =>
@@ -71,11 +61,13 @@ export function modeButton({ id, work = null, options, value, watch = null, save
     // An agent that never asks Eva has nothing to allow.
     const hosted = options[0]?.hosted && options[0].canAllow && state?.hosted_full;
     const everything = (all || hosted || (options.length > 2 && (state?.offered || state?.reason))) && {
-      id: "everything", icon: "shield", text: ALLOW_ALL_LABEL, tone: "warning", checked: !plan && all, line: saved ? "Saved access allows routine actions. Choose another mode to turn it off here." : EVERYTHING, title: state?.never,
+      id: "everything", icon: "shield", text: ALLOW_ALL_LABEL, tone: "warning", checked: !plan && all, title: state?.never,
+      line: !saved ? EVERYTHING : value === "turbo" ? "Turbo allows routine actions in this session. Choose another mode to turn it off."
+        : "The agent’s settings allow routine actions. Choose another mode to turn it off here.",
       disabled: reading || !(all || state.offered) || busy, reason: reading ? "Leave Read only first." : state?.reason,
       pick: all ? unplanned(null) : state.confirmed ? unplanned(() => watch.start(boxesFor(state)))
         : () => confirmAllowAll(watch, unplanned(watch.start)),
-      boxes: all && state?.boxes?.map((box) => ({ id: "box-" + box.id, text: box.label, on: box.ticked, disabled: busy,
+      boxes: all && watch?.isOff() && state?.boxes?.map((box) => ({ id: "box-" + box.id, text: box.label, on: box.ticked, disabled: busy,
         pick: (on) => watch.start({ ...boxesFor(state), [box.id]: on }) })),
     };
     const count = state?.allowed_count || 0;

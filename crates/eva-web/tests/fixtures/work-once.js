@@ -33,7 +33,10 @@
     const response = await original(input, opts);
     if ((older || stale) && target.pathname === "/api/local/presets") {
       const report = await response.json();
-      if (older) delete report.omp_session_trust;
+      if (older) {
+        delete report.omp_session_trust;
+        delete report.session_only_launch;
+      }
       if (stale) report.trust_modes.find(m => m.id === "experienced_engineer").allowed = true;
       return Response.json(report);
     }
@@ -56,10 +59,12 @@
     await launch();
     $("#work-trust-strict").click();
     check(trust() === "strict" && !once().disabled, "expected strict access");
+    const remember = $("#work-launch-remember");
+    remember.click();
     once().click();
-    check(trust() === "experienced_engineer" && once().textContent === "Undo", "missing once");
+    check(trust() === "experienced_engineer" && once().textContent === "Undo" && !remember.checked && remember.disabled, "missing once");
     once().click();
-    check(trust() === "strict" && !writes.length, "undo failed");
+    check(trust() === "strict" && !writes.length && !remember.checked && !remember.disabled, "undo failed");
     once().click();
     $('[data-harness="codex"]').click();
     check(!shown(once()) && trust() === "strict", "trust followed the agent");
@@ -105,7 +110,8 @@
     older = true;
     await launch();
     await wait(() => !$('[data-launcher-submit="true"]').disabled, "older daemon launcher");
-    check(!shown(once()) && writes.length === 2, "advertised unsupported access");
+    check(!shown(once()) && writes.length === 2 && !shown($("#work-launch-remember")) && !shown($("#work-launch-everything")) &&
+      $("[data-launcher-submit]").textContent === "Start and save settings", "legacy launch did not disclose persistence");
     cancel();
     check(accessChecks > 0, "reused cached permissions without a check");
     outage = true;

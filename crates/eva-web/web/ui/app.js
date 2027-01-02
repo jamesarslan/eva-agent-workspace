@@ -211,7 +211,7 @@ import { announceFiles, copiesOf, goodFiles, keepOut, prepareFiles, sameFiles, s
 import { videoProblem } from "./video-watch.js";
 import { pageCommand } from "./chat-commands.js";
 import { ALLOW_ALL_LABEL, boxesFor, followAskingOff } from "./approval-session.js";
-import { chatModes, lastChosenMode, modeLabel, rememberMode, usualMode } from "./box-mode.js";
+import { chatModes, modeLabel, usualMode } from "./box-mode.js";
 import { createChatHistory } from "./chat-history.js";
 import { createAnswer } from "./chat-streams.js";
 import { chatModelName } from "./chat-model-name.js";
@@ -2903,6 +2903,14 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
           return;
         }
         state.chatComposers.delete(target);
+        // Keep this draft’s ordinary mode, not a choice left behind in the target folder.
+        const from = chatModeKey();
+        if (from !== target) {
+          const mode = state.chatAccess.get(from);
+          state.chatAccess.delete(from);
+          if (mode) state.chatAccess.set(target, mode);
+          else state.chatAccess.delete(target);
+        }
         resetProjectPlugins(id);
         state.chatNewDraft = true;
         state.chatNewProjectId = id || "";
@@ -7348,7 +7356,6 @@ async function chooseMode(id) {
   }
   // Drafts and older servers still send the choice with the first message.
   keepMode(key, id);
-  rememberMode(id);
   renderKeepingFocus();
   if (draft && askingOff.isOff()) void askingOff.end();
   if (live) {
@@ -7365,7 +7372,7 @@ function enterCreatedThread(from, created) {
     throw new Error("Could not verify the new chat.");
   }
   const key = chatModeKey();
-  const mode = state.chatAccess.get(key) || (chatDestination().modeChosen ? lastChosenMode() : "");
+  const mode = state.chatAccess.get(key);
   const followsWork = linkedWork();
   state.chatThreadId = created.id;
   state.chatNewDraft = false;
@@ -9891,7 +9898,7 @@ function chatDestination() {
   const isNewChat = state.chatNewDraft || !state.chatThreadId;
   // Eva keeps the mode of a chat, also one that was chosen in a terminal.
   const kept = !isNewChat && state.chatThreads.find((chat) => chat?.id === state.chatThreadId)?.asks;
-  const access = kept || state.chatAccess.get(chatModeKey()) || (isNewChat ? lastChosenMode() : "");
+  const access = kept || state.chatAccess.get(chatModeKey());
   const modeChosen = Boolean(choices?.some(o => o.id === access && o.allowed));
   const projectPolicy = !choices ? "" : modeChosen ? access
     : !hosted && trusted && !space.options.ask_changes ? "full" : usualMode(choices);

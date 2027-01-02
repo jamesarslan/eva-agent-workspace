@@ -710,8 +710,8 @@ fn side_list_archive_projects_search_and_menus_work_from_a_non_chat_start_page()
 }
 
 #[test]
-fn the_chosen_mode_carries_over_to_new_chats_and_work_and_allow_everything_boxes_start_off() {
-    check_viewports(include_str!("fixtures/mode-carry-over.js"), "mode carry-over and boxes off");
+fn new_chats_and_work_ignore_other_sessions_modes_and_allow_everything_boxes_start_off() {
+    check_viewports(include_str!("fixtures/mode-carry-over.js"), "isolated access and boxes off");
 }
 
 #[test]

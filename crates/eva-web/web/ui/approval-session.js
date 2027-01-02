@@ -94,6 +94,7 @@ export function followAskingOff(onChange, started = "Eva does not ask in this se
     return false;
   };
   watch.isFor = (card) => Boolean(target) && card.dot_id === target.dot_id && card.thread_id === target.thread_id;
+  watch.scope = () => target;
   watch.place = () => (target?.session_id ? "this Work session" : "this chat");
   watch.offered = () => Boolean(watch.state?.offered && !watch.state.asking_off);
   watch.isOff = () => Boolean(watch.state?.asking_off);
@@ -116,6 +117,8 @@ export function allowAllTerms(state) {
 // The warning, shown the first time in a chat or session. `onYes` gets the two boxes. `title`,
 // `covers` and `yes` are the words for free work between two computers.
 export function confirmAllowAll(watch, onYes = watch.start, { title = "Allow everything?", covers = "", yes = ALLOW_ALL_LABEL } = {}) {
+  // Back or a link can change the session while its warning is still on screen.
+  const scope = watch.scope();
   const terms = allowAllTerms(watch.state);
   const dialog = el("dialog", { class: "dialog allow-all-dialog", id: "allow-all-dialog", attrs: { "aria-labelledby": "allow-all-heading" } },
     el("div", { class: "dialog-head" }, el("h2", { id: "allow-all-heading", class: "dialog-title", text: title })),
@@ -123,7 +126,11 @@ export function confirmAllowAll(watch, onYes = watch.start, { title = "Allow eve
       el("p", { class: "hint", text: covers || "It covers only " + (watch.place?.() || "this session") + ", also after Eva restarts. You turn it off next to the message box." })),
     el("div", { class: "dialog-foot allow-all-actions" },
       el("button", { class: "btn", type: "button", text: "Keep asking", attrs: { autofocus: "" }, on: { click: () => dialog.close() } }),
-      el("button", { class: "btn danger", type: "button", id: "allow-all-confirm", text: yes, on: { click: () => { dialog.close(); onYes(terms.ticks()); } } })));
+      el("button", { class: "btn danger", type: "button", id: "allow-all-confirm", text: yes, on: { click: () => {
+        dialog.close();
+        if (scope === watch.scope()) onYes(terms.ticks());
+        else announce("The destination changed. Review access again.");
+      } } })));
   dialog.addEventListener("close", () => dialog.remove(), { once: true });
   document.body.append(dialog);
   dialog.showModal();

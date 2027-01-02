@@ -3987,7 +3987,8 @@ export function renderChat(
     onPlan: on => onChangeChatMode(on ? "plan" : "chat"),
     work: eva && modes[0]?.hosted ? () => plusEntries().find(row => row?.id === "work") : null,
     onPick: (id) => modes[0]?.hosted ? asking?.end() : (eva ? onChangeAccess(id) : onChangeChatMode(id)),
-    note: eva ? streaming ? "Counts from the next step" : chatProjectAccess && chosenProject && !fixedModes ? "File changes and commands stay in this chat." : "" : selectedAgent.label + "’s own permission settings decide what it may do",
+    note: !eva ? selectedAgent.label + "’s own permission settings decide what it may do"
+      : fixedModes ? "" : streaming ? "This chat only. Changes count from the next step." : "Your choice applies only to this chat.",
     disabled: Boolean(creatingThread || (eva && !activeDot.capability)),
   });
   const modes = fixedModes || chatAccessOptions;

@@ -81,7 +81,7 @@
     await send("Look at the folder.");
     check(sent.at(-1) === "ask", "the mode did not go with the message: " + sent);
 
-    // A new chat takes the last chosen mode. What is allowed before the first message goes with it.
+    // A new chat starts independently. What is allowed before its first message goes with it.
     answerMode = () => new Promise(resolve => { reply = resolve; });
     await boxKit.pick(ID, "edits");
     await openRail();
@@ -90,7 +90,7 @@
     reply(Response.json({ mode: "edits" }));
     await new Promise(resolve => setTimeout(resolve, 0));
     check(saved() === before, "a late reply changed the mode of a different chat");
-    await shows("Ask for changes");
+    await shows("Smart");
     await boxKit.pick(ID, "everything");
     (await wait(() => q('#allow-all-dialog input[data-box="deletes"]'), "the warning")).click();
     check(!mode().classList.contains("is-warning") && !asked.length, "on before the yes");

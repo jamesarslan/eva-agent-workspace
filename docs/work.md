@@ -67,8 +67,9 @@ While this page is visible, Eva checks session activity every ten seconds. Use *
 You need a [project](projects.md) first: the folder the tool works in.
 
 - In **Work**, choose **Options…** beside a project to review the agent, model, account and task. **Start now** reuses the project’s last settings, with its model and level. A project without settings starts with the Work default of **Models**. Open **Access** to check permissions and **Session options** for Advisor or a separate Git worktree.
-- To try a new preset or account, clear **Remember these settings for Start now** or use `eva work start PROJECT --preset NAME --once`. Your access level stays as selected. Drafts brought over from Chat start with this box clear.
+- Options apply to one session unless you choose to remember them for **Start now**. In the terminal, use `eva work start PROJECT --preset NAME --once` to try a preset or account. An explicit `--trust` already applies to one session. To save ordinary access for the project, use `eva work start PROJECT --trust edits --remember`.
 - Choose the model and its level in the [menu of models](model-connections.md#choose-a-model). Eva takes the agent that can use that account. You can [change both later](#change-models-during-a-session).
+- To make an ordinary setup the default, select **Save as project defaults** and choose **Start and save settings**. Older hosts that cannot start a session without saving say so before launch. **Allow everything** always needs a separate review and cannot be saved.
 - **New folder…** in the **Project** list creates a folder in your home folder and selects it.
 - **Allow everything for this session** starts Eva Native with project tools, or OMP, without questions from the first step on. The warning and the steps that are still asked appear before you press **Start with everything allowed**. The choice counts for this one session and is never saved. See [Allowing everything for one session](safety.md#allowing-everything-for-one-session).
 - To fix the agent yourself, open **Agent program**. It also has the account, and the **Preset**, **Main model** and **Thinking effort** of OMP for just this session. **Reset** restores the preset. The other roles stay in place.
@@ -82,7 +83,7 @@ You need a [project](projects.md) first: the folder the tool works in.
   eva work start web-app --trust ask --worktree --attach
   ```
 
-  The project comes first (its name or its `p_…` id), then the first message. Options you leave out come from the project's last session. Other options: `--harness omp|freehand|claude|codex|eva`, `--trust read-only|strict|ask|edits|smart|experienced_engineer|turbo`, `--advisor` (a second model reviews the work), `--worktree` (work in a separate Git work copy, kept in Eva's data folder) and `--attach` (follow the session in this terminal straight away).
+  The project comes first (its name or its `p_…` id), then the first message. Options you leave out come from the project's saved settings. Other options: `--harness omp|freehand|claude|codex|eva`, `--trust read-only|strict|ask|edits|smart|experienced_engineer|turbo`, `--advisor` (a second model reviews the work), `--worktree` (work in a separate Git work copy, kept in Eva's data folder) and `--attach` (follow the session in this terminal straight away).
 
 `eva work` on its own shows what needs you, your projects and the open sessions.
 
@@ -94,7 +95,7 @@ To keep your coding agent and choose an API account for this session, see
 [Use a named account](model-connections.md). Choose **Agent default** to use
 the agent's own configuration.
 
-Choose **Options…** to change a project’s last choice. **Agent** controls which models appear.
+Choose **Options…** to review the project’s saved settings. **Agent** controls which models appear.
 
 - **Eva Native** lists ready model connections from Models and Eva's settings, including OpenRouter Free when configured. The web launcher prefers the active native model for a new project when Eva Native is the Chat engine.
   - **Project tools** keeps conversation history with a compatible direct model. It can read the selected project, request edits and run commands. Check **Access** before starting. This mode is unavailable inside an OS sandbox, with the advisor or when following an order of fallback providers. For a terminal launch use `eva work start demo-repo --project-tools --preset lane:example --trust smart --once "Check the tests"` with an actual lane ID. At Safe use `--trust strict`.
@@ -324,15 +325,16 @@ For requests a tool sends to Eva, the trust mode decides which Eva answers for y
 | **Ask for changes** (`ask`) | Reading and searching files in the project, and simple check commands such as `cargo test`, `npm test`, `pytest` and `git status` (one command, nothing chained or redirected). | File changes, helper agents, every other command and the reads that **Ask for everything** asks about. |
 | **Accept edits** (`edits`) | What **Ask for changes** lets run, and changes to files in the project. With Eva Native also [simple commands that `/undo` takes back](safety.md#work-session-policy-engine). | Every other command, helper agents and what **Ask for everything** asks about outside the project. |
 | **Smart** (`experienced_engineer`) | Normal work inside the project: reading, editing files and running commands. | Every helper agent. Changes to the project's own OMP settings in `.omp`. Steps that cannot be taken back: force-pushing, deleting with `rm -rf` outside the project folder, deploying, `kubectl delete`, `DROP TABLE`, `DROP DATABASE` and `TRUNCATE TABLE`, publishing a package, merging a pull request, sending email or messages, and sending data to another computer with `curl`. |
-| **Allow everything** (`turbo` as a saved choice) | Everything else, also outside the project. | Paying, sending and publishing in your name, deleting outside the project, and steps Eva cannot judge, until you untick [the two boxes](safety.md#allowing-everything-for-one-session). The agent can still enforce its own checks. |
+| **Allow everything** (one session) | Everything else, also outside the project. | Paying, sending and publishing in your name, deleting outside the project, and steps Eva cannot judge, until you untick [the two boxes](safety.md#allowing-everything-for-one-session). The agent can still enforce its own checks. |
 
 Use the shield to change the session's mode. Wait for the current turn to finish and clear any queued messages or pending decisions before entering or leaving **Read only**. Wait for the new mode to appear before sending the next message.
 
 **Turbo** is also a computer level. Raising the level makes broader access available. The mode you select still applies, including **Read only**.
 
-`eva work start PROJECT --yolo` is equivalent to `--trust turbo`. Add `--once` to use Turbo for
-just this session. Otherwise a successful launch saves Turbo for the project. Choose
-`--trust ask` or `--trust strict` to change it back.
+`eva work start PROJECT --yolo` is equivalent to `--trust turbo`. It requires Turbo on this
+computer and starts with both protection boxes checked. The grant ends when you turn it off,
+change the mode or end the session. A previous version’s saved Turbo choice now starts in
+Smart, or **Ask for everything** at Safe. It does not silently grant access again.
 
 In Smart [a judge](safety.md#smart-and-its-judge) looks at steps that the rules cannot tell. When a project folder brings hooks or MCP servers, Eva [asks once whether you trust it](safety.md#do-you-trust-this-folder).
 
@@ -350,7 +352,7 @@ The computer's [safety level](safety.md#the-safety-level) (`eva level`) caps the
 - **Balanced:** Ask for everything, Ask for changes, Accept edits or Smart. New sessions start in [Smart](safety.md#smart-and-its-judge) with or without a second model. A saved choice still takes precedence.
 - **Turbo** also permits explicit Turbo trust. New projects start in Smart.
 
-A project's last choice wins over the starting mode; when the level no longer allows it, the session starts in the highest mode the level allows. Eva reads the level again for every request, so if you lower it while a session runs, the session drops to what the new level allows.
+A project's saved choice wins over the starting mode; when the level no longer allows it, the session starts in the highest mode the level allows. Eva reads the level again for every request, so if you lower it while a session runs, the session drops to what the new level allows.
 
 The computer must already allow Turbo for a Turbo launch. A step that you blocked in the agent's own settings stays blocked.
 
