@@ -32,6 +32,16 @@ const apps = new Map([
   ["github", "Repositories and issues · Access token"],
 ]);
 
+// These are narrower ways to read an app, not requirements for its other accounts.
+const cliMethods = new Map([
+  ["notion-cli", { provider: "notion", label: "Read one page with Notion CLI" }],
+  ["github-cli", { provider: "github", label: "Read one repository with GitHub CLI" }],
+]);
+
+export function cliMethod(plugin) {
+  return plugin.setup && !plugin.preview ? cliMethods.get(plugin.id) : null;
+}
+
 const categoryNames = new Map(Object.entries({
   "3d": "3D design", automation: "Automation", browser: "Browsers", business: "Business",
   chat: "Chat", cloud: "Cloud services", code: "Development", data: "Databases",
@@ -45,8 +55,12 @@ export function pluginCategory(plugin) {
 
 export function pluginGroups(plugins, grouped) {
   const byName = (a, b) => String(a.label || a.id).localeCompare(String(b.label || b.id));
-  const saved = [], available = [];
-  for (const p of plugins) (p.added || p.accounts?.length ? saved : available).push(p);
+  const saved = [], available = [], methods = [];
+  for (const p of plugins) {
+    if (p.added || p.accounts?.length) saved.push(p);
+    else if (cliMethod(p)) methods.push(p);
+    else available.push(p);
+  }
   const quick = grouped ? [...recommended.keys()].map(id =>
     available.find(p => p.id === id && p.setup?.missing_launcher !== "unsupported")).filter(Boolean) : [];
   const connections = grouped ? [...apps.keys()].map(id =>
@@ -62,6 +76,7 @@ export function pluginGroups(plugins, grouped) {
     ["Everyday apps", connections, apps],
     ["Quick picks", quick, recommended],
     ...[...categories].sort(([a], [b]) => a.localeCompare(b)),
+    ["Optional connections", methods.sort(byName)],
   ].filter(([, rows]) => rows.length);
 }
 
@@ -127,8 +142,59 @@ export function configNotice(account) {
     '" to the plugins list under [agents.eva] in eva.toml and restart Eva.');
 }
 
+export function cliChoice(plugin, alternatives, review) {
+  const option = alternatives.find(p => cliMethod(p)?.provider === plugin.id &&
+    !p.added && !p.accounts?.length && p.setup.missing_launcher !== "unsupported");
+  return option && el("button", { class: "btn sm quiet", type: "button", text: cliMethod(option).label,
+    attrs: { "data-plugin-alternative": option.id }, on: { click: () => review(option.id) } });
+}
+
+function cliGuide(plugin, onRetry, alternatives, review) {
+  const s = plugin.setup;
+  const guide = el("div", { class: "plugin-guide cli-guide" });
+  const provider = alternatives.find(p => p.id === cliMethod(plugin).provider);
+  const runtime = s.missing_launcher;
+  if (runtime) {
+    const name = LAUNCHER_NAMES[runtime] || runtime;
+    const host = { macos: "Mac", windows: "Windows computer", linux: "Linux computer" }[s.host_os] || "computer";
+    guide.append(el("p", { text: "Install " + name + " on the " + host + " running Eva, then check again.",
+        attrs: { role: "status" } }),
+      el("div", { class: "plugin-guide-meta" }, setupLink(s.launcher_docs_url, "Get " + name + " ↗"),
+        el("button", { class: "btn sm", type: "button", text: "Check again", attrs: { "data-check-launcher": "" },
+          on: { click: async () => {
+            await onRetry?.();
+            // Refresh replaces the row. Report an unchanged prerequisite
+            // there, or move to the sign-in check once the program is ready.
+            const row = document.querySelector('[data-plugin-id="' + plugin.id + '"][open]');
+            const retry = row?.querySelector("[data-check-launcher]");
+            if (retry) {
+              row.querySelector(".cli-guide [role=status]").textContent =
+                "Eva still can’t find " + name + ". If you just installed it, restart Eva and check again.";
+            }
+            if (document.activeElement === document.body) {
+              (retry || row?.querySelector("[data-check-notion-login], [data-check-github-login]"))?.focus({ preventScroll: true });
+            }
+          } } })));
+  } else {
+    if (s.scopes_note) guide.append(el("p", { text: s.scopes_note }));
+    if (s.warning) guide.append(el("p", { class: "hint", text: s.warning }));
+    guide.append(el("details", { class: "plugin-setup-more" },
+      el("summary", { text: "Sign-in and network details" }),
+      el("div", { class: "plugin-permission-options" },
+        el("ol", { class: "plugin-setup-steps" }, (plugin.setup_steps || []).slice(1).map(text => el("li", { text }))),
+        s.network, setupLink(s.docs_url, "Setup guide ↗"))));
+  }
+  if (provider && !provider.preview) {
+    guide.append(el("div", { class: "plugin-guide-meta" }, el("button", { class: "btn sm quiet",
+      type: "button", text: provider.accounts?.length ? "View saved " + provider.label : "Other ways to connect " + provider.label,
+      attrs: { "data-plugin-alternative": provider.id }, on: { click: () => review(provider.id) } })));
+  }
+  return guide;
+}
+
 export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   const s = plugin.setup;
+  if (cliMethod(plugin) && s.missing_launcher !== "unsupported") return cliGuide(plugin, onRetry, alternatives, review);
   const guide = el("div", { class: "plugin-guide" });
   const auth = { none: "No key", token: plugin.fields?.length && !plugin.fields.some(f => f.required) ? "Key optional" : "Key required", "server-login": "Sign in with provider" };
   const platform = { macos: "macOS", linux: "Linux", windows: "Windows" }[s.host_os];
@@ -197,11 +263,9 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   const otherOptions = {
     "firecrawl-local": [["firecrawl-free", "Use hosted Firecrawl"], ["free-search", "Find pages with Exa (optional)"]],
     "firecrawl-free": [["firecrawl-local", "Read pages locally"], ["firecrawl-cloud", "Use Firecrawl with an API key"], ["free-search", "Try Exa web search"]],
-    notion: [["notion-cli", "Use Notion CLI for one page"]],
-    "notion-cli": [["notion", "Use a Notion integration token"]],
-    github: [["github-cli", "Use GitHub CLI for one repository"]],
-    "github-cli": [["github", "Use a GitHub token for files and issues"]],
   }[plugin.id];
+  const cli = cliChoice(plugin, alternatives, review);
+  if (cli) guide.append(el("div", { class: "plugin-guide-meta" }, cli));
   if (Array.isArray(otherOptions)) {
     const choices = otherOptions.filter(([id]) => alternatives.some((p) => p.id === id && p.setup?.missing_launcher !== "unsupported"));
     if (choices.length) guide.append(el("div", { class: "plugin-guide-meta" },

@@ -16,8 +16,12 @@ import { clear, el } from "./dom.js";
 import { guardSavedText } from "./secrets.js";
 import { chip, commandBox, empty, icon, mark, notice, panel, skeleton } from "./components.js";
 import {
-  adapterActions, configNotice, launcherIssue, launcherNotice, offerAdapter, pluginCategory, pluginGroups, pluginSetupGuide,
+  adapterActions, cliChoice, cliMethod, configNotice, launcherIssue, launcherNotice, offerAdapter, pluginCategory, pluginGroups, pluginSetupGuide,
 } from "./plugin-setup.js";
+
+// Directory searches and display names are not sign-in fields. Keep secret inputs
+// separate so a password manager can still help with a real integration key.
+const plainText = { autocomplete: "off", spellcheck: "false", "data-1p-ignore": "", "data-lpignore": "true" };
 
 function pluginStateInfo(plugin) {
   const accounts = plugin.accounts || [];
@@ -179,7 +183,7 @@ function cliLoginControl(input, saving, notion) {
           fillInput(input, result.workspace_id);
           fillInput(connection, result.connection_id);
           message.textContent = result.workspace_name
-            ? "Connected to " + result.workspace_name + "." : "Workspace and connection verified.";
+            ? "Signed in to " + result.workspace_name + "." : "Workspace and connection verified.";
           return;
         }
         const login = result?.login;
@@ -272,6 +276,16 @@ function buildPluginAccountForm({
           label.reportValidity();
           return;
         }
+        // A blank workspace selects the default for the check only. Saving
+        // must always bind both IDs, even if the CLI later changes its default.
+        if (notionCli && !isEdit && ["workspace_id", "connection_id"].some(key => !notionId(state.fields?.[key]))) {
+          const check = form.querySelector("[data-check-notion-login]");
+          if (check) {
+            form.querySelector(".plugin-guide-meta [role=status]").textContent = "Check your Notion sign-in to fill both IDs before saving.";
+            check.focus();
+            return;
+          }
+        }
         for (const f of catalogFields) {
           if (!f || !f.key || !f.required) continue;
           if (f.secret) {
@@ -351,7 +365,7 @@ function buildPluginAccountForm({
           disabled: Boolean(saving),
           placeholder: "work",
           required: true,
-          attrs: { autocomplete: "off", spellcheck: "false", maxlength: preview ? 48 : null },
+          attrs: { ...plainText, maxlength: preview ? 48 : null },
           on: {
             input: (ev) => {
               ev.target.setCustomValidity("");
@@ -372,6 +386,12 @@ function buildPluginAccountForm({
     if (!field || !field.key) continue;
     const inputId = prefix + "-f-" + field.key;
     const isSecret = Boolean(field.secret);
+    const checkedId = notionCli && !isEdit && ["workspace_id", "connection_id"].includes(field.key);
+    const required = !fixedScope && field.required && !checkedId && !(isSecret && isEdit);
+    const help = checkedId ? field.key === "workspace_id"
+      ? "Leave blank to check the default workspace."
+      : "The sign-in check fills both IDs. Eva saves them with this page."
+      : fixedScope ? "" : field.help;
     const example = plugin.id === "blender" && field.key === "blender_path" && {
       macos: "/Applications/Blender.app",
       windows: "C:\\Program Files\\Blender Foundation\\Blender 5.3",
@@ -387,12 +407,13 @@ function buildPluginAccountForm({
       value: val,
       disabled: Boolean(saving),
       readOnly: fixedScope,
-      required: Boolean(!fixedScope && field.required && !(isSecret && isEdit)),
+      required: Boolean(required),
       placeholder:
         isSecret && isEdit
           ? "Leave blank to keep"
           : example || field.placeholder || (typeof field.default === "string" ? field.default : ""),
-      attrs: { autocomplete: "off", spellcheck: "false" },
+      attrs: { ...(isSecret ? { autocomplete: "off", spellcheck: "false" } : plainText),
+        "aria-describedby": help && !example ? inputId + "-help" : null },
       on: {
         input: (ev) => {
           if (fixedScope) return;
@@ -472,14 +493,14 @@ function buildPluginAccountForm({
           "label",
           { class: "field-label", attrs: { for: inputId } },
           field.label || field.key,
-          field.required && !(isSecret && isEdit)
+          required
             ? el("span", { class: "plugin-req-mark", text: " *" })
             : null,
         ),
         inputControl,
         example ? el("small", { class: "hint" },
           "Optional. Leave blank for documentation or if Eva can find Blender. Example on this host ", el("code", { text: example })) :
-          field.help ? el("small", { class: "hint", text: field.help }) : null,
+          help ? el("small", { class: "hint", id: inputId + "-help", text: help }) : null,
       ),
     );
   }
@@ -606,7 +627,7 @@ function buildPluginsSection({
     ...plugins.filter(p => !direct.has(p.id) || expandedPluginIds?.has(p.id))];
   const matches = words => words.filter(Boolean).join(" ").toLowerCase().includes(query);
   const results = !query ? list : list.flatMap(p => {
-    if (matches([p.label, p.id, p.vendor, p.summary, p.category, pluginCategory(p)])) return [p];
+    if (matches([p.label, p.id, p.vendor, p.summary, p.category, pluginCategory(p), cliMethod(p)?.label])) return [p];
     const accounts = (p.accounts || []).filter(a => matches([a.label, a.name, a.id, ...(a.allowed_tools || [])]));
     return accounts.length ? [{ ...p, accounts }] : [];
   });
@@ -624,7 +645,7 @@ function buildPluginsSection({
     el("div", {class:"app-search"}, icon("search"), el("input", {
       type: "search", id: "plugins-search-input", class: "plugins-search-input",
       placeholder: "Search apps and accounts", value: searchQuery || "",
-      attrs: { "aria-label": "Search plugins, accounts and tools" },
+      attrs: { ...plainText, "aria-label": "Search plugins, accounts and tools" },
       on: { input: ev => onSearchChange(ev.target.value) },
     })), select));
   if (examples) wrap.append(el("p", {
@@ -672,8 +693,10 @@ function buildPluginsSection({
 
   for (const [category, items, quick] of pluginGroups(listed.filter(p => !p.add), !query && !scope)) {
     const rows = el("div", { class: category === "Quick picks" ? "rows plugin-quick-tasks" : "rows" });
-    catalog.append(el("section", { class: "plugin-group" },
-      el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));
+    const optional = items.every(item => cliMethod(item) && !item.accounts?.length && !item.added);
+    catalog.append(el("section", { class: optional ? "plugin-group plugin-methods" : "plugin-group" },
+      el("h2", { class: optional ? "sr-only" : "plugin-list-heading" }, category,
+        items.length > 1 ? el("span", { text: String(items.length) }) : null), rows));
     for (const plugin of items) {
       if (plugin === desktopEntry) {
         rows.append(desktopRow(desktopJob));
@@ -682,6 +705,8 @@ function buildPluginsSection({
       const st = pluginStateInfo(plugin);
       const pluginId = plugin.id || plugin.label || "plugin";
       const accounts = pluginAccountsList(plugin);
+      const method = optional && cliMethod(plugin);
+      const needsProgram = cliMethod(plugin) && plugin.setup.missing_launcher;
       // For a new account this one offers the sign-in too. Neither can repair a sign-in.
       const unfinished = plugin.added && plugin.needs_key;
       const noCommand = unfinished && accounts.some(a => a.signed_in && a.needs_key);
@@ -703,7 +728,10 @@ function buildPluginsSection({
         const signIn = signInCard(plugin, addFormOpen);
         // The page of a connected app has its own setup.
         if (!plugin.preview && plugin.setup && !signIn && (addFormOpen || !accounts.length)) {
-          body.append(pluginSetupGuide(plugin, onRetry, list, review));
+          // A filtered CLI search can hide the ordinary account. Offer it
+          // only then, so a saved account is never presented as a second setup.
+          const choices = method && filtered.some(p => p.id === method.provider) ? [] : list;
+          body.append(pluginSetupGuide(plugin, onRetry, choices, review));
         }
         for (const account of accounts) body.append(el("a", { class: "plugin-account-link", href: appHref(account.id) },
           el("span", { text: account.label || account.name || plugin.label }), icon("chevron")));
@@ -712,10 +740,12 @@ function buildPluginsSection({
         const supported = plugin.setup?.missing_launcher !== "unsupported";
         if (signIn) {
           body.append(signIn);
+          const choice = cliChoice(plugin, list, review);
+          if (choice) body.append(el("div", { class: "plugin-guide-meta" }, choice));
           if (plugin.added && addFormOpen) body.append(el("div", { class: "plugin-add-bar" }, el("button", {
             class: "btn sm quiet", type: "button", text: "Close", on: { click: () => onCloseAccountForm(addFormKey) },
           })));
-        } else if (supported && addFormOpen) {
+        } else if (supported && addFormOpen && !needsProgram) {
           if (plugin.sign_in && !plugin.preview) body.append(el("div", { class: "plugin-add-bar" }, el("button", {
             class: "btn sm quiet", type: "button", text: "Sign in with the browser instead",
             on: { click: () => { byKey.delete(pluginId); onOpenAddAccount(plugin); } },
@@ -732,7 +762,7 @@ function buildPluginsSection({
               onCancel: plugin.added ? onCloseAccountForm : null,
             }),
           );
-        } else if (supported && plugin.id !== MY_CHROME) {
+        } else if (supported && plugin.id !== MY_CHROME && !needsProgram) {
           body.append(
             el(
               "div",
@@ -755,7 +785,7 @@ function buildPluginsSection({
       // Secondary collapsible CLI helper + Terminal jump (kept in disclosure body
       // so native <details> hides it while closed and tests/assistive tools can read it).
       // My Chrome takes one account, so its command has nothing left to do once added.
-      if (!trialPage && !plugin.preview && !noCommand && plugin.setup?.missing_launcher !== "unsupported" &&
+      if (!trialPage && !plugin.preview && !noCommand && !needsProgram && plugin.setup?.missing_launcher !== "unsupported" &&
           !(plugin.id === MY_CHROME && plugin.added)) body.append(
         el(
           "details",
@@ -786,11 +816,11 @@ function buildPluginsSection({
         class: "disclosure-summary is-no-mark",
         attrs: !plugin.added && plugin.setup?.missing_launcher !== "unsupported" ? { "data-plugin-setup": pluginId } : {},
       },
-      appMark(plugin), el("div", { class: "row-main" },
-        el("span", { class: "row-title", text: plugin.label || plugin.id || "Plugin" }),
-        summary ? el("span", { class: "row-meta", text: summary }) : null),
-      el("span", { class: "plugin-row-state" },
-        needsSetup ? chip(st.label, "warn") : accounts.length > 1 ? chip(accounts.length + " accounts") :
+      method ? null : appMark(plugin), el("div", { class: "row-main" },
+        el("span", { class: "row-title", text: method ? method.label : plugin.label || plugin.id || "Plugin" }),
+        summary && !method ? el("span", { class: "row-meta", text: summary }) : null),
+      method ? el("span", { class: "row-meta", text: "Optional" }) : el("span", { class: "plugin-row-state" },
+        needsSetup && !isOpen ? chip(st.label, accounts.length ? "warn" : "") : accounts.length > 1 ? chip(accounts.length + " accounts") :
           plugin.preview || isOpen ? null : el("span", { class: "plugin-row-action", text: accounts.length ? "Manage" : "Add" }))), body);
       if (onTogglePlugin) {
         // Native toggle runs in a later task. A pending tools refresh can
@@ -1555,15 +1585,11 @@ export function renderPlugins(root, props) {
   const start = firstSetup && !pluginFormSavingKey && !error && !searchQuery && (!category || category === "new")
     ? pluginSetupButton(plugins, changed) : null;
   const page = el("div", { class: "view plugins-hub" },
-    el("div", { class: "page-head" },
-      el("div", { class: "page-head-main" },
-        el("h1", { class: "title", text: "Connectors", tabindex: -1 }),
-        el("a", { class:"link all-tools", href:"#/connections", text:"All tools" }),
-        el("a", { class:"link all-tools", href:"#/models", text:"Models" }),
-        el("a", { class:"link all-tools", href:"#/machines", text:"Computers" })),
-      el("div", { class: "page-head-actions" },
-        fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" }) : null,
-        start, addMcp)));
+    el("h1", { class: "sr-only", text: "Connectors", attrs: { tabindex: "-1" } }));
+  const related = el("nav", { class: "connector-links", attrs: { "aria-label": "Related settings" } },
+    el("a", { class:"link", href:"#/connections", text:"All tools" }),
+    el("a", { class:"link", href:"#/models", text:"Models" }),
+    el("a", { class:"link", href:"#/machines", text:"Computers" }));
 
   if (loading && !pluginsData && !kitsData) {
     const loadPanel = panel("Loading plugins");
@@ -1580,7 +1606,7 @@ export function renderPlugins(root, props) {
       text: "Try again",
       on: { click: onRetry },
     });
-    page.append(notice("danger", error, { title: "Could not load plugins", actions: [retryBtn] }));
+    page.append(notice("danger", error, { title: "Could not load plugins", actions: [retryBtn] }), related);
     root.append(page);
     return;
   }
@@ -1638,7 +1664,10 @@ export function renderPlugins(root, props) {
     nav.children[target].focus();
     nav.children[target].click();
   });
-  page.append(el("div", { class: "plugin-nav" }, nav));
+  page.append(el("div", { class: "plugin-nav" }, nav,
+    el("div", { class: "page-head-actions" },
+      fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" }) : null,
+      start, addMcp)));
   if (activeTab === "kits") page.dataset.category = category;
   if (activeTab === "kits") {
     if (kitsLoading && !kitsData) {
@@ -1709,7 +1738,8 @@ export function renderPlugins(root, props) {
     );
   }
 
-  if (activeTab !== "kits") {
+  page.append(related);
+  if (activeTab !== "kits" && !searchQuery?.trim() && !category) {
     const tools = el("div", {class:"connector-extras"}, videoAbility(),
       !trialPage ? el("a", { class:"plugin-terminal", id:"plugins-open-terminal",
         href:"#/terminal?preset=eva-plugins-list", text:"Open in Terminal" }) : null);

@@ -516,6 +516,9 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
   const project = () => field("Start new chats in",select("Start new chats in",projectChoices,o.project,id=>{o.project=id;requestedSources="";}),
     o.project ? projects.find(p=>p.id===o.project)?.folder || "Select an available project." : "Use this agent’s workspace or choose a project folder.");
   const staged = new Set(typed?.staged || []);
+  // Only retire hosted note drafts that actually entered the saved notebook.
+  // Private note text is kept in memory and does not survive a browser restart.
+  const stagedNotes = new Set(kept?.held?.stagedNotes || []);
   let proposal = null;
   let importedNotes = kept?.held ? kept.held.importedNotes : template?.memory;
   function preview(item) {
@@ -544,6 +547,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     else {
       const key=kind==="fact"?"facts":"preferences";
       edit.memory[key]=add(edit.memory[key]);
+      stagedNotes.add(item.id);
     }
     staged.add(item.id);
     proposal=null;
@@ -585,6 +589,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
       sub("Saved where Eva runs and sent to the selected model in your direct chats with this agent, across its projects. Leave out passwords and private keys. Templates exclude these notes by default."),
       write("preferences","Your preferences","How you like to work, preferred language or level of detail…",1375),
       write("facts","Facts and decisions","Useful context for future conversations…",2200));
+    if(proposal && proposal.draft.kind!=="instructions") memory.prepend(review(proposal,addToEditor));
     if (notesOnly) {
       memory.append(note("The hub saves only these two notes. Change other agent settings on the computer running Eva."));
       return;
@@ -605,7 +610,6 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
         for (const key of ["preferences","facts"]) book[key]=[book[key],importedNotes[key]].filter(Boolean).join("\n\n");
         importedNotes=null;showMemory();
       }),action("Skip notes",()=>{importedNotes=null;showMemory();},"quiet"))));
-    if(proposal && proposal.draft.kind!=="instructions") memory.prepend(review(proposal,addToEditor));
   }
   async function getMemory() {
     if (edit.memory) return showMemory();
@@ -688,7 +692,12 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
           method:"PUT", redirect:"error", headers:{"X-Eva-Agent":"active"},
           body:{revision:edit.revision, preferences:edit.memory.preferences, facts:edit.memory.facts},
         }));
-        ui.close(); done(result.id,"Notes saved.");
+        let message = "Notes saved.";
+        if (stagedNotes.size) {
+          try { await discardSuggestions(result.id,[...stagedNotes]); }
+          catch { message+=" Open Suggestions to check the original draft."; }
+        }
+        ui.close(); done(result.id,message);
       } catch(e) {
         notice.replaceChildren(note(failure(e),"error"));
       } finally { saving = button.disabled = ui.body.inert = false; }
@@ -751,7 +760,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
       machine:o.screen==="off" ? "" : o.machine, fallbacks:o.fallbacks?.length ? o.fallbacks : null,
       worker_model:o.worker_model?.engine ? o.worker_model : null}],
     // Private notes never leave this page's memory.
-    held:() => ({template,importedNotes,notesOnly,memory:edit.memory && {...edit.memory}}),
+    held:() => ({template,importedNotes,notesOnly,stagedNotes:[...stagedNotes],memory:edit.memory && {...edit.memory}}),
   });
   if (typed) {
     restoreScroll(ui.body,typed.scroll);

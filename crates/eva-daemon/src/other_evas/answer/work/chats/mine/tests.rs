@@ -465,3 +465,13 @@ async fn measure_10k_chats_200k_messages() {
     times.sort_by(|a, b| a.total_cmp(b));
     eprintln!("BENCH_10K_200K_MS: first={first_ms:.2} median={:.2} runs={times:?}", times[2]);
 }
+
+#[test]
+fn failed_run_in_the_sidebar_shows_the_reason_without_repeating_the_run_id() {
+    let payload = serde_json::json!({"wb_run_id": "run-demo"});
+    let title = crate::wb_plugin::workbench_card_title("failed", "run-demo", "demo-repo");
+    let body = crate::wb_plugin::format_failure_card_body("run-demo", "demo-repo", "A test failed.");
+    assert_eq!(card_lines("wb_failure", &title, &body, &payload), ("demo-repo · Run failed".into(), "A test failed."));
+    assert_eq!(card_lines("wb_failure", "Run failed: run-demo", "Check the changes.", &payload), ("Run failed".into(), "Check the changes."));
+    assert_eq!(card_lines("other", &title, "Review this.\nReason: detail", &payload), (title.clone(), "Review this."));
+}

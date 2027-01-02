@@ -63,8 +63,10 @@ export function sessionAsking(onChange) {
       const limited = known && value !== access.trust_mode;
       const note = [limited && "The computer limits this session’s saved access.", access?.counts].filter(Boolean).join(" ");
       const watch = live ? { ...asking, refresh: () => Promise.all([asking.refresh(), send()]) } : asking;
+      // A redraw can show the new mode before the allowance check returns.
+      // Keep the picker locked with Send until both parts of the change finish.
       return modeButton({ id: button, options: known ? access.options : [{ id: "own", label: own, description: "Chosen when the session started", allowed: true }],
-        level: known ? access.level || level : "", value, usual: limited, saved: value === "turbo", watch, note, saving, onPlan() {},
+        level: known ? access.level || level : "", value, usual: limited, saved: value === "turbo", watch, note, saving, disabled: saving, onPlan() {},
         onPick: (mode) => { if (saving || asking.busy) return; saving = true; asking.error = ""; onChange(); send({ method: "POST", body: { trust_mode: mode } }); } });
     },
   };

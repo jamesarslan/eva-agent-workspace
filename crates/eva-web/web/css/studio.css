@@ -206,6 +206,44 @@ a.tool-row:hover { background:var(--surface-hover); }
 .tool-row > :last-child { flex:none; }
 .tool-on, .tool-switch { display:inline-flex; gap:8px; align-items:center; min-height:44px; font-size:var(--text-sm); }
 .tool-on { color:var(--ok-text); }
+.connections-page { max-width:1040px; container-type:inline-size; }
+.connections-page .studio-mast { margin-bottom:22px; gap:8px; }
+.connections-page .studio-mast .studio-row { gap:4px; }
+.tools-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px; }
+.tools-columns .studio-heading { margin:0 0 10px; }
+.tools-columns h2 { font-size:var(--text-lg); }
+.tools-columns .tool-list { border-radius:12px; }
+.tools-columns .tool-list > li { min-height:76px; }
+.tools-columns .tool-row { min-height:inherit; gap:12px; padding:12px 16px; }
+.tools-columns .studio-stack { gap:1px; }
+.tools-columns .studio-sub { font-size:var(--text-sm); }
+.tools-columns .tool-on { color:var(--text-muted); font-size:var(--text-xs); }
+.tools-columns .tool-switch { min-height:44px; }
+.tools-columns .tool-switch > input { width:100%; height:100%; }
+.tools-columns .tool-switch > input:disabled { cursor:default; }
+.tools-columns .tool-destination {
+  width:100%; text-align:start; cursor:pointer; font:inherit; border:0; border-radius:0;
+  background:transparent; color:inherit; text-decoration:none;
+}
+.tools-columns .tool-destination > .icon:last-child { transform:rotate(-90deg); }
+.tools-columns li:first-child .tool-destination { border-radius:12px 12px 0 0; }
+.tools-columns li:last-child .tool-destination { border-radius:0 0 12px 12px; }
+.tools-columns .tool-destination:hover { background:var(--surface-hover); }
+.tools-columns .tool-destination:is(:hover,:focus-visible) > .icon { color:var(--accent); }
+.connections-page .tools-apps:has(> .studio-stack:empty) { display:none; }
+@container (max-width: 820px) {
+  .tools-columns { grid-template-columns:1fr; gap:22px; }
+  .tools-columns .tool-list > li { min-height:64px; }
+  .tools-columns .tool-row { padding:10px 12px; }
+}
+@container (max-width: 500px) {
+  .connections-page .studio-mast { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .connections-page .studio-mast .studio-row { display:contents; }
+  .connections-page .studio-mast .studio-action { font-size:var(--text-sm); padding:6px; min-height:44px; }
+  .connections-page .studio-mast > button { grid-column:2; grid-row:1; }
+  .tools-columns .tool-row { gap:9px; }
+  .tools-columns .studio-action { padding-inline:4px; min-height:44px; }
+}
 .tools-apps { margin-top:14px; scroll-margin-top:12px; display:grid; gap:4px; }
 .tools-apps:focus { outline:none; }
 .tool-guide .studio-nav { align-self:stretch; }

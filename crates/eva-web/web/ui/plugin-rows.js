@@ -162,8 +162,9 @@ export function yourPlugins(plugins, options) {
   if (!rows.length) return null;
   rows.sort((a, b) => a.account.label.localeCompare(b.account.label));
   const compact = options.showAll && rows.length > 3;
-  const more = compact ? action("See all " + rows.length, options.showAll, "quiet") : chip(String(rows.length));
+  const more = compact ? action("See all " + rows.length, options.showAll, "quiet") :
+    rows.length > 1 ? chip(String(rows.length)) : null;
   return el("section", { class: "studio your-plugins", attrs: { "aria-label": "Your apps" } },
-    head("Saved accounts", more),
+    head(rows.length === 1 ? "Saved account" : "Saved accounts", more),
     ...(compact ? rows.slice(0, 3) : rows).map(({ plugin, account }) => accountRow(plugin, account, options)));
 }

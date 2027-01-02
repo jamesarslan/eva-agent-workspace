@@ -582,6 +582,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_verified_chat_or_work_owner_can_review_hosted_suggestions() {
+        use crate::agent_spaces::suggestions::{handle, Pending, Request};
+        use axum::{extract::{Path, State}, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), Some("owner@example.com"));
+        let (owner, mut h) = browser();
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        Arc::make_mut(&mut st.cfg).server.browser_access = Some(owner.clone());
+        st.db.direct_chat = true;
+        let reply = st.db.append_message("eva", "assistant", "demo", "Review").unwrap();
+        let item = Pending::default();
+        item.stage_note(&st.db, "Reports", "Use short summaries.", "preference").unwrap();
+        item.publish(&st.db, "eva", "", reply.id).unwrap();
+        let list = || Request::List { message: None };
+        let post = |state: &crate::AppState, peer, headers, body| {
+            handle(State(state.clone()), peer, headers, Path("eva".into()), Json(body))
+        };
+        assert_eq!(post(&st, peer, h.clone(), list()).await.status(), 403);
+        Arc::make_mut(&mut st.cfg).server.chat_access = Some(owner.clone());
+        for missing in ["origin", "x-eva-agent", "x-eva-browser", "cf-access-jwt-assertion"] {
+            let mut denied = h.clone();
+            denied.remove(missing);
+            assert_eq!(post(&st, peer, denied, list()).await.status(), 403, "{missing}");
+        }
+        let mut forged = h.clone();
+        let other = assertion(json!({"email":"other@example.com"}));
+        forged.insert("cf-access-jwt-assertion", other.parse().unwrap());
+        assert_eq!(post(&st, peer, forged.clone(), list()).await.status(), 403);
+        let outside = Some(Extension(ConnectInfo("192.0.2.10:4310".parse().unwrap())));
+        assert_eq!(post(&st, outside, h.clone(), list()).await.status(), 403);
+        let mut mobile = h.clone();
+        mobile.insert("user-agent", "Mozilla/5.0 Mobile".parse().unwrap());
+        let result = post(&st, peer, mobile, list()).await;
+        assert_eq!(result.status(), 200);
+        assert_eq!(result.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(result.into_body(), 4096).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["hosted"], true);
+        assert_eq!(data["items"][0]["draft"]["title"], "Reports");
+        let key = data["items"][0]["id"].as_str().unwrap();
+        let apply = Request::Apply { id: key.into(), was: Default::default(), setup: None };
+        assert_eq!(post(&st, peer, h.clone(), apply).await.status(), 403);
+        let dismiss = || Request::Dismiss { ids: vec![key.into()] };
+        assert_eq!(post(&st, peer, forged, dismiss()).await.status(), 403);
+        let cfg = Arc::make_mut(&mut st.cfg);
+        cfg.server.chat_access = None;
+        cfg.server.work_access = Some(owner);
+        assert_eq!(post(&st, peer, h.clone(), dismiss()).await.status(), 403);
+        eva_worklevel::set(dir.path(), WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+        let pending = || st.db.open_conn().unwrap().query_row(
+            "SELECT count(*) FROM agent_suggestions WHERE id=?1", [key], |r| r.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(pending(), 1);
+        assert_eq!(post(&st, peer, h, dismiss()).await.status(), 200);
+        assert_eq!(pending(), 0);
+    }
+
+    #[tokio::test]
     async fn verified_hub_owner_can_read_usage_and_edit_only_agent_notes() {
         use crate::{agent_spaces, agent_usage};
         use axum::{

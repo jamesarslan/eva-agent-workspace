@@ -1599,7 +1599,7 @@ function refreshCurrentView() {
   } else if (state.route.name === "usage") {
     document.getElementById("refresh-usage")?.click();
   } else if (state.route.name === "connections") {
-    document.getElementById("refresh-connections")?.click();
+    document.querySelector(".connections-page")?.dispatchEvent(new Event("eva:refresh-tools"));
   } else if (state.route.name === "templates") {
     loadTemplates();
     if (state.templateSelectedId && !state.templateDetail) openTemplateDetail(state.templateSelectedId);
@@ -3818,8 +3818,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         renderCurrentRoute();
       },
       onRetry: () => {
-        if (state.pluginsTab === "kits") loadKits({ fresh: true });
-        else loadPlugins({ fresh: true });
+        if (state.pluginsTab === "kits") return loadKits({ fresh: true });
+        return loadPlugins({ fresh: true });
       },
       ...customMcpSectionProps(),
     });
@@ -3904,6 +3904,16 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     if (viewHost) viewHost.scrollTop = prevHostScroll;
   }
   if (name === "chat") placeConversation(moveFocus);
+  if (name === "models" && params.focus === "images") {
+    const images = host.querySelector("#models-images");
+    if (images) {
+      // Inventory and account rows arrive asynchronously. Keep the requested
+      // controls first so they stay visible while the rest of the page settles.
+      images.parentElement.prepend(images);
+      images.open = true;
+      if (moveFocus) images.querySelector("summary").focus({ preventScroll: true });
+    }
+  }
   // Follow a Today link once, when its panel exists. Never steal focus again on refresh.
   if (name === "factories" && params.focus === "proofs" && !state.proofsLoading && !state.factoriesLoading) {
     const ledger = $("factory-proof-ledger");
@@ -12360,7 +12370,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
   // project path belongs in the Models link. Preserve it across its tabs.
   if (state.needsSignIn || state.route.name !== "models") state.modelsReturn = null;
   else if (previous.name === "chat") state.modelsReturn = { text: "Back to Chat", href: "#/" };
-  else if (previous.name === "connections") state.modelsReturn = { text: "Back to Connections", href: "#/connections" };
+  else if (previous.name === "connections") state.modelsReturn = { text: "Back to Tools", href: "#/connections" };
   else if (previous.name === "work") {
     const { project, session, launch } = previous.params;
     const suffix = session ? "/s/" + encodeURIComponent(session) : project ? "/p/" + encodeURIComponent(project) : "";

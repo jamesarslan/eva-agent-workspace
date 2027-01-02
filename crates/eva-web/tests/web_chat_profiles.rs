@@ -505,6 +505,11 @@ fn agent_hub_finds_pending_agents_opens_their_chat_and_refreshes_in_place() {
 }
 
 #[test]
+fn hosted_suggestions_explain_access_and_keep_drafts_until_notes_are_saved() {
+    check_viewports(include_str!("fixtures/agent-suggestions.js"), "Hosted suggestion review");
+}
+
+#[test]
 fn agent_workspace_preserves_permissions_skills_and_model_order() {
     check_viewports(include_str!("fixtures/agent-workspaces.js"), "Agent project and model settings");
 }

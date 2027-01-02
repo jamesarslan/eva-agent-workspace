@@ -3600,7 +3600,7 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     const decisions = [], changes = [], access = [];
     const detailPath = workPath + "/ws_demo1";
     const nativePath = workPath + "/ws_demo2";
-    let answerAccess;
+    let answerAccess, finishChecking;
     const ask = (id, more = {}) => ({ request_id: id, tool_name: "run_command", summary: "Run a command", command: "cargo test -p " + id,
       folder: "/home/user/demo-repo", covered: true, session_allow_key: null, reason: "This is not a known check.", ...more });
     let waiting = [ask("one"), ask("two", { summary: "run: cargo test -p two, for up to 5 minutes" }), ask("force", { command: "git push --force", covered: false, irreversible: true, session_allow_key: null })];
@@ -3608,6 +3608,9 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     window.fetch = async (target, options = {}) => {
       const url = new URL(target, location.href), method = options.method || "GET";
       if (url.pathname === "/api/asking-off") {
+        if (method === "GET" && access.at(-1) === "ask" && !finishChecking) {
+          await new Promise(resolve => { finishChecking = resolve; });
+        }
         const body = options.body ? JSON.parse(options.body) : null;
         if (method !== "GET") changes.push([method, body?.session_id || url.searchParams.get("session_id"), body?.understood, body?.in_my_name, body?.deletes]);
         if (method === "POST") {
@@ -3763,7 +3766,17 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     await waitForState(() => mode() === "everything" && row("turn-off"), "CLI Turbo without a temporary grant");
     expect(query("#work-access-card").textContent.includes("Turbo still follows"), "missing computer level");
     await boxKit.pick("work-access", "ask");
-    await waitForState(() => mode() === "ask", "leave saved Turbo");
+    // Typing redraws the composer between the mode confirmation and the
+    // follow-up check of the session's temporary allowance.
+    await waitForState(() => finishChecking, "allowance check after leaving Turbo");
+    const editor = query("#work-composer-input");
+    editor.value = "Wait for the access check";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(query("#work-access").disabled && query("#work-send").disabled, "the mode or Send unlocked during the allowance check");
+    query("#work-access").click();
+    expect(!boxKit.card("work-access"), "the menu reopened before the allowance check finished");
+    finishChecking();
+    await waitForState(() => mode() === "ask" && !query("#work-access").disabled, "leave saved Turbo");
     const last = () => localStorage.getItem("eva.mode.last");
     localStorage.setItem("eva.mode.last", "ask");
     let reply;
@@ -3771,7 +3784,6 @@ fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
     await boxKit.pick("work-access", "experienced_engineer");
     await waitForState(() => reply, "the pending access change");
     expect(mode() === "ask" && last() === "ask", "an unconfirmed mode was remembered");
-    const editor = query("#work-composer-input");
     editor.value = "Wait for the access check";
     editor.dispatchEvent(new Event("input", { bubbles: true }));
     expect(query("#work-send").disabled, "could send before the mode changed");
