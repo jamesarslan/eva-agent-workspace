@@ -151,8 +151,8 @@ pub(super) fn allowed_here(spot: &Spot) -> Option<Allowed> {
         Asks::Nobody => None,
     };
     #[cfg(feature = "full")]
-    if matches!(spot.modes, shared::Modes::Sent(..)) {
-        return Some(current.unwrap_or_default().or(shared::mode_now(spot, &crate::eva_data_dir()).ok()?));
+    if let shared::Modes::Sent(mode, usual) = &spot.modes {
+        return Some(current.unwrap_or_default().or(shared::sent_mode(mode, *usual, &crate::eva_data_dir())));
     }
     current
 }

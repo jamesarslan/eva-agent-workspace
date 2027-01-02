@@ -479,6 +479,16 @@ fn says(mode: Mode, surface: Surface) -> &'static str {
 const ROUND: [Mode; 4] = [Mode::Strict, Mode::Changes, Mode::Edits, Mode::Smart];
 const NEEDS_BALANCED: &str = "The other modes need the level Balanced. /mode offers to raise it.";
 
+fn named_mode(word: &str) -> Option<Mode> {
+    match word {
+        "ask" | "everything" | "strict" | "ask for everything" => Some(Mode::Strict),
+        "changes" | "ask for changes" => Some(Mode::Changes),
+        "edits" | "accept edits" => Some(Mode::Edits),
+        "smart" | "experienced_engineer" => Some(Mode::Smart),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "full")]
 fn sent_as(mode: Mode) -> &'static str {
     match mode {
@@ -562,7 +572,13 @@ fn of_session(spot: &Spot, method: &str, body: Option<&Value>) -> Result<Value, 
 }
 
 /// What Eva does here without a question, in the words that stand below the input.
-pub(super) fn asks_now(spot: &Spot, data: &std::path::Path) -> String {
+pub(super) fn asks_now(spot: &Spot, _data: &std::path::Path) -> String {
+    #[cfg(feature = "full")]
+    if matches!(spot.modes, Modes::Session) {
+        return of_session(spot, "GET", None).map(|state| {
+            if state["everything"] == true { "Allow everything".into() } else { text(&state, "access").to_string() }
+        }).unwrap_or_default();
+    }
     let now = match &spot.asks {
         Asks::Local(asking) => asking.now().words,
         #[cfg(feature = "full")]
@@ -570,31 +586,122 @@ pub(super) fn asks_now(spot: &Spot, data: &std::path::Path) -> String {
         #[cfg(feature = "full")]
         Asks::Nobody => String::new(),
     };
-    if now.is_empty() { mode_now(spot, data).map(|mode| mode.label().to_string()).unwrap_or_default() } else { now }
+    if !now.is_empty() {
+        return now;
+    }
+    match &spot.modes {
+        Modes::Local(asking) => asking.mode().label().into(),
+        #[cfg(feature = "full")]
+        Modes::Sent(mode, usual) => sent_mode(mode, *usual, _data).label().into(),
+        _ => String::new(),
+    }
 }
 
-/// The mode that counts here now, or why there is none.
-pub(in crate::chat) fn mode_now(spot: &Spot, _data: &std::path::Path) -> Result<Mode, String> {
-    Ok(match &spot.modes {
-        Modes::None(why) => return Err(why.to_string()),
-        #[cfg(feature = "full")]
-        Modes::Sent(..) if !may_choose(_data) => Mode::Strict,
-        #[cfg(feature = "full")]
-        Modes::Sent(mode, usual) => mode.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(*usual),
-        Modes::Local(asking) => asking.mode(),
-        #[cfg(feature = "full")]
-        Modes::Session => {
-            let found = of_session(spot, "GET", None)?;
-            let now = [text(&found, "current"), text(&found, "trust_mode")].into_iter().find(|now| !now.is_empty()).unwrap_or_default();
-            match now {
-                "strict" => Mode::Strict,
-                "edits" => Mode::Edits,
-                "experienced_engineer" => Mode::Smart,
-                "turbo" => Mode::Everything(Default::default()),
-                _ => Mode::Changes,
+#[cfg(feature = "full")]
+pub(in crate::chat) fn sent_mode(mode: &Mutex<Option<Mode>>, usual: Mode, data: &std::path::Path) -> Mode {
+    if !may_choose(data) { Mode::Strict } else { mode.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(usual) }
+}
+
+/// The agent, not a local list of chat modes, decides which options a Work
+/// session has and when they take effect. Allow everything has its own check.
+#[cfg(feature = "full")]
+fn work_mode<K: Keys, W: Write>(screen: &mut Screen<K, W>, spot: &Spot, wanted: &str, data: &std::path::Path) -> io::Result<()> {
+    let state = match of_session(spot, "GET", None) {
+        Ok(state) => state,
+        Err(why) => return screen.say(&why, Paint::bad),
+    };
+    let Some(options) = state["options"].as_array() else {
+        return screen.say("Update the Eva server to see this session's permissions.", Paint::bad);
+    };
+    let wanted = wanted.to_ascii_lowercase();
+    if wanted == "status" || options.is_empty() {
+        return screen.say(&work_cmd::access_summary(&state), Paint::dim);
+    }
+    if matches!(wanted.as_str(), "allow" | "allow everything") {
+        return match everything(screen, spot)? {
+            Some(all) => allow_everything(screen, all),
+            None => screen.say("Allow everything is not offered here.", Paint::dim),
+        };
+    }
+
+    // Only normal modes go through /access. Never turn a new or dangerous
+    // option from the server into a keyboard shortcut to give more access.
+    let ids = ["read_only", "strict", "ask", "edits", "experienced_engineer"];
+    let find = |id: &str| options.iter().find(|row| row["id"] == id && row["dangerous"] != true);
+    let current = text(&state, "effective_trust_mode");
+    let safe = state["level"] == "safe" && eva_worklevel::current_level(data) == WorkLevel::Safe;
+    let to = match wanted.as_str() {
+        "" => {
+            screen.say(&work_cmd::access_summary(&state), Paint::dim)?;
+            let rows: Vec<_> = ids.iter().filter_map(|id| find(id)).collect();
+            if rows.is_empty() {
+                return screen.say("There is no access mode to choose here.", Paint::dim);
+            }
+            let mut items: Vec<_> = rows.iter().map(|row| {
+                let mut item = Item::new(text(row, "label"), text(row, "description"));
+                if row["allowed"] != true && !safe {
+                    item.blocked = text(row, "reason").to_string();
+                }
+                item
+            }).collect();
+            let at = rows.iter().position(|row| row["id"] == current).unwrap_or(0);
+            let all = everything(screen, spot)?;
+            if all.is_some() {
+                items.push(Item::new("Allow everything", Mode::Everything(Default::default()).line()));
+            }
+            let Some(chosen) = screen.pick("Access for this session only", Picker::new(items, at), false)?.made() else { return Ok(()) };
+            match rows.get(chosen[0]).copied() {
+                Some(row) => text(row, "id"),
+                None => return match all {
+                    Some(all) => allow_everything(screen, all),
+                    None => Ok(()),
+                },
             }
         }
-    })
+        // Shift+Tab never switches a session out of Read only or into Allow everything.
+        "next" if state["everything"] == true => return ask_again(screen, spot),
+        "next" if current == "read_only" => return screen.say("Read only. Type /mode to change access for this session.", Paint::dim),
+        "next" => {
+            let at = ids.iter().position(|id| *id == current).unwrap_or(0);
+            let next = ids[at + 1..].iter().chain(&ids[1..]).copied()
+                .find(|id| find(id).is_some_and(|row| row["allowed"] == true));
+            match next {
+                Some(id) if id != current => id,
+                _ => return screen.say(&work_cmd::access_summary(&state), Paint::dim),
+            }
+        }
+        "read-only" | "read_only" | "read only" => "read_only",
+        word => match named_mode(word) {
+            Some(mode) => sent_as(mode),
+            None => return screen.say("Type /mode for this session's choices or /mode status to see its access.", Paint::dim),
+        },
+    };
+    let Some(option) = find(to) else {
+        return screen.say("That mode is not available here. Type /mode to see this session's choices.", Paint::dim);
+    };
+    let rank = |id: &str| ids.iter().position(|name| *name == id);
+    if (rank(to) > rank(current) || option["allowed"] != true) && !person::only(screen, person::gives_more)? {
+        return Ok(());
+    }
+    if option["allowed"] != true {
+        let raise = ROUND.into_iter().find(|mode| sent_as(*mode) == to && *mode != Mode::Strict);
+        let Some(mode) = raise.filter(|_| safe && option["allowed"] == false) else {
+            return screen.say(text(option, "reason"), Paint::warn);
+        };
+        if !raise_for(screen, mode, data)? {
+            return Ok(());
+        }
+    }
+
+    // The server checks the request and ends prior grants in the same operation.
+    // A refused change must not revoke them or claim that a different mode is active.
+    match of_session(spot, "POST", Some(&json!({"trust_mode": to}))) {
+        Ok(after) if after["trust_mode"] == to && after["everything"] == false => {
+            screen.say(&work_cmd::access_summary(&after), Paint::dim)
+        }
+        Ok(_) => screen.say("Eva did not confirm the change. Type /mode status to check access.", Paint::warn),
+        Err(why) => screen.say(&why, Paint::bad),
+    }
 }
 
 pub(crate) fn mode<K: Keys, W: Write>(screen: &mut Screen<K, W>, spot: &Spot, wanted: &str) -> io::Result<()> {
@@ -617,19 +724,24 @@ fn mode_in<K: Keys, W: Write>(screen: &mut Screen<K, W>, spot: &Spot, wanted: &s
         return match &spot.asks {
             Asks::Local(asking) => full(screen, spot, asking, more.trim().trim_start_matches("access").trim()),
             #[cfg(feature = "full")]
+            _ if matches!(spot.modes, Modes::Session) => screen.say("Full access is not available in Work. Type /mode for this session's choices.", Paint::dim),
+            #[cfg(feature = "full")]
             _ => screen.say("Full access is for a conversation that eva has in a folder: type eva --yolo there.", Paint::dim),
         };
     }
-    #[cfg(feature = "full")]
-    let chosen_here = matches!(spot.modes, Modes::Sent(..) | Modes::Local(_));
-    #[cfg(not(feature = "full"))]
-    let chosen_here = matches!(spot.modes, Modes::Local(_));
-    if chosen_here {
-        person::known(screen)?;
-    }
-    let now = match mode_now(spot, data) {
-        Ok(now) => now,
-        Err(why) => return screen.say(&why, if matches!(spot.modes, Modes::None(_)) { Paint::dim } else { Paint::bad }),
+    let now = match &spot.modes {
+        Modes::None(why) => return screen.say(why, Paint::dim),
+        #[cfg(feature = "full")]
+        Modes::Session => return work_mode(screen, spot, wanted, data),
+        #[cfg(feature = "full")]
+        Modes::Sent(mode, usual) => {
+            person::known(screen)?;
+            sent_mode(mode, *usual, data)
+        }
+        Modes::Local(asking) => {
+            person::known(screen)?;
+            asking.mode()
+        }
     };
     let safe = eva_worklevel::current_level(data) < WorkLevel::Balanced;
     let at = ROUND.iter().position(|mode| *mode == now);
@@ -689,14 +801,7 @@ fn mode_in<K: Keys, W: Write>(screen: &mut Screen<K, W>, spot: &Spot, wanted: &s
                     None => screen.say("Allow everything is not offered here.", Paint::dim),
                 };
             }
-            let found = match word.as_str() {
-                "ask" | "everything" | "strict" | "ask for everything" => Some(Mode::Strict),
-                "changes" | "ask for changes" => Some(Mode::Changes),
-                "edits" | "accept edits" => Some(Mode::Edits),
-                "smart" | "experienced_engineer" => Some(Mode::Smart),
-                _ => None,
-            };
-            match found {
+            match named_mode(&word) {
                 Some(mode) => mode,
                 None => return screen.say("Type /mode ask, /mode changes, /mode edits, /mode smart, /mode allow or /mode full. These say what Eva asks you about.", Paint::dim),
             }
@@ -712,14 +817,7 @@ fn mode_in<K: Keys, W: Write>(screen: &mut Screen<K, W>, spot: &Spot, wanted: &s
     }
     // Chat changes the mode and ends its old grants in a single request. A
     // rejected choice must not change the mode shown for the running turn.
-    #[cfg(feature = "full")]
-    if let (Modes::Session, Asks::Eva(asking)) = (&spot.modes, &spot.asks) {
-        if let Err(why) = asking.ask_again() {
-            return screen.say(&why, Paint::bad);
-        }
-    }
     let when = match &spot.modes {
-        Modes::None(_) => "",
         #[cfg(feature = "full")]
         Modes::Sent(mode, _) => {
             // The chat keeps it, also when no message follows. A new chat gets it with its first one.
@@ -743,13 +841,7 @@ fn mode_in<K: Keys, W: Write>(screen: &mut Screen<K, W>, spot: &Spot, wanted: &s
             }
             ""
         }
-        #[cfg(feature = "full")]
-        Modes::Session => {
-            if let Err(why) = of_session(spot, "POST", Some(&json!({"trust_mode": sent_as(to)}))) {
-                return screen.say(&why, Paint::bad);
-            }
-            ""
-        }
+        _ => unreachable!("only a chat or a local conversation uses this menu"),
     };
     let gap = if note.is_empty() { "" } else { " " };
     screen.say(&format!("{}. {}{when}{gap}{note}", to.label(), says(to, spot.surface)), Paint::dim)

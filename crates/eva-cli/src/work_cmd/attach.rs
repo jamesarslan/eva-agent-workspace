@@ -185,11 +185,13 @@ pub(crate) fn agent_name(harness: &str) -> &str {
 /// The same names as in the web app.
 fn trust_words(mode: &str) -> &str {
     match mode {
+        "read_only" => "Read only",
         "strict" => "asks before changes and commands",
+        "ask" => "Ask for changes",
         "edits" => "Accept edits",
         "experienced_engineer" => "Smart",
         "turbo" => "Turbo",
-        _ => "asks before changes",
+        _ => "type /mode to check access",
     }
 }
 
@@ -749,6 +751,13 @@ mod tests {
             if !headers.contains(&("X-Eva-Agent", "active")) {
                 return Ok((403, json!({ "code": "not_the_owner_here" })));
             }
+            if path.ends_with("/access") {
+                if method == "GET" {
+                    return Ok((200, self.detail["access"].clone()));
+                }
+                self.posts.lock().unwrap().push((path.into(), body.cloned().unwrap_or(Value::Null)));
+                return Ok((409, json!({"error":"Finish the turn first."})));
+            }
             let mut off = self.off.lock().unwrap();
             if method == "POST" {
                 *off = true;
@@ -1195,6 +1204,18 @@ mod tests {
             assert!(raw.contains("it can only be denied here") && !raw.contains("Allow once"), "{raw}");
             assert!(session.posted("/decide").is_empty() && session.posted("/api/asking-off").is_empty(), "{raw}");
         }
+        let mut hidden = Arc::into_inner(cut()).unwrap();
+        hidden.detail["access"] = json!({
+            "effective_trust_mode":"ask", "level":"balanced",
+            "options":[{"id":"experienced_engineer", "allowed":true}]
+        });
+        let hidden = Arc::new(hidden);
+        let (_, _, raw) = visit_raw(&hidden, (100, 24), vec![
+            ("it stays open", line("/mode smart")),
+            ("it stays open", vec![ctrl('c')]),
+        ]);
+        assert!(hidden.posted("/access").is_empty() && hidden.posted("/decide").is_empty(), "{raw}");
+
         for session in [cut(), lost()] {
             let (_, seen) = visit(&session, (100, 24), vec![("it stays open", vec![key('n'), press(KeyCode::Enter)]), ("Done", vec![ctrl('d')])]);
             assert_eq!(session.posted("/decide"), [json!({ "request_id": "a_2", "decision": "deny" })], "{seen}");
@@ -1208,6 +1229,47 @@ mod tests {
         assert_eq!(said("run: make demo, for up to 5 minutes", "make demo"), "Run a command for up to 5 minutes");
         assert_eq!(said("Run the release script", "make demo"), "Run the release script");
         assert_eq!(said("Running a check", ""), "Running a check");
+    }
+
+    #[test]
+    fn changing_work_access_offers_only_the_agents_choices_and_keeps_grants_on_refusal() {
+        let mut session = Arc::into_inner(Session::new("idle", json!([]), json!([]))).unwrap();
+        session.detail["access"] = json!({
+            "trust_mode":"ask", "effective_trust_mode":"ask", "access":"Ask for changes",
+            "level":"balanced", "everything":true, "counts":"Switch Read only between turns.",
+            "options":[
+                {"id":"read_only", "label":"Read only", "allowed":true},
+                {"id":"ask", "label":"Ask for changes", "allowed":true}
+            ]
+        });
+        *session.off.lock().unwrap() = true;
+        let session = Arc::new(session);
+        let steps = vec![
+            ("Write to Eva", line("/permissions status")),
+            ("Protected actions can still ask", line("/mode edits")),
+            ("That mode is not available here", line("/mode read-only")),
+            ("Finish the turn first.", vec![ctrl('d')]),
+        ];
+        let (_, seen) = visit(&session, (100, 24), steps);
+        assert_eq!(session.posted("/access"), [json!({"trust_mode":"read_only"})], "{seen}");
+        assert!(*session.off.lock().unwrap(), "the refused change did not revoke the existing grant");
+        assert!(session.posted("/decide").is_empty() && session.posted("/input").is_empty());
+    }
+
+    #[test]
+    fn shift_tab_cannot_quietly_give_a_read_only_session_more_access() {
+        let mut session = Arc::into_inner(Session::new("idle", json!([]), json!([]))).unwrap();
+        session.detail["access"] = json!({
+            "trust_mode":"read_only", "effective_trust_mode":"read_only", "access":"Read only",
+            "level":"balanced", "everything":false,
+            "options":[{"id":"read_only", "allowed":true}, {"id":"strict", "allowed":true}]
+        });
+        let session = Arc::new(session);
+        let (_, seen) = visit(&session, (100, 24), vec![
+            ("Write to Eva", line("/mode next")),
+            ("Read only. Type /mode to change access", vec![ctrl('d')]),
+        ]);
+        assert!(session.posted("/access").is_empty() && session.posted("/input").is_empty(), "{seen}");
     }
 
     #[test]

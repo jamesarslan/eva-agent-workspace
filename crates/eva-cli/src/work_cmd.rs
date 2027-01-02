@@ -2,7 +2,7 @@
 //!
 //! - `eva work [--json]`
 //! - `eva work connections [--json]`
-//! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--connection ID|default] [--trust ...] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
+//! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--connection ID|default] [--trust ...|--yolo] [--once|--remember] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
 //! - `eva work copies [remove|undo|cleanup] [--json]`
 //! - `eva work ls|show|model|send|queue|steer|stop|resume|answer|allow|deny|end|attach ...`
 
@@ -214,21 +214,26 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, conflicts_with_all = ["project_tools", "saved_tools"])]
     pub(crate) messages_only: bool,
 
-    /// Try these settings without changing the settings saved for the project.
+    /// Keep all settings for this session only, even without --trust.
     #[arg(long, requires = "project")]
     pub(crate) once: bool,
 
-    /// Read-only gives Eva Native project readers only. Strict asks before changes and commands. Ask allows familiar checks.
-    /// Edits allows changing files in the project (and gives Codex or Claude Code write access in the project).
-    /// Smart (also experienced_engineer or auto) handles routine project edits and checks.
-    /// Turbo (alias bypass) requests the widest Eva access when this computer is in Turbo. Protected actions can still ask.
-    /// Defaults to the project's saved mode, else smart at Balanced and Turbo,
-    /// strict at Safe.
+    /// Save these settings for future sessions in this project. Not available with Turbo.
+    #[arg(long, requires = "project", conflicts_with_all = ["once", "yolo"])]
+    pub(crate) remember: bool,
+
+    /// Choose access for this session only. Add --remember to save these settings for the project.
+    /// Leave out --trust to use the project's saved access or the usual access on this computer.
+    /// With Eva Native project tools, read-only allows reading and searching only.
+    /// For agents that ask Eva: strict asks before changes and commands, ask allows familiar checks,
+    /// edits allows project edits, and smart handles routine edits and checks.
+    /// For Codex and Claude Code: strict is read only, edits allows project edits, smart uses the
+    /// agent's own settings. FreeHand supports only smart. Turbo has the same limits as --yolo.
     #[arg(long, value_enum)]
     pub(crate) trust: Option<TrustArg>,
 
-    /// Alias for --trust turbo. Requires Turbo on this computer. Use --once to keep
-    /// the project's saved access level. The agent can still ask for permission.
+    /// Request Allow everything for this session only (same as --trust turbo).
+    /// Requires Turbo on this computer and an agent that asks Eva. Protected actions can still ask.
     #[arg(long, conflicts_with = "trust")]
     pub(crate) yolo: bool,
 
@@ -250,6 +255,48 @@ pub(crate) struct WorkStartArgs {
 
     /// Optional initial prompt to send once started.
     pub(crate) prompt: Vec<String>,
+}
+
+impl WorkStartArgs {
+    fn access(&self) -> Option<TrustArg> {
+        self.trust.or(self.yolo.then_some(TrustArg::Turbo))
+    }
+
+    /// The server remembers an ordinary launch unless told not to. Leave an
+    /// unchanged launch alone, including its choice of project profile.
+    fn session_only(&self) -> bool {
+        self.once || self.access() == Some(TrustArg::Turbo)
+            || (!self.remember && self.trust.is_some() && self.project.is_some())
+    }
+
+    fn check_access(&self) -> Result<(), &'static str> {
+        if self.remember {
+            if self.access() == Some(TrustArg::Turbo) {
+                return Err("Turbo is for one session only. Leave out --remember.");
+            }
+            if self.project.as_deref().is_none_or(|name| name.trim().is_empty()) {
+                return Err("Name a project to use --remember.");
+            }
+            if crate::asking_off::an_agent_asks() {
+                return Err(crate::changes::REFUSED);
+            }
+        }
+        let Some(access) = self.access() else { return Ok(()) };
+        match self.harness {
+            Some(HarnessArg::Freehand) if access != TrustArg::ExperiencedEngineer => {
+                return Err("FreeHand uses its own settings and cannot ask Eva. It supports only --trust smart.");
+            }
+            Some(HarnessArg::Claude | HarnessArg::Codex)
+                if !matches!(access, TrustArg::Strict | TrustArg::Edits | TrustArg::ExperiencedEngineer) => {
+                return Err("Codex and Claude Code support --trust strict (read only), edits (project edits) or smart (their own settings).");
+            }
+            _ => {}
+        }
+        if access == TrustArg::Turbo && crate::asking_off::started_by_eva() {
+            return Err("Only a person at this computer can request Allow everything.");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -975,8 +1022,9 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
     } else if let Some(level) = args.effort.as_deref() {
         payload["agent_model"] = json!(format!("thinking:{}", level.trim().to_ascii_lowercase()));
     }
-    if args.once {
-        payload["session_only"] = json!(true);
+    let session_only = args.session_only();
+    if session_only || args.remember {
+        payload["session_only"] = json!(session_only);
     }
     if args.project_tools {
         payload["harness"] = json!("eva");
@@ -986,7 +1034,7 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
     } else if args.messages_only {
         payload["native_tools"] = json!(false);
     }
-    if let Some(t) = args.trust.or(args.yolo.then_some(TrustArg::Turbo)) {
+    if let Some(t) = args.access() {
         payload["trust_mode"] = json!(t.as_str());
     }
     if args.advisor {
@@ -1071,12 +1119,60 @@ fn attach_saved_tools(api: &dyn WorkApi, payload: &mut Value) -> Result<(), Stri
     Ok(())
 }
 
+/// Ask just for launch permissions unless the selected tools also need the
+/// model catalog. Older servers return the full report even with this header.
+fn launch_report(api: &dyn WorkApi, catalog: bool) -> Result<Value, String> {
+    let path = "/api/local/presets";
+    if catalog {
+        return api.get_json(path).map_err(map_work_error);
+    }
+    let headers = [("X-Eva-Model-View", "launch-access")];
+    match api.send_here("GET", path, &headers, None).map_err(map_work_error)? {
+        (200..=299, mut report) => Ok(if report["launch_access"].is_object() { report["launch_access"].take() } else { report }),
+        (status, error) => Err(crate::chat::api::Refusal::of(status, &error).message),
+    }
+}
+
+fn require_session_only(report: &Value) -> Result<(), &'static str> {
+    if report["session_only_launch"] != true {
+        return Err("This Eva server cannot keep project settings unchanged. Update the server before starting this session.");
+    }
+    Ok(())
+}
+
+fn start_session(api: &dyn WorkApi, payload: &Value, turbo: bool) -> Result<Value, String> {
+    let path = "/api/local/work-sessions";
+    if !turbo {
+        return api.post_json(path, payload).map_err(map_work_error);
+    }
+    // Only the local owner may make this request. Never retry as an ordinary start.
+    match api.send_here("POST", path, &[("X-Eva-Agent", "active")], Some(payload)).map_err(map_work_error)? {
+        (200..=299, session) => Ok(session),
+        (status, error) => Err(crate::chat::api::Refusal::of(status, &error).message),
+    }
+}
+
+fn start_notice(args: &WorkStartArgs) -> Option<&'static str> {
+    if args.access() == Some(TrustArg::Turbo) {
+        Some("Allow everything requested for this session only. Protected actions can still ask. The agent's own checks still apply. Type /ask while attached to end it.")
+    } else if args.remember {
+        Some("Eva was asked to save these settings for future sessions in this project.")
+    } else if args.session_only() {
+        Some("These settings apply to this session only. Project settings stay unchanged.")
+    } else {
+        None
+    }
+}
+
 fn cmd_work_start(
     api: Arc<dyn WorkApi>,
     mut args: WorkStartArgs,
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
+    if let Err(why) = args.check_access() {
+        return emit_error(why, json, 1);
+    }
     if args.wait && args.prompt.join(" ").trim().is_empty() {
         return emit_error("--wait needs a prompt to wait for.", json, 2);
     }
@@ -1121,8 +1217,20 @@ fn cmd_work_start(
     let preset_tools = args.saved_tools && connections::requested(&args) == Some("");
     let mut tool_model = None;
     let mut full = false;
-    if args.once || preset_tools || args.model.is_some() || args.project_tools {
-        let report = api.get_json("/api/local/presets").unwrap_or(Value::Null);
+    let turbo = args.access() == Some(TrustArg::Turbo);
+    if args.session_only() || preset_tools || args.model.is_some() || args.project_tools {
+        let report = match launch_report(api.as_ref(), preset_tools && args.model.is_none()) {
+            Ok(report) => report,
+            Err(why) => return emit_error(&why, json, 1),
+        };
+        if args.session_only() {
+            if let Err(why) = require_session_only(&report) {
+                return emit_error(why, json, 1);
+            }
+        }
+        if turbo && report["session_turbo"] != true {
+            return emit_error("Update the Eva server to request Allow everything for one session.", json, 1);
+        }
         if args.project_tools {
             args.preset.get_or_insert_with(|| "agent-default".into());
             if report["native_work_tools"] != true {
@@ -1135,9 +1243,6 @@ fn cmd_work_start(
             {
                 return emit_error("Use --project-tools with Eva Native and --preset lane:ID or --preset agent-default.", json, 1);
             }
-        }
-        if args.once && report["session_only_launch"] != true {
-            return emit_error("This Eva server cannot keep project settings unchanged. Update the server to use --once.", json, 1);
         }
         if (preset_tools || args.model.is_some()) && report["omp_primary"] != true {
             return emit_error("This Eva server cannot verify a session model. Check the connection and server version.", json, 1);
@@ -1179,9 +1284,9 @@ fn cmd_work_start(
             return emit_error(&message, json, 1);
         }
     }
-    let res = match api.post_json("/api/local/work-sessions", &payload) {
+    let res = match start_session(api.as_ref(), &payload, turbo) {
         Ok(r) => r,
-        Err(err) => return emit_error(&start_problem(map_work_error(err), &args), json, 1),
+        Err(why) => return emit_error(&start_problem(why, &args), json, 1),
     };
 
     let sess = extract_session_obj(&res);
@@ -1214,12 +1319,23 @@ fn cmd_work_start(
                 1,
             );
         }
+        if !json {
+            if let Some(notice) = start_notice(&args) {
+                writeln!(io::stderr(), "{notice}")?;
+            }
+        }
         return wait::wait_for_turn(api, &id, wait::TurnTarget::Start, json, true);
     }
 
     if json && !args.attach {
-        let mut out_val = res.clone();
+        let mut out_val = res;
         if let Some(obj) = out_val.as_object_mut() {
+            if let Some(scope) = payload.get("session_only") {
+                obj.entry("session_only").or_insert_with(|| scope.clone());
+            }
+            if turbo {
+                obj.insert("requested_trust_mode".into(), json!("turbo"));
+            }
             if !web_url.is_empty() && !obj.contains_key("web_url") {
                 obj.insert("web_url".to_string(), json!(web_url));
             }
@@ -1254,6 +1370,7 @@ fn cmd_work_start(
         match str_of(sess, &["access"]) {
             "" if trust.is_empty() => {}
             "" => meta.push(format!("trust: {trust}")),
+            access if turbo => meta.push(format!("base access: {access}")),
             access => meta.push(format!("access: {access}")),
         }
         if sandbox_on {
@@ -1266,6 +1383,9 @@ fn cmd_work_start(
         };
 
         out_line(&format!("Started work session {id}{meta_suffix}"))?;
+        if let Some(notice) = start_notice(&args) {
+            out_line(notice)?;
+        }
         if !web_url.is_empty() {
             out_line(&format!("Web: {web_url}"))?;
         }
@@ -1593,6 +1713,40 @@ fn session_effort(
         return Err("Could not confirm the requested model and thinking level.".into());
     }
     Ok(changed)
+}
+
+/// The running session knows what the computer allows right now. Its base
+/// mode is not the separate, temporary "Allow everything" permission.
+pub(crate) fn access_summary(state: &Value) -> String {
+    let base = str_of(state, &["access", "effective_trust_mode", "trust_mode"]);
+    if base.is_empty() {
+        return "Eva did not report this session's access.".into();
+    }
+    let mut line = if state["everything"] == true {
+        format!("This session: Allow everything. Protected actions can still ask. /ask returns to {base}.")
+    } else {
+        format!("This session: {base}.")
+    };
+    if state["everything"] != true {
+        if let Some(option) = state["options"].as_array().and_then(|options| options.iter()
+            .find(|row| row["id"] == state["effective_trust_mode"])) {
+            let description = str_of(option, &["description"]);
+            if !description.is_empty() {
+                line.push(' ');
+                line.push_str(description);
+            }
+        }
+    }
+    let level = str_of(state, &["level"]);
+    if !level.is_empty() {
+        line.push_str(&format!(" Computer level: {level}."));
+    }
+    let when = str_of(state, &["counts"]);
+    if !when.is_empty() {
+        line.push(' ');
+        line.push_str(when);
+    }
+    line
 }
 
 fn model_summary(data: &Value) -> String {
@@ -2219,6 +2373,7 @@ pub(crate) enum AttachCommand {
     Model(Option<String>),
     Models(String),
     Effort(String),
+    Permissions,
     Stop,
     Allow { request_id: String, session: bool },
     Deny { request_id: String },
@@ -2245,6 +2400,10 @@ pub(crate) fn parse_attach_command(line: &str) -> AttachCommand {
         "/models" => AttachCommand::Models(rest.to_owned()),
         "/model" => AttachCommand::Model((!rest.is_empty()).then(|| rest.to_owned())),
         "/effort" => AttachCommand::Effort(rest.to_owned()),
+        "/mode" | "/permissions" | "/approvals" if matches!(rest, "" | "status") => AttachCommand::Permissions,
+        "/mode" | "/permissions" | "/approvals" => AttachCommand::Invalid(
+            "To change permissions, attach in an interactive terminal and type /mode.".into(),
+        ),
         "/stop" | "/interrupt" => AttachCommand::Stop,
         "/send" => {
             if rest.is_empty() {
@@ -2881,6 +3040,7 @@ Commands while attached:
   /models [filter]             List models in this OMP session
   /model [provider/model]      Switch the main model for this conversation
   /effort [level]              Check or change the thinking level
+  /mode                        Show this session's permissions (/permissions)
   /steer <msg>                  Steer the currently running turn
   /stop                         Interrupt the running turn
   /allow [req_id] [--session]   Approve the pending request (optionally for this session)
@@ -3284,6 +3444,9 @@ fn attach_command(
         AttachCommand::Model(target) => session_model(api, id, target.as_deref(), None).map(|m| Some(model_summary(&m))),
         AttachCommand::Models(query) => session_model(api, id, None, Some(&query)).map(|m| Some(model_summary(&m))),
         AttachCommand::Effort(level) => session_effort(api, id, None, &level).map(|m| Some(model_summary(&m))),
+        AttachCommand::Permissions => api.get_json(&format!("{}/access", session_path(id)))
+            .map(|state| Some(access_summary(&state)))
+            .map_err(map_work_error),
         AttachCommand::Stop => api
             .post_json(&format!("{}/interrupt", session_path(id)), &json!({}))
             .map(|res| manage::held_after_stop(&res, id))
@@ -3401,7 +3564,13 @@ mod tests {
             }
         }
 
-        fn send_here(&self, method: &str, path: &str, _: &[(&str, &str)], body: Option<&Value>) -> Result<(u16, Value), DaemonError> {
+        fn send_here(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Result<(u16, Value), DaemonError> {
+            if method == "GET" && path == "/api/local/presets" && headers.contains(&("X-Eva-Model-View", "launch-access")) {
+                return self.get_json(path).map(|report| (200, report));
+            }
+            if method == "POST" && path == "/api/local/work-sessions" && headers.contains(&("X-Eva-Agent", "active")) {
+                return self.post_json(path, body.unwrap()).map(|session| (201, session));
+            }
             self.calls.lock().unwrap().push((method.into(), path.to_string(), body.cloned()));
             Ok((404, json!({})))
         }
@@ -3616,6 +3785,7 @@ mod tests {
             saved_tools: false,
             only_saved_tools: false,
             once: false,
+            remember: false,
             trust: None,
             yolo: false,
             advisor: false,
@@ -3656,6 +3826,7 @@ mod tests {
             saved_tools: false,
             only_saved_tools: false,
             once: false,
+            remember: false,
             trust: Some(TrustArg::ExperiencedEngineer),
             yolo: false,
             advisor: true,
@@ -3669,6 +3840,7 @@ mod tests {
         assert_eq!(p["harness"], "omp");
         assert_eq!(p["preset"], "vertex-fast");
         assert_eq!(p["trust_mode"], "experienced_engineer");
+        assert_eq!(p["session_only"], true);
         assert_eq!(p["advisor"], true);
         assert_eq!(p["worktree"], true);
         assert_eq!(p["prompt"], "Fix tests");
@@ -4178,6 +4350,81 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_mode_never_sends_the_prompt_to_a_server_that_might_save_it() {
+        for access in [TrustArg::Strict, TrustArg::Ask, TrustArg::Edits, TrustArg::ExperiencedEngineer, TrustArg::ReadOnly] {
+            for report in [Ok(json!({})), Ok(json!({"session_only_launch":"yes"})), Err(DaemonError::NotFound { message: None })] {
+                let api = Arc::new(FakeWorkApi::new());
+                api.get_answers.lock().unwrap().push(report);
+                let args = WorkStartArgs {
+                    project: Some("demo-repo".into()), trust: Some(access), prompt: vec!["Explain".into()], ..start_args()
+                };
+                assert_ne!(cmd_work_start(api.clone(), args, true, &Style::plain()).unwrap(), ExitCode::SUCCESS);
+                assert!(posts(&api).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn remembering_is_explicit_and_never_includes_turbo() {
+        use clap::Parser;
+        let parse = |flags: &[&str]| {
+            let cmd = ["eva", "work", "start"].into_iter().chain(flags.iter().copied());
+            crate::Cli::try_parse_from(cmd)
+        };
+        for flags in [&["--remember"][..], &["Demo", "--once", "--remember"], &["Demo", "--remember", "--yolo"]] {
+            assert!(parse(flags).is_err(), "{flags:?}");
+        }
+        for mode in ["turbo", "bypass", "strict", "ask", "edits", "smart", "read-only"] {
+            let api = Arc::new(FakeWorkApi::new());
+            let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+                parse(&["Demo", "--trust", mode, "--remember"]).unwrap().command else { panic!() };
+            let trust = args.trust.unwrap();
+            let status = cmd_work_start(api.clone(), args, true, &Style::plain()).unwrap();
+            if trust == TrustArg::Turbo {
+                assert_ne!(status, ExitCode::SUCCESS);
+                assert!(api.calls.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(status, ExitCode::SUCCESS);
+                let body = posts(&api).pop().unwrap().1.unwrap();
+                assert_eq!(body["session_only"], false);
+                assert_eq!(body["trust_mode"], trust.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn turbo_needs_a_temporary_grant_and_never_retries_a_refused_start() {
+        for project in [None, Some("Demo".to_string())] {
+            for (capable, accepted) in [(false, false), (true, false), (true, true)] {
+                let api = Arc::new(FakeWorkApi::new());
+                api.get_answers.lock().unwrap().push(Ok(json!({
+                    "launch_access": { "session_only_launch": true, "session_turbo": capable }
+                })));
+                api.post_answers.lock().unwrap().push(if accepted {
+                    Ok(json!({"session":{"id":"ws_demo", "trust_mode":"experienced_engineer"}}))
+                } else {
+                    Err(DaemonError::Conflict("Protected action.".into()))
+                });
+                let args = WorkStartArgs { project: project.clone(), yolo: true, prompt: vec!["Explain".into()], ..start_args() };
+                let status = cmd_work_start(api.clone(), args, true, &Style::plain()).unwrap();
+                assert_eq!(status == ExitCode::SUCCESS, accepted);
+                assert_eq!(posts(&api).len(), usize::from(capable));
+            }
+        }
+    }
+
+    #[test]
+    fn attached_permissions_show_the_live_grant_without_approving_a_step() {
+        let api = FakeWorkApi::new();
+        let state = json!({"access":"Smart", "everything":true, "level":"balanced", "counts":"Counts from your next message."});
+        api.get_answers.lock().unwrap().push(Ok(state));
+        let shown = attach_command(&api, "ws_1", true, parse_attach_command("/permissions")).unwrap().unwrap();
+        assert!(shown.contains("Allow everything") && shown.contains("/ask returns to Smart") && shown.contains("next message"), "{shown}");
+        assert!(matches!(parse_attach_command("/mode allow"), AttachCommand::Invalid(_)));
+        assert!(posts(&api).is_empty());
+    }
+
+    #[test]
     fn native_tools_require_host_support_and_pin_the_model_and_project() {
         use clap::Parser;
         let cmd = ["eva", "work", "start", "Demo", "--project-tools", "--preset", "lane:desk", "--trust", "smart"];
@@ -4185,7 +4432,7 @@ mod tests {
             crate::Cli::try_parse_from(cmd).unwrap().command else { panic!() };
         for supported in [false, true] {
             let api = Arc::new(FakeWorkApi::new());
-            api.get_answers.lock().unwrap().push(Ok(json!({"native_work_tools":supported})));
+            api.get_answers.lock().unwrap().push(Ok(json!({"native_work_tools":supported, "session_only_launch":true})));
             api.post_answers.lock().unwrap().push(Ok(json!({
                 "session":{"id":"ws_demo","harness":"eva","native_tools":true}
             })));
@@ -4369,6 +4616,11 @@ mod tests {
         assert_eq!(read["trust_mode"], "read_only");
         assert_eq!(read["native_tools"], true);
         assert_eq!(alias["trust_mode"], "turbo");
+        assert_eq!(alias["session_only"], true);
+        assert_eq!(read["session_only"], true);
+        assert!(payload(&[]).unwrap().get("session_only").is_none());
+        assert_eq!(payload(&["--once"]).unwrap()["session_only"], true);
+        assert_eq!(payload(&["--remember"]).unwrap()["session_only"], false);
         assert_eq!(alias, payload(&["--trust", "turbo"]).unwrap());
         let once = payload(&["--yolo", "--once"]).unwrap();
         assert_eq!(once["trust_mode"], "turbo");

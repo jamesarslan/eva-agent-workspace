@@ -1834,7 +1834,7 @@ eva work                                            # show the Work hub (Needs y
 eva work connections [--json]                       # list saved accounts and host support
 eva work start [PROJECT] [--harness omp|freehand|claude|codex|eva] \
   [--connection <ID|default>] [--preset <NAME|provider/model>] [--trust read-only|strict|ask|edits|smart|experienced_engineer|turbo] \
-  [--once] [--project-tools] [--messages-only] [--saved-tools [--only-saved-tools]] [--advisor] [--worktree] [--attach|--wait] [PROMPT...]
+  [--once|--remember] [--project-tools] [--messages-only] [--saved-tools [--only-saved-tools]] [--advisor] [--worktree] [--attach|--wait] [PROMPT...]
 eva work start demo-repo --harness eva --connection chatgpt [--model <MODEL>] [--effort <LEVEL>]  # a ChatGPT plan
 eva work ls
 eva work show <SESSION_ID>
@@ -1905,14 +1905,23 @@ API or local model account. Eva rechecks access and pins the model for this sess
 With `--connection default` OMP keeps all its own tools, and `--advisor` and
 `--worktree` work. Add `--only-saved-tools` to leave just read, write, edit and the list.
 
-Add `--once` to try a different preset, account or access level without changing
-the project's settings for **Start now**. The session keeps its history.
+An explicit `--trust` applies to this session. Add `--remember` to save ordinary
+launch settings for the project's **Start now**. Without `--trust`, add `--once`
+to try a different preset or account without changing the project's settings.
+The session keeps its history.
 
 Use `eva work start demo-repo --harness eva --project-tools --trust read-only --once "Explain how the tests work"` to inspect a project without edits, commands, apps, web access or delegation. Sensitive reads can still ask. **Read only** requires Eva Native with project tools and applies even when this computer is at Turbo.
 
-`eva work start PROJECT --yolo` is shorthand for `--trust turbo`. This requires Turbo
-on the computer and saves Turbo for the project unless you add `--once`. Agent
-permission checks still apply.
+`eva work start PROJECT --yolo` is shorthand for `--trust turbo`. It requires
+Turbo on the computer and grants **Allow everything** for this session only.
+You cannot save it with `--remember`. Agent permission checks still apply.
+
+In an attached Work session, use `/mode status` to see the current access or
+`/mode` (also `/permissions`) to choose from the agent’s supported modes.
+In a non-interactive attachment this shows the status only. The command stays
+in Eva; the agent does not receive it as a prompt. `/new` asks before reusing
+broader permissions. In Native Work, `/mode ask` means **Ask for everything**
+(`--trust strict`); `/mode changes` means **Ask for changes** (`--trust ask`).
 
 Use `eva work connections` to list [agent sign-ins](#eva-accounts) and OpenRouter Free accounts.
 Agent sign-ins use the `vp_` prefix. For OpenRouter Free, copy the exact ID including

@@ -177,11 +177,11 @@ fn unready_ambiguous_or_incompatible_accounts_never_start() {
 
 #[test]
 fn freehand_preserves_explicit_approval_mode_or_declines_to_start() {
-    for mode in ["ask", "strict", "experienced_engineer"] {
+    for mode in ["ask", "strict", "edits", "turbo", "experienced_engineer"] {
         let api = Arc::new(FakeWorkApi::new());
         let mut report = inventory();
         report["connection_support"]["freehand"]["supported"] = json!(true);
-        api.get_answers.lock().unwrap().push(Ok(report));
+        api.get_answers.lock().unwrap().extend([Ok(json!({"session_only_launch":true})), Ok(report)]);
         api.post_answers.lock().unwrap().push(Ok(
             json!({"session":{"id":"ws_demo", "model_connection":ACCOUNT}}),
         ));
@@ -204,6 +204,7 @@ fn freehand_preserves_explicit_approval_mode_or_declines_to_start() {
             assert_eq!(requests.len(), 1);
             let body = requests[0].1.as_ref().unwrap();
             assert_eq!(body["trust_mode"], mode);
+            assert_eq!(body["session_only"], true);
             assert_eq!(body["harness"], "freehand");
             assert_eq!(body["model_connection"], ACCOUNT);
         } else {
@@ -526,7 +527,7 @@ fn vendor_work_start_requires_matching_ready_agent_and_never_switches() {
         let api = Arc::new(FakeWorkApi::new());
         let mut report = profiles_report(agent);
         report["connection_support"]["freehand"]["supported"] = json!(true);
-        api.get_answers.lock().unwrap().push(Ok(report));
+        api.get_answers.lock().unwrap().extend([Ok(json!({"session_only_launch":true})), Ok(report)]);
         api.post_answers.lock().unwrap().push(Ok(
             json!({"session":{"id":"ws_demo", "model_connection":VENDOR_ID,"harness":agent}}),
         ));

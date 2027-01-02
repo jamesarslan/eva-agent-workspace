@@ -9,10 +9,10 @@ use crate::chat::talk::{Models, Route};
 use crate::chat::working::{choose_waiting, NONE};
 use crate::chat::{short_folder, show_facts};
 use crate::work_cmd::{
-    attach_command, extract_session_obj, map_work_error, parse_attach_command, session_detail_path, session_effort, session_model,
-    session_web_url, status_words, str_of,
+    access_summary, attach_command, extract_session_obj, launch_report, map_work_error, parse_attach_command,
+    require_session_only, session_detail_path, session_effort, session_model, session_web_url, status_words, str_of,
 };
-use eva_tui::{Item, Keys, Paint, Picker, Screen};
+use eva_tui::{Answer, Item, Keys, Paint, Picker, Screen};
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::Path;
@@ -39,12 +39,16 @@ fn said(events: &[Value]) -> Vec<(bool, String)> {
     said
 }
 
-/// A new session with the project, program, model and mode of this one. "Allow everything" was a yes
-/// to this session alone.
+/// A fresh session may reuse an ordinary mode, never the old session's
+/// temporary grants. Legacy Turbo sessions have no ordinary mode underneath.
 fn one_like(session: &Value) -> Value {
     let word = |name: &str| str_of(session, &[name]);
     let (program, model, effort) = (word("harness"), word("model_override"), word("model_effort"));
-    let trust = if word("trust_mode") == "turbo" { "experienced_engineer" } else { word("trust_mode") };
+    let trust = match word("trust_mode") {
+        "read-only" => "read_only",
+        mode @ ("read_only" | "strict" | "ask" | "edits" | "experienced_engineer") => mode,
+        _ => "strict",
+    };
     let mut body = json!({
         "harness": program, "preset": word("preset"), "model_connection": word("model_connection"), "trust_mode": trust,
         "native_tools": session["native_tools"] == true, "advisor": session["advisor"] == true, "worktree": session["worktree"] == true,
@@ -76,12 +80,31 @@ impl WorkSide {
     }
 
     fn new_session<K: Keys, W: Write>(&self, screen: &mut Screen<K, W>) -> io::Result<Then> {
-        let started = self.api.get_json(&session_detail_path(&self.id)).map_err(map_work_error).and_then(|detail| {
+        let ready = self.api.get_json(&session_detail_path(&self.id)).map_err(map_work_error).and_then(|detail| {
             let session = extract_session_obj(&detail);
-            let body = one_like(session);
-            self.api.post_json("/api/local/work-sessions", &body).map_err(map_work_error)
+            if !str_of(session, &["project_id"]).is_empty() {
+                require_session_only(&launch_report(self.api.as_ref(), false)?)?;
+            }
+            Ok(detail)
         });
-        match started {
+        let detail = match ready {
+            Ok(detail) => detail,
+            Err(why) => {
+                screen.say(&why, Paint::bad)?;
+                return Ok(Then::Stay);
+            }
+        };
+        let session = extract_session_obj(&detail);
+        let body = one_like(session);
+        if !matches!(body["trust_mode"].as_str(), Some("read_only" | "strict")) {
+            let access = str_of(session, &["access", "trust_mode"]);
+            let question = format!("Use {access} for the new session too? Previous approvals do not carry over.");
+            if screen.choose(&question, &[('y', "Yes"), ('n', "No")], || None)? != Answer::Key('y') {
+                screen.say("No new session was started.", Paint::dim)?;
+                return Ok(Then::Stay);
+            }
+        }
+        match self.api.post_json("/api/local/work-sessions", &body).map_err(map_work_error) {
             Ok(made) => {
                 let id = str_of(extract_session_obj(&made), &["id"]).to_string();
                 self.go_to(screen, &id)
@@ -318,12 +341,20 @@ impl WorkSide {
         };
         let session = extract_session_obj(&detail);
         let waiting = detail.get("queue").and_then(Value::as_array).map_or(0, Vec::len);
+        let mut agent = about(session);
+        let access = self.api.get_json(&format!("{}/access", session_path(&self.id))).map(|state| access_summary(&state));
+        if access.is_ok() {
+            agent.pop();
+        }
         let mut facts = vec![
             ("Session", format!("{} ({})", title(session), self.id)),
             ("Now", status_words(session, 200)),
-            ("Agent", about(session)[1..].join(" · ")),
+            ("Agent", agent[1..].join(" · ")),
             ("Folder", short_folder(Path::new(str_of(session, &["cwd"])))),
         ];
+        if let Ok(access) = access {
+            facts.push(("Access", access));
+        }
         if waiting > 0 {
             facts.push(("Waiting", format!("{waiting} messages")));
         }
@@ -403,7 +434,10 @@ mod tests {
         }));
         assert_eq!((&native["project_id"], &native["cwd"]), (&json!("demo-repo"), &Value::Null));
         assert_eq!((&native["harness"], &native["native_tools"]), (&json!("eva"), &json!(true)), "it can read the project");
-        assert_eq!((&native["agent_model"], &native["trust_mode"]), (&json!("demo-model:high"), &json!("experienced_engineer")));
+        assert_eq!((&native["agent_model"], &native["trust_mode"]), (&json!("demo-model:high"), &json!("strict")));
+        assert_eq!(native["session_only"], true);
+        let read = one_like(&json!({"project_id":"demo-repo","harness":"eva","trust_mode":"read_only","native_tools":true}));
+        assert_eq!(read["trust_mode"], "read_only");
         assert!(native.get("allow_everything").is_none());
 
         let omp = one_like(&json!({"cwd": "/home/user/demo-repo", "harness": "omp", "trust_mode": "ask", "model_override": "vendor/model", "model_effort": "low"}));
