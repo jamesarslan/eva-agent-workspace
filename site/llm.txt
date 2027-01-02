@@ -1,6 +1,6 @@
-# Eva 0.31.0 (public beta)
+# Eva 0.32.0 (public beta)
 
-[Review a bot’s memory](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#review-a-bots-memory) · [Follow a job back to Chat](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#runs) · [Connect mail or Slack](https://jamesarslan.github.io/eva-agent-workspace/docs/plugins/#add-mail-and-slack-accounts)
+[Choose access for one session](https://jamesarslan.github.io/eva-agent-workspace/docs/work/#starting-a-session) · [Review what a bot learns while idle](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#project-assistants-and-dream-mode) · [Link a dedicated WhatsApp number](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/#use-a-linked-whatsapp-device)
 
 > Eva is a Rust coding agent for macOS, Windows and Linux. Give it a task and a test. When the test fails, Eva can use the output to try again. Choose a local model, a supported account or an API.
 
@@ -8,7 +8,7 @@
 
 - [Overview in Markdown](https://jamesarslan.github.io/eva-agent-workspace/index.md) · [Reading guide for agents](https://jamesarslan.github.io/eva-agent-workspace/AGENTS.md) · [Full reference](https://jamesarslan.github.io/eva-agent-workspace/llms-full.txt)
 - [Install the workspace](https://jamesarslan.github.io/eva-agent-workspace/guide/) with its terminal command and browser interface. On a Mac, [enable the terminal command](https://jamesarslan.github.io/eva-agent-workspace/guide/#mac-terminal).
-- [Download v0.31.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0) · [SHA256SUMS](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS) · [Release packages](https://jamesarslan.github.io/eva-agent-workspace/docs/release-bundles/) · [Container and hosting](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/)
+- [Download v0.32.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.32.0) · [SHA256SUMS](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS) · [Release packages](https://jamesarslan.github.io/eva-agent-workspace/docs/release-bundles/) · [Container and hosting](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/)
 - [Standalone terminal program](https://github.com/jamesarslan/eva-agent-cli) for terminal-only use. Choose one package. Both provide `eva`.
 - [Find a model](https://jamesarslan.github.io/eva-agent-workspace/docs/local-models/) · [Choose an account](https://jamesarslan.github.io/eva-agent-workspace/docs/agent-sign-ins/) · [Compare model connections](https://jamesarslan.github.io/eva-agent-workspace/docs/model-connections/)
 
@@ -21,11 +21,11 @@
 - [Choose a starter agent](https://jamesarslan.github.io/eva-agent-workspace/docs/first-steps/#6-pick-who-answers) · [Check optional tools](https://jamesarslan.github.io/eva-agent-workspace/docs/batteries/) · [Templates in English and Swedish](https://jamesarslan.github.io/eva-agent-workspace/docs/templates/)
 - [Use Eva from another agent](https://jamesarslan.github.io/eva-agent-workspace/docs/use-eva-from-another-agent.md) · [Run a check and interpret the JSON result](https://jamesarslan.github.io/eva-agent-workspace/docs/commands/#eva-run)
 - [Choose a model on another computer](https://jamesarslan.github.io/eva-agent-workspace/docs/other-computers/#choose-a-model-on-another-computer) · [Reopen a chat](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#find-archive-and-delete-chats) · [Review a Work session](https://jamesarslan.github.io/eva-agent-workspace/docs/work/)
-- [Review repeated reads](https://jamesarslan.github.io/eva-agent-workspace/docs/why-she-asks/#let-eva-repeat-a-read) · [Set up optional Telegram or WhatsApp Business chats](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/)
+- [Review repeated reads](https://jamesarslan.github.io/eva-agent-workspace/docs/why-she-asks/#let-eva-repeat-a-read) · [Set up Telegram, WhatsApp Business or a linked phone](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/)
 
 ## Verify a claim
 
-- [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/) · [Index of all Markdown guides](https://jamesarslan.github.io/eva-agent-workspace/docs/llms.txt) · [Guides at the v0.31.0 tag](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.31.0/docs)
+- [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/) · [Index of all Markdown guides](https://jamesarslan.github.io/eva-agent-workspace/docs/llms.txt) · [Guides at the v0.32.0 tag](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.32.0/docs)
 - [Permissions and limits](https://jamesarslan.github.io/eva-agent-workspace/docs/safety/) · [What leaves the computer](https://jamesarslan.github.io/eva-agent-workspace/docs/privacy-and-security/) · [Web search settings](https://jamesarslan.github.io/eva-agent-workspace/docs/web-reading/#web-search)
 - [Evaluation methods and results](https://jamesarslan.github.io/eva-agent-workspace/docs/results/) distinguish development builds from the released version.
-- [Release history](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/CHANGELOG.md) · [Source at v0.31.0](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.31.0) · [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/LICENSE)
+- [Release history](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/CHANGELOG.md) · [Source at v0.32.0](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.32.0) · [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/LICENSE)

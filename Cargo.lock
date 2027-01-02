@@ -1063,14 +1063,14 @@ dependencies = [
 
 [[package]]
 name = "eva-acp"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "eva-agent"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "serde",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "eva-app"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "eva-approvals"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "cap-fs-ext",
  "getrandom 0.2.17",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "eva-catalog"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-recommend",
  "ring",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "eva-cli"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "cap-fs-ext",
@@ -1207,11 +1207,11 @@ dependencies = [
 
 [[package]]
 name = "eva-context"
-version = "0.31.0"
+version = "0.32.0"
 
 [[package]]
 name = "eva-control"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "eva-doctor"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "eva-ears"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-voice",
  "libloading",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "eva-endpoints"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "eva-engines"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-catalog",
  "flate2",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "eva-evals"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "eva-factory"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-lookaround",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "eva-files"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "eva-video",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "eva-hardware"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "eva-harness"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "eva-helpers"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-approvals",
  "eva-harness",
@@ -1353,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "eva-images"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "eva-agent",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "eva-judge"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-agent",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "eva-kits"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "ring",
  "serde",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "eva-local"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-catalog",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "eva-lookaround"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "eva-machines"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "eva-doctor",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "eva-mcp"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "eva-files",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "eva-model-api"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "serde",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "eva-model-codex"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "eva-router",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "eva-model-vertex"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-harness",
  "eva-router",
@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "eva-notify"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "eva-packs"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-catalog",
  "eva-engines",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "eva-pair"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "getrandom 0.2.17",
  "qrcode",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "eva-permissions"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-doctor",
  "eva-endpoints",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "eva-plugins"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "eva-programs"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-acp",
  "eva-approvals",
@@ -1578,11 +1578,11 @@ dependencies = [
 
 [[package]]
 name = "eva-recall"
-version = "0.31.0"
+version = "0.32.0"
 
 [[package]]
 name = "eva-recommend"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "eva-router"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-signin-openai",
  "ring",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "eva-runtime"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1681,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "eva-sessions"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "eva-harness",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "eva-setup"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-doctor",
  "eva-endpoints",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "eva-signin-openai"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "eva-templates"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "serde",
  "toml",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "eva-terminal"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "getrandom 0.2.17",
  "portable-pty",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "eva-trust"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "eva-tui"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "eva-turns"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-endpoints",
  "eva-files",
@@ -1790,14 +1790,14 @@ dependencies = [
 
 [[package]]
 name = "eva-video"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "eva-visuals"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "damascene-fonts-roboto",
  "pdf-writer",
@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "eva-voice"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "flate2",
  "serde",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "eva-web"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-files",
  "eva-templates",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "eva-webtools"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "eva-approvals",
  "eva-harness",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "eva-worklevel"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "chrono",
  "serde",
@@ -5531,7 +5531,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "flate2",
  "pulldown-cmark",

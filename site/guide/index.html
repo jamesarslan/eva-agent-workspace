@@ -16,7 +16,7 @@
   <meta property="og:description" content="Step by step, with what to press when your computer warns you.">
   <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/guide/">
   <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
-  <meta property="og:image:alt" content="A terminal: the project’s tests pass, the check fails with exit code 1, Eva goes on, and the check passes on the second run.">
+  <meta property="og:image:alt" content="Eva 0.32.0 public beta: Choose access for one session. In Work, access is set to Smart and Allow everything for this session is unchecked.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/svg+xml" href="../assets/eva-app-dark.svg">
   <link rel="apple-touch-icon" href="../assets/eva-180.png">
@@ -49,57 +49,57 @@
     </nav>
     <article class="article">
       <section id="install">
-        <div class="eyebrow"><i></i> Setup guide &nbsp;/&nbsp; v0.31.0</div>
+        <div class="eyebrow"><i></i> Setup guide &nbsp;/&nbsp; v0.32.0</div>
         <h1>Install Eva</h1>
         <p class="lead">Install Eva, connect a model and give it a bug to fix. <a href="../#film">Watch the 36-second example</a> or <a href="../#choose-a-machine">choose a model on another computer</a>.</p>
         <p>The programs are not signed yet, so Windows and macOS warn you. What to press is below. Want to look first? <a href="../docs/setup-and-service/#try-eva-without-installing-it">Try Eva without installing it</a>.</p>
         <div class="methods">
           <details name="platform" id="macos">
             <summary>macOS <span>Apple silicon or Intel</span></summary>
-            <p>Open <strong>About This Mac</strong> to see your chip. Download the disk image for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-macos-aarch64.dmg">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-macos-x86_64.dmg">Intel</a>, open it and drag Eva into Applications.</p>
+            <p>Open <strong>About This Mac</strong> to see your chip. Download the disk image for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/Eva-0.32.0-macos-aarch64.dmg">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/Eva-0.32.0-macos-x86_64.dmg">Intel</a>, open it and drag Eva into Applications.</p>
             <p>The app is not signed yet, so macOS stops it the first time. Open <strong>System Settings → Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong>. Then press <strong>Set up Eva</strong>.</p>
             <h3 id="mac-terminal"><code>eva</code> in the terminal</h3>
             <p>Switch on <strong>Use eva in the terminal</strong> in the app. A new Mac does not look in that folder yet. If the terminal says <code>command not found: eva</code>, run this once and open a new window.</p>
             <pre class="copyable"><code>echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; ~/.zprofile</code></pre>
             <a class="more" href="#model">Connect a model →</a>
             <h3>Or use the archive</h3>
-            <p>Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-macos-aarch64.tar.gz">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-macos-x86_64.tar.gz">Intel Mac</a> in an empty folder. Open a terminal there as a regular user.</p>
-            <pre class="copyable"><code>shasum -a 256 eva-0.31.0-macos-*.tar.gz</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS">SHA256SUMS</a>. Only continue if they match. The binaries are unsigned. The installer clears the quarantine mark on the copies it installs.</p>
-            <pre class="copyable"><code>tar -xzf eva-0.31.0-macos-*.tar.gz
-cd eva-0.31.0-macos-*/
+            <p>Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-macos-aarch64.tar.gz">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-macos-x86_64.tar.gz">Intel Mac</a> in an empty folder. Open a terminal there as a regular user.</p>
+            <pre class="copyable"><code>shasum -a 256 eva-0.32.0-macos-*.tar.gz</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS">SHA256SUMS</a>. Only continue if they match. The binaries are unsigned. The installer clears the quarantine mark on the copies it installs.</p>
+            <pre class="copyable"><code>tar -xzf eva-0.32.0-macos-*.tar.gz
+cd eva-0.32.0-macos-*/
 ./install.sh</code></pre>
             <a class="more" href="#setup">Start the service →</a>
           </details>
           <details name="platform" id="linux">
             <summary>Linux <span>x86_64 or ARM64</span></summary>
-            <p>Download the package for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva_0.31.0_amd64.deb">Debian or Ubuntu</a> or for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-1.x86_64.rpm">Fedora</a> (on ARM64: <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva_0.31.0_arm64.deb">.deb</a>, <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-1.aarch64.rpm">.rpm</a>). Install it in a terminal.</p>
+            <p>Download the package for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva_0.31.0_amd64.deb">Debian or Ubuntu</a> or for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-1.x86_64.rpm">Fedora</a> (on ARM64: <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva_0.31.0_arm64.deb">.deb</a>, <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-1.aarch64.rpm">.rpm</a>). Install it in a terminal.</p>
             <pre class="copyable"><code>sudo apt install ./eva_0.31.0_*.deb</code></pre>
-            <pre class="copyable"><code>sudo dnf install ./eva-0.31.0-1.*.rpm</code></pre>
+            <pre class="copyable"><code>sudo dnf install ./eva-0.32.0-1.*.rpm</code></pre>
             <p>Open <strong>Eva</strong> from your applications. The first start sets her up and opens her window.</p>
             <a class="more" href="#model">Connect a model →</a>
             <h3>Or use the archive</h3>
-            <p>Run <code>uname -m</code>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-linux-x86_64.tar.gz">x86_64</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-linux-aarch64.tar.gz">aarch64</a> in an empty folder. Open a terminal there as a regular user.</p>
-            <pre class="copyable"><code>sha256sum eva-0.31.0-linux-*.tar.gz</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS">SHA256SUMS</a>. These builds are unsigned. Only continue if the hashes match.</p>
-            <pre class="copyable"><code>tar -xzf eva-0.31.0-linux-*.tar.gz
-cd eva-0.31.0-linux-*/
+            <p>Run <code>uname -m</code>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-linux-x86_64.tar.gz">x86_64</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-linux-aarch64.tar.gz">aarch64</a> in an empty folder. Open a terminal there as a regular user.</p>
+            <pre class="copyable"><code>sha256sum eva-0.32.0-linux-*.tar.gz</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS">SHA256SUMS</a>. These builds are unsigned. Only continue if the hashes match.</p>
+            <pre class="copyable"><code>tar -xzf eva-0.32.0-linux-*.tar.gz
+cd eva-0.32.0-linux-*/
 ./install.sh</code></pre>
             <a class="more" href="#setup">Start the service →</a>
           </details>
           <details name="platform" id="windows">
             <summary>Windows <span>x64</span></summary>
-            <p>Download the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/Eva-0.31.0-windows-x86_64-setup.exe">setup file</a> and open it. It installs Eva for your account, without an administrator.</p>
-            <p>The file carries no certificate yet, so Windows says <strong>Windows protected your PC</strong>. Choose <strong>More info</strong>, then <strong>Run anyway</strong>. To check the file first, compare its hash with <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS">SHA256SUMS</a>.</p>
-            <pre class="copyable"><code>(Get-FileHash .\Eva-0.31.0-windows-x86_64-setup.exe -Algorithm SHA256).Hash</code></pre>
+            <p>Download the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/Eva-0.32.0-windows-x86_64-setup.exe">setup file</a> and open it. It installs Eva for your account, without an administrator.</p>
+            <p>The file carries no certificate yet, so Windows says <strong>Windows protected your PC</strong>. Choose <strong>More info</strong>, then <strong>Run anyway</strong>. To check the file first, compare its hash with <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS">SHA256SUMS</a>.</p>
+            <pre class="copyable"><code>(Get-FileHash .\Eva-0.32.0-windows-x86_64-setup.exe -Algorithm SHA256).Hash</code></pre>
             <p>Leave <strong>Open Eva</strong> ticked. The first start sets her up and opens her window.</p>
             <a class="more" href="#model">Connect a model →</a>
             <h3>Or use the ZIP in PowerShell</h3>
-            <p>Save the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-windows-x86_64.zip">Windows x64 ZIP</a> in an empty folder. Open PowerShell there as a regular user.</p>
-            <pre class="copyable"><code>(Get-FileHash .\eva-0.31.0-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS">SHA256SUMS</a>, ignoring uppercase and lowercase. These builds are unsigned. Only continue if the hashes match.</p>
-            <pre class="copyable"><code>Expand-Archive .\eva-0.31.0-windows-x86_64.zip .
-Set-Location .\eva-0.31.0-windows-x86_64
+            <p>Save the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-windows-x86_64.zip">Windows x64 ZIP</a> in an empty folder. Open PowerShell there as a regular user.</p>
+            <pre class="copyable"><code>(Get-FileHash .\eva-0.32.0-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS">SHA256SUMS</a>, ignoring uppercase and lowercase. These builds are unsigned. Only continue if the hashes match.</p>
+            <pre class="copyable"><code>Expand-Archive .\eva-0.32.0-windows-x86_64.zip .
+Set-Location .\eva-0.32.0-windows-x86_64
 .\install.ps1 -DryRun</code></pre>
             <p>Check where Eva will go, then install it for your Windows account.</p>
             <pre class="copyable"><code>.\install.ps1</code></pre>
@@ -113,7 +113,7 @@ Set-Location .\eva-0.31.0-windows-x86_64
           <details name="platform" id="docker">
             <summary>Docker <span>Linux AMD64 or ARM64</span></summary>
             <p>Use a separate workspace with a persistent data volume. This container has its own files. To use your host’s projects and tools, read about <a href="../docs/hosting/#use-the-tools-already-installed-on-the-server-server-mode">server mode</a> first.</p>
-            <pre class="copyable"><code>docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data ghcr.io/jamesarslan/eva-agent-workspace:0.31.0</code></pre>
+            <pre class="copyable"><code>docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data ghcr.io/jamesarslan/eva-agent-workspace:0.32.0</code></pre>
             <p>Once the container starts, request a one-time sign-in code.</p>
             <pre class="copyable"><code>docker exec -it eva eva connect</code></pre>
             <p>Open <code>http://127.0.0.1:4310</code> on this computer and paste the code. The service is already running. For later commands, replace <code>eva</code> with <code>docker exec -it eva eva</code>.</p>
@@ -130,8 +130,8 @@ Set-Location .\eva-0.31.0-windows-x86_64
           </details>
           <details name="platform" id="source">
             <summary>From source <span>Git and stable Rust</span></summary>
-            <p>Build the release from Git. Omit <code>--branch v0.31.0</code> to try the latest development branch.</p>
-            <pre class="copyable"><code>git clone --depth 1 --branch v0.31.0 https://github.com/jamesarslan/eva-agent-workspace.git
+            <p>Build the release from Git. Omit <code>--branch v0.32.0</code> to try the latest development branch.</p>
+            <pre class="copyable"><code>git clone --depth 1 --branch v0.32.0 https://github.com/jamesarslan/eva-agent-workspace.git
 cd eva-agent-workspace
 cargo build --workspace --locked</code></pre>
             <p>From the same folder, set up the copy you just built.</p>
@@ -142,7 +142,7 @@ cargo build --workspace --locked</code></pre>
             <a class="more" href="#model">Connect a model →</a>
           </details>
         </div>
-        <p class="subtle">The install scripts in the archives check the included file hashes and install in your personal bin folder. <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0">All downloads ↗</a> <a href="../docs/maintenance/#windows-installer-and-linux-packages">Remove Eva ↗</a></p>
+        <p class="subtle">The install scripts in the archives check the included file hashes and install in your personal bin folder. <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.32.0">All downloads ↗</a> <a href="../docs/maintenance/#windows-installer-and-linux-packages">Remove Eva ↗</a></p>
       </section>
       <section id="setup">
         <h2>Start Eva from a Mac or Linux archive</h2>
@@ -158,7 +158,7 @@ cargo build --workspace --locked</code></pre>
         <p>Open Eva and choose <strong>First steps</strong>. You need one of these.</p>
         <ul>
           <li><strong>A model server on this computer</strong>, such as llama.cpp, vLLM, LM Studio or Ollama. First steps shows it. Choose <strong>Use</strong>.</li>
-          <li><strong>A ChatGPT plan.</strong> It works through the Codex program, signed in with ChatGPT: <a href="../docs/agent-sign-ins/#a-chatgpt-plan-in-eva-native">what you need</a>.</li>
+          <li><strong>A ChatGPT plan.</strong> Choose <a href="../docs/agent-sign-ins/#a-chatgpt-plan-in-eva-native">Sign in with ChatGPT or Codex</a>.</li>
           <li><strong>An API key.</strong> The service charges you. Choose <strong>Models → Add an account</strong> for the browser. The command below needs it once more, in the terminal. For OpenRouter this asks for the key and keeps it in the vault of your system. Put in the name of a model.
             <pre class="copyable"><code>eva lanes add cloud --service openrouter --model MODEL --key-from-vault</code></pre></li>
           <li><strong>None of these.</strong> <strong>Models → Local models</strong> has models to download, from 2.7 GB. <strong>Fits this computer</strong> filters them. <a href="../docs/local-models/#download-your-first-model">Step by step</a>. How well the small ones repair bugs was not measured.</li>
@@ -178,7 +178,7 @@ if (day !== "2026-03-06") process.exitCode = 1</code></pre>
         <p>It is half past midnight on Friday in Tokyo, but <code>node day.js</code> prints Thursday and ends with an error. In that folder, give Eva the bug and the command that decides. <code>--server</code> is the address of your model server. One that Eva downloaded and started is at <code>http://127.0.0.1:10532</code>.</p>
         <pre class="copyable"><code>eva run --server http://127.0.0.1:8080 --check "node day.js" "Fix only dateLabel in day.js, so that it keeps the calendar day written in the timestamp. Leave the check below it unchanged."</code></pre>
         <p>With a ChatGPT plan, write <code>--account chatgpt</code> in place of <code>--server</code> and the address. With the API key from above, write <code>--lane cloud</code>. <a href="../docs/commands/#eva-lanes">Other services</a></p>
-        <p>When the model says it is finished, Eva runs <code>node day.js</code>. If it fails, the model reads the output and goes on, three checks at most. In a project Eva changes files without asking each time, and asks before steps that look risky.</p>
+        <p>When the model says it is finished, Eva runs <code>node day.js</code>. If it fails, the model reads the output and goes on, three checks at most. In Smart mode Eva can edit files without asking each time.</p>
         <p>To put the file back, run <code>eva -c</code> in the same folder, type <code>/undo</code> and press <strong>y</strong>.</p>
         <p>Now your own project: the test that fails goes after <code>--check</code>.</p>
         <pre class="copyable"><code>eva run --server http://127.0.0.1:8080 --check "npm test" "Fix the bug that makes the test fail. Leave the test unchanged."</code></pre>
@@ -186,6 +186,8 @@ if (day !== "2026-03-06") process.exitCode = 1</code></pre>
       <section id="next">
         <h2>What next</h2>
         <ul>
+          <li><a href="../docs/work/#starting-a-session">Choose access for one Work session</a> without changing the next one</li>
+          <li><a href="../docs/messaging/#use-a-linked-whatsapp-device">Link a dedicated WhatsApp number</a> on a Unix host</li>
           <li><a href="../docs/web/#project-assistants-and-dream-mode">Create a project assistant and choose how it learns</a></li>
           <li><a href="../docs/plugins/#add-mail-and-slack-accounts">Connect a mailbox or Slack workspace</a></li>
           <li><a href="../docs/voice/#english-swedish-and-turkish-with-tinyasr">Set up dictation in English, Swedish or Turkish</a></li>
@@ -201,7 +203,7 @@ if (day !== "2026-03-06") process.exitCode = 1</code></pre>
     </article>
   </main>
   <footer class="wrap"><a class="brand" href="#top"><img src="../assets/eva-app-dark.svg" width="32" height="32" alt="">Eva</a>
-    <a href="../">Overview</a><a href="../docs/local-models/">Local models ↗</a><a href="../docs/server/#step-by-step">Remote access ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/tree/v0.31.0/docs">All docs ↗</a>
+    <a href="../">Overview</a><a href="../docs/local-models/">Local models ↗</a><a href="../docs/server/#step-by-step">Remote access ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/tree/v0.32.0/docs">All docs ↗</a>
   </footer>
 </body>
 </html>

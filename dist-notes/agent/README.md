@@ -238,7 +238,7 @@ On 56 public tasks that nobody of us had looked at, two tries each, with the sam
 
 ## What the install script does
 
-It compares the SHA-256 checksum of the download, needs no administrator and starts no service. On Windows it adds its folder to your own PATH; on macOS and Linux it says when `~/.local/bin` is not in it. It stops when it finds another program named `eva`. `EVA_VERSION=0.31.0` before `sh` takes that version and not the newest. You can read [install.sh](install.sh) and [install.ps1](install.ps1) first, or take the archive from the [releases](https://github.com/@REPOSITORY@/releases) yourself. The programs are not signed yet: when you download one in a browser, Windows and macOS warn you.
+It compares the SHA-256 checksum of the download, needs no administrator and starts no service. On Windows it adds its folder to your own PATH; on macOS and Linux it says when `~/.local/bin` is not in it. It stops when it finds another program named `eva`. `EVA_VERSION=0.32.0` before `sh` takes that version and not the newest. You can read [install.sh](install.sh) and [install.ps1](install.ps1) first, or take the archive from the [releases](https://github.com/@REPOSITORY@/releases) yourself. The programs are not signed yet: when you download one in a browser, Windows and macOS warn you.
 
 The program is one file. See the [latest release](https://github.com/@REPOSITORY@/releases/latest) for the download size on each system.
 

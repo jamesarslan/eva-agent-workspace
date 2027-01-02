@@ -1,6 +1,6 @@
-# Eva 0.31.0 (public beta)
+# Eva 0.32.0 (public beta)
 
-[Review a bot’s memory](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#review-a-bots-memory) · [Follow a job back to Chat](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#runs) · [Connect mail or Slack](https://jamesarslan.github.io/eva-agent-workspace/docs/plugins/#add-mail-and-slack-accounts)
+[Choose access for one session](https://jamesarslan.github.io/eva-agent-workspace/docs/work/#starting-a-session) · [Review what a bot learns while idle](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#project-assistants-and-dream-mode) · [Link a dedicated WhatsApp number](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/#use-a-linked-whatsapp-device)
 
 Eva is a coding agent written in Rust for macOS, Windows and Linux. It can read a project, propose and make changes, and use your own test to check a fix. The terminal runs on the computer with the project. The full workspace also lets you follow that work from a browser or phone. The model can run locally or at a provider.
 
@@ -8,12 +8,12 @@ Eva is a coding agent written in Rust for macOS, Windows and Linux. It can read 
 
 ## Choose one package
 
-The [v0.31.0 workspace release](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.31.0) includes the `eva` command, `eva-d` with the browser interface, the `wb` workbench and the `eva-evals` measurement tool.
+The [v0.32.0 workspace release](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.32.0) includes the `eva` command, `eva-d` with the browser interface, the `wb` workbench and the `eva-evals` measurement tool.
 
 - macOS has DMGs for Apple silicon and Intel. The app requires macOS 13 or later. [Enable the terminal command](https://jamesarslan.github.io/eva-agent-workspace/guide/#mac-terminal) before using `eva` in a shell.
 - Windows has an x64 setup program. Linux has .deb packages for amd64 and arm64 and .rpm packages for x86_64 and aarch64.
-- Portable archives cover the same platforms. Compare the download with the [release checksums](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/SHA256SUMS). Unsigned downloads can trigger a system warning.
-- The [container image](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/) for Linux amd64 and arm64 is `ghcr.io/jamesarslan/eva-agent-workspace:0.31.0`.
+- Portable archives cover the same platforms. Compare the download with the [release checksums](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/SHA256SUMS). Unsigned downloads can trigger a system warning.
+- The [container image](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/) for Linux amd64 and arm64 is `ghcr.io/jamesarslan/eva-agent-workspace:0.32.0`.
 
 The [standalone terminal agent](https://github.com/jamesarslan/eva-agent-cli) runs without the browser interface or a background service. Both installations provide `eva`. A workspace user already has the command.
 
@@ -62,7 +62,7 @@ Eva connects to local servers such as llama.cpp, vLLM, LM Studio and Ollama. A p
 
 On a connected computer, use **+** beside the computer and choose a model in the message box. A new or existing Chat lists that computer’s available accounts and models. For models supporting High reasoning effort, High is the default unless another value is set. The computer doing the work uses its own credentials. Changing models can send earlier messages to the newly selected model. Older peers may use their usual model until updated.
 
-Remote Chat works with macOS, Linux and Windows computers. Starting a remote Work session or running a remote command requires macOS or Linux on that computer. A supported Eva Native Work session can choose its model at the start. An existing Work session keeps its model.
+Remote Chat and Work support macOS, Linux and [Windows](https://jamesarslan.github.io/eva-agent-workspace/docs/other-computers/#windows). A Windows host needs the owner channel enabled for Work. Both computers check remote PowerShell commands.
 
 After a first message, **Copy link** beside the chat title gives a way back to that chat. The recipient still needs access to the same Eva installation. **Review in Work** lets you review the draft, project and permissions before sending. Chat history stays in Chat.
 
@@ -72,21 +72,25 @@ After a first message, **Copy link** beside the chat title gives a way back to t
 
 A new installation set up by a person normally starts at Balanced with Smart chat. Existing installations keep their settings. Setup by an agent starts at Safe. A bare server started without human setup also uses Safe. The operating system sandbox is optional on supported platforms. Permission rules can miss risky actions.
 
+In Work, choose **Read only** with Eva Native project tools to inspect a project without edits or commands. Access applies to one session unless you save project defaults. **Allow everything** can be turned off and cannot be saved as a default. In an attached terminal, `/mode status` reports the current access.
+
+Optional automatic Dream waits for Chat and Work to be idle. A new request interrupts the review. Choose the reviewer separately from the answering model. Linked phone chats are excluded. Review and undo learned preferences in the agent’s settings.
+
 A supported approval card can grant listed reads for one connection in a chat or Work session. A different account, tool or conversation needs its own decision. Sending or changing data requires a separate decision. **Review** in Chat and `/ask` in the terminal let you end a grant.
 
 Hosted models can receive prompts, history and tool output. Built-in web search can send search terms to outside services even with a local model. `--no-web` disables the built-in web tools for one CLI run or chat. External tools have their own permissions.
 
-For optional messaging, the owner can use **Settings → Messaging** or run `eva messaging telegram` or `eva messaging whatsapp` on the computer that answers. Telegram uses a bot. WhatsApp Business requires a Meta app and public HTTPS callback. Connections begin without project access. Paired chats take text only and cannot run commands or approve work. Use Eva’s signed-in browser for approvals.
+In **Settings → Messaging**, Telegram uses a bot and WhatsApp Business requires a Meta app and public HTTPS callback. A separate option on Unix links a dedicated WhatsApp number through a local Hermes bridge. Each approved sender has separate chats and notes. The dashboard owner can read these chats. A compatible model can answer photo questions. A chart or PDF can go back to the sender without granting project access. Use Eva’s signed-in browser for approvals.
 
 [Safety](https://jamesarslan.github.io/eva-agent-workspace/docs/safety/) · [Read approvals](https://jamesarslan.github.io/eva-agent-workspace/docs/why-she-asks/) · [Privacy](https://jamesarslan.github.io/eva-agent-workspace/docs/privacy-and-security/) · [Web search](https://jamesarslan.github.io/eva-agent-workspace/docs/web-reading/) · [Messaging](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/)
 
 ## Evidence and terms
 
-The [published comparison](https://jamesarslan.github.io/eva-agent-workspace/docs/results/) used 56 tasks with two attempts each on one RTX 5090. Two development builds of Eva passed 95 and 90 of 112 attempts. Goose 1.64.0 passed 93. The comparison establishes no clear winner. It does not report a score for v0.31.0. Older [sample project films](https://jamesarslan.github.io/eva-agent-workspace/demos/) show 0.24 with fictional data.
+The [published comparison](https://jamesarslan.github.io/eva-agent-workspace/docs/results/) used 56 tasks with two attempts each on one RTX 5090. Two development builds of Eva passed 95 and 90 of 112 attempts. Goose 1.64.0 passed 93. The comparison establishes no clear winner. It does not report a score for v0.32.0. Older [sample project films](https://jamesarslan.github.io/eva-agent-workspace/demos/) show 0.24 with fictional data.
 
-Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/LICENSE). Other bundled programs, model weights and provider services retain their own terms.
+Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/LICENSE). Other bundled programs, model weights and provider services retain their own terms.
 
-[Original source at v0.31.0](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.31.0) · [Release notes](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.31.0/CHANGELOG.md) · [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/)
+[Original source at v0.32.0](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.32.0) · [Release notes](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.32.0/CHANGELOG.md) · [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/)
 
 ## Short demonstrations
 

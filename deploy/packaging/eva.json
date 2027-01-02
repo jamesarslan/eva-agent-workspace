@@ -1,13 +1,13 @@
 {
-  "version": "0.31.0",
+  "version": "0.32.0",
   "description": "Coding agent for the terminal and browser with local or cloud models",
   "homepage": "https://jamesarslan.github.io/eva-agent-workspace/",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.31.0/eva-0.31.0-windows-x86_64.zip",
+      "url": "https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.32.0/eva-0.32.0-windows-x86_64.zip",
       "hash": "REPLACE_WITH_WINDOWS_X86_64_SHA256",
-      "extract_dir": "eva-0.31.0-windows-x86_64"
+      "extract_dir": "eva-0.32.0-windows-x86_64"
     }
   },
   "bin": [

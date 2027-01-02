@@ -21,7 +21,7 @@ irm https://raw.githubusercontent.com/jamesarslan/eva-agent-cli/main/install.ps1
 **Build the full workspace from source** in a new folder with Git, stable Rust and a C compiler. On Windows, install the Visual Studio C++ build tools and CMake. This starts setup for the tagged build. Open it afterwards with `./target/debug/eva open`.
 
 ```sh
-git clone --depth 1 --branch v0.31.0 https://github.com/jamesarslan/eva-agent-workspace.git && cd eva-agent-workspace && cargo build --workspace --locked && ./target/debug/eva setup
+git clone --depth 1 --branch v0.32.0 https://github.com/jamesarslan/eva-agent-workspace.git && cd eva-agent-workspace && cargo build --workspace --locked && ./target/debug/eva setup
 ```
 
 **Give this to a coding agent**

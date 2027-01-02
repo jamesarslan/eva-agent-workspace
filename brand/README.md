@@ -14,7 +14,7 @@ The mark is an open "e" drawn with one stroke, and a dot for the answer.
 | `png/eva-180.png`, `png/eva-192.png`, `png/eva-512.png` | The dark square icon as pictures | Phone home screens and the web app manifest |
 | `png/eva.ico` | The dark square icon in the sizes Windows uses, made from `png/eva-512.png` | The Windows setup file and its menu entry |
 | `mac/Eva.icon`, `mac/Assets.car`, `mac/Eva.icns` | The icon of the Mac app, light and dark: the Icon Composer source and what `actool --app-icon Eva --platform macosx --minimum-deployment-target 13.0` makes of it | The Eva app. Run `actool` again after a change of the source |
-| `social-preview.png` | Wide card: what Eva does, and a real run in which the check fails once and then passes, 1280×640 | The picture shown when a link to Eva is shared |
+| `social-preview.png` | “Choose access for one session.” A 1280×640 card showing the [Work access settings](../docs/images/work-start.png) with “Allow everything for this session” unchecked | The picture shown when a link to Eva is shared |
 
 ## Shape
 

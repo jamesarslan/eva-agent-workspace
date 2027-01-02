@@ -2172,5 +2172,5 @@ eva version
 Example output:
 
 ```text
-eva 0.31.0
+eva 0.32.0
 ```

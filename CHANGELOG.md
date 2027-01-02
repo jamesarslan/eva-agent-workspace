@@ -6,10 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.32.0] - 2027-01-02
+
+**Public beta** · [Install Eva](docs/getting-started.md) · [Choose access for one session](docs/work.md#starting-a-session) · [Set up a linked phone](docs/messaging.md#use-a-linked-whatsapp-device)
+
+Start with a question in Chat. When you need a change, open Work, check the project and choose what the agent may do. You can try different settings without changing how the next session starts.
+
+### Changed
+
+- The Work launcher saves settings only when you choose **Save as project defaults**. You can turn off **Allow everything** during a session. It cannot become the project default. Previously saved Turbo settings no longer start a session with full access.
+- Check access with `/mode status` in an attached Work terminal. A mode change removes the previous grant. The launcher and terminal reject access the selected program cannot enforce.
+- Review [connected apps](docs/plugins.md), the agents that can use them and the accounts available to each. Choose an [image model](docs/batteries.md#choose-an-ai-image-model) separately from the model that answers. The image provider can charge for each request.
+
 ### Fixed
 
 - Playwright follows **Allow everything** in Native Work for ordinary public pages, project HTML previews and local servers Eva can verify belong to that session.
-- Work no longer saves Turbo as a project default. A mode change also removes the session’s previous grant. The launcher and terminal reject access the selected program cannot enforce.
 - Work handovers and interrupted tasks keep the latest request, unfinished tasks and command results. Paused and denied work stays stopped.
 - Verified hub owners can use a bot’s notes and search its previous chats with recall enabled. Linked phone chats stay out of automatic recall after disconnection.
 - Removing a WhatsApp sender retires their personal notes and access to previous chats. A repeated delivery attempt cannot resend the same file to the same person in one turn.
@@ -18,16 +29,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Automatic Dream waits for Chat and Work to go quiet. After a restart, it can pick up eligible reviews that were waiting. Review and undo changes in the bot’s memory.
-- Use `eva work start PROJECT --trust edits` for one session. Add `--remember` to make that the project default.
+- [Automatic Dream](docs/web.md#project-assistants-and-dream-mode) waits for Chat and Work to go quiet. After a restart, it can pick up eligible reviews that were waiting. Review and undo changes in the bot’s memory.
+- Start [remote Work on Windows](docs/other-computers.md#windows) over SSH and review PowerShell commands on both computers.
+- Use `eva work start PROJECT --trust edits` for one session. Add `--remember` to make that the project default. For an inspection without edits or commands, choose **Read only** with Eva Native project tools.
 - Eva can [make charts, schedule pictures, simple drawings and PDFs](docs/batteries.md#make-a-chart-picture-or-pdf) as part of a reply. The built-in `visuals` battery works locally in Native Chat, Native Work and the terminal. Connected command-line agents can also return attachments in Chat. Other agents can use `eva_create_visual` over MCP.
-- [Linked WhatsApp chats](docs/messaging.md#get-a-chart-picture-or-pdf-in-a-reply) can receive a new picture or PDF directly in a reply. Sending a PNG or PDF from Native Chat to saved people still needs a separate review.
-- Linked WhatsApp users can ask about a photo and save personal notes across chats. Each starts with Eva only. Allow other bots separately in **Edit people**.
-
-- A trusted person can send a prepared PDF from linked WhatsApp. Enable sending in **Settings → Messaging → Edit people**, then use **/pdfs** and **Send travel guide to Family**.
-
 - Verified hub owners can opt in to **Allow everything** for one Native chat. Open the shield to start Work, or choose **+ → Include another chat** for context.
-- On Unix, [connect a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device) through a local Hermes bridge. Each permitted sender gets a separate chat. Pair in **Settings → Messaging** and edit allowed people there or with `eva messaging senders`.
+- On Unix, [connect a dedicated WhatsApp number](docs/messaging.md#use-a-linked-whatsapp-device) through a local Hermes bridge. Pair in **Settings → Messaging**. Each permitted sender gets separate chats and personal notes, and can ask about a photo with a compatible model.
+- [Linked WhatsApp chats](docs/messaging.md#get-a-chart-picture-or-pdf-in-a-reply) can receive a new picture or PDF directly in a reply. Sending a PNG or PDF from Native Chat to saved people still needs a separate review.
+- Allow other bots or sending prepared PDFs separately for each number in **Edit people**. A trusted sender can use `/pdfs` and `Send travel guide to Family`.
 
 ## [0.31.0] - 2027-01-01
 
