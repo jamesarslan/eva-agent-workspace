@@ -38,6 +38,8 @@ The setup choice controls what Eva can use. Your [permission mode](safety.md) co
 
 Tool availability depends on your platform and edition. The terminal-only edition leaves out computer use and voice. Even a tool that runs locally can return information to a model on another computer. Choose a model and an account that fit the material you plan to use.
 
+`eva batteries try mcp` asks ready plugin servers for their tools. It skips paused accounts, accounts off for Eva, and accounts limited to an agent, chat or project. Check browser access separately with `eva batteries try browser`. Neither check uses your personal Chrome session.
+
 ## Make a chart, picture or PDF
 
 Try “I studied 3 hours on Monday, 5 on Tuesday and 2 on Wednesday. Show the difference in a chart.” For a printable version, ask “Make a PDF with the daily hours and the total.”

@@ -91,6 +91,16 @@ fn small_browser(data: &Path) -> bool {
     headless::program(data).is_some()
 }
 
+// A battery check has neither a project nor a chat to authorize a scoped account.
+fn available(account: &eva_plugins::AccountView) -> bool {
+    account.enabled.eva != Some(false) && account.enabled.open_to_all() && account.enabled.projects.is_empty()
+}
+
+fn program(account: &eva_plugins::AccountView, catalog: &eva_plugins::Catalog) -> bool {
+    available(account) && account.service != DRIVER && account.service != eva_plugins::my_chrome::SERVICE
+        && account.entry(catalog).is_some_and(|entry| !matches!(entry.reach(account.read_only), ServiceReach::NotAToolServer))
+}
+
 impl Here {
     pub(super) fn new(data: &Path) -> Self {
         Self::at(data, &crate::base::resolve_eva_home())
@@ -116,9 +126,9 @@ impl Here {
         if !store.adapter_state(entry).installed() {
             return None;
         }
-        let account = store.list_accounts(None).ok()?.into_iter().find(|account| account.service == DRIVER && account.ready && account.enabled.eva != Some(false))?;
-        // Without its own browser it would open the person's Chrome.
-        account.managed_browser.then_some(account.id)
+        store.list_accounts(None).ok()?.into_iter().find(|account| {
+            account.service == DRIVER && available(account) && account.ready && account.managed_browser
+        }).map(|account| account.id)
     }
 
     fn folder(&self) -> Result<tempfile::TempDir, String> {
@@ -142,18 +152,24 @@ impl Here {
     }
 
     fn get_browser(&self, part: &mut dyn FnMut(String)) -> Result<(), String> {
+        let store = self.store()?;
+        let accounts = store.list_accounts(None).map_err(|e| e.to_string())?;
+        let mut drivers = accounts.into_iter().filter(|account| account.service == DRIVER).peekable();
+        let existing = if drivers.peek().is_some() {
+            Some(drivers.find(available).ok_or("Playwright is off or limited to certain agents or projects. Review it in Tools before installing the browser.")?)
+        } else {
+            None
+        };
         if !small_browser(&self.data) {
             headless::install(&self.data, &Progress::default()).map_err(|e| e.to_string())?;
             part(SMALL.into());
         }
-        let store = self.store()?;
         let entry = store.catalog().get(DRIVER).ok_or("This Eva does not know Playwright.")?;
         if !store.adapter_state(entry).installed() {
             store.install_adapter(DRIVER).map_err(|e| e.to_string())?;
             part(ADAPTER.into());
         }
-        let accounts = store.list_accounts(None).map_err(|e| e.to_string())?;
-        let account = match accounts.into_iter().find(|account| account.service == DRIVER) {
+        let account = match existing {
             Some(account) => account,
             None => {
                 let none = Default::default();
@@ -162,9 +178,6 @@ impl Here {
                 account
             }
         };
-        if account.enabled.eva == Some(false) {
-            return Err(format!("The plugin {} is off for Eva. Remove it with eva plugins remove {}, then try again.", account.label, account.name));
-        }
         if !account.managed_browser {
             store.choose_browser(&account.id, DRIVER, false, BrowserAction::Use).map_err(|e| e.to_string())?;
         }
@@ -205,13 +218,17 @@ impl Here {
 
     fn programs(&self) -> (State, String, Option<Offer>, Option<String>) {
         let ready = |about: String| (State::Ready, about, None, None);
-        let accounts = match self.store().and_then(|store| store.list_accounts(None).map_err(|e| e.to_string())) {
-            Ok(accounts) => accounts,
+        let store = match self.store() {
+            Ok(store) => store,
             Err(why) => return (State::Missing, why, None, None),
         };
-        let (good, bad): (Vec<_>, Vec<_>) = accounts.iter().filter(|account| account.service != DRIVER).partition(|account| account.ready);
+        let accounts = match store.list_accounts(None) {
+            Ok(accounts) => accounts,
+            Err(why) => return (State::Missing, why.to_string(), None, None),
+        };
+        let (good, bad): (Vec<_>, Vec<_>) = accounts.iter().filter(|account| program(account, store.catalog())).partition(|account| account.ready);
         match (good.len(), bad.first()) {
-            (0, None) => ready("None is connected. Catalogue: eva plugins catalogue, eva plugins add. Own server: eva mcp add, eva mcp remove.".into()),
+            (0, None) => ready("No plugin servers are available to Eva outside a chat or project. Manage: eva plugins list, eva mcp add.".into()),
             (some, Some(first)) => {
                 let about = format!("{some} ready. {} needs a sign-in or a key{}.", first.label, if bad.len() > 1 { format!(", and {} more", bad.len() - 1) } else { String::new() });
                 (State::SignIn, about, None, Some(format!("eva plugins test {}", first.name)))
@@ -224,15 +241,16 @@ impl Here {
         let store = self.store()?;
         let (mut tools, mut servers) = (0, 0);
         for account in store.list_accounts(None).map_err(|e| e.to_string())? {
-            let server = account.entry(store.catalog()).is_some_and(|entry| !matches!(entry.reach(account.read_only), ServiceReach::NotAToolServer));
-            // The person's own Chrome is only for a chat with the person.
-            if !account.ready || !server || account.service == eva_plugins::my_chrome::SERVICE {
+            if !account.ready || !program(&account, store.catalog()) {
                 continue;
             }
             tools += crate::plugins_cmd::fetch_account_tools(&store, &account, &PathLookup)?.len();
             servers += 1;
         }
-        Ok(if servers == 0 { "none is connected, so there was nothing to ask".into() } else { format!("{servers} answered, with {tools} tools") })
+        if servers == 0 {
+            return Err("No ready plugin servers are available to test outside a chat or project. Check eva plugins list.".into());
+        }
+        Ok(format!("{servers} answered, with {tools} tools"))
     }
 
     #[cfg(feature = "full")]
@@ -579,6 +597,31 @@ impl Computer for Here {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_checks_leave_paused_private_and_other_engine_accounts_alone() {
+        let data = tempfile::tempdir().unwrap();
+        let here = Here::new(data.path());
+        let store = PluginStore::with_default_catalog(data.path(), eva_plugins::MemoryVault::new()).unwrap();
+        let account = store.save_unassigned_account("context7", "Demo docs", &Default::default(), &Default::default()).unwrap();
+        let listed = || here.programs().1.contains("Demo docs");
+        let skipped = || {
+            assert!(!listed());
+            assert!(here.try_programs().unwrap_err().starts_with("No ready plugin servers"));
+        };
+        store.set_account_engines(&account.id, false, &[eva_plugins::Harness::Codex].into()).unwrap();
+        skipped();
+        store.set_account_engines(&account.id, true, &Default::default()).unwrap();
+        assert!(listed());
+        store.set_paused(&account.id, true).unwrap();
+        skipped();
+        store.set_paused(&account.id, false).unwrap();
+        store.set_only_for(&account.id, Some(eva_plugins::OnlyFor::Agents(vec!["eva".into()]))).unwrap();
+        skipped();
+        let driver = store.save_account(DRIVER, "Browser", &Default::default(), &Default::default(), None, &[]).unwrap();
+        store.set_paused(&driver.id, true).unwrap();
+        assert!(here.get_browser(&mut |_| panic!("unexpected install")).unwrap_err().contains("Playwright is off"));
+    }
 
     #[test]
     fn each_package_manager_gets_a_line_a_person_would_type() {
