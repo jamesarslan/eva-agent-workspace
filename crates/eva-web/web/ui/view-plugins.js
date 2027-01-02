@@ -1586,6 +1586,9 @@ export function renderPlugins(root, props) {
     ? pluginSetupButton(plugins, changed) : null;
   const page = el("div", { class: "view plugins-hub" },
     el("h1", { class: "sr-only", text: "Connectors", attrs: { tabindex: "-1" } }));
+  // Keep the way back available even while the catalog loads or if it fails.
+  if (fromSetup) page.append(el("div", { class: "page-head" },
+    el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" })));
   const related = el("nav", { class: "connector-links", attrs: { "aria-label": "Related settings" } },
     el("a", { class:"link", href:"#/connections", text:"All tools" }),
     el("a", { class:"link", href:"#/models", text:"Models" }),
@@ -1665,9 +1668,7 @@ export function renderPlugins(root, props) {
     nav.children[target].click();
   });
   page.append(el("div", { class: "plugin-nav" }, nav,
-    el("div", { class: "page-head-actions" },
-      fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" }) : null,
-      start, addMcp)));
+    el("div", { class: "page-head-actions" }, start, addMcp)));
   if (activeTab === "kits") page.dataset.category = category;
   if (activeTab === "kits") {
     if (kitsLoading && !kitsData) {
