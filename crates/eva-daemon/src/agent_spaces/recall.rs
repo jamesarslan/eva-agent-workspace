@@ -114,12 +114,13 @@ fn matches(db: &EvaDb, dot: &str, request: &Search, omit: Option<&str>, terms: S
     if request.project.len() > 180 {
         return Err("Choose a project.".into());
     }
-    // Require a bound thread. Do not mix in feeds, approvals, unfinished
-    // prompts, orphaned rows or a different folder's conversations.
+    // Only the owner's explicit desktop search may find paired chats.
+    // Keep them out of the agent's index, not just its displayed results.
     let scope = "FROM messages m JOIN threads t ON t.id=m.thread_id AND t.dot_id=m.dot_id
         WHERE (?5 OR m.dot_id=?1) AND (?6 OR COALESCE(t.project_id,'')=?2) AND t.id<>?3 AND t.deleted_at IS NULL
           AND m.sender IN ('user','assistant') AND COALESCE(m.turn_outcome,'') IN ('','done')
-          AND length(m.content)>0";
+          AND length(m.content)>0
+          AND (?7 OR NOT EXISTS(SELECT 1 FROM messaging_threads WHERE thread=t.id))";
     let search = request.message.is_none() && !terms.is_empty();
     if search {
         c.execute_batch("PRAGMA temp_store=MEMORY;
@@ -133,7 +134,7 @@ fn matches(db: &EvaDb, dot: &str, request: &Search, omit: Option<&str>, terms: S
         let most = if request.all_agents || request.all_projects { 5000 } else { 1000 };
         c.execute(
             &sql,
-            params![dot, request.project, omit.unwrap_or_default(), most, request.all_agents, request.all_projects],
+            params![dot, request.project, omit.unwrap_or_default(), most, request.all_agents, request.all_projects, omit.is_none()],
         )
         .map_err(|_| STORE)?;
     }
@@ -144,6 +145,8 @@ fn matches(db: &EvaDb, dot: &str, request: &Search, omit: Option<&str>, terms: S
             FROM temp.recent JOIN messages m ON m.id=recent.rowid
             JOIN threads t ON t.id=m.thread_id AND t.dot_id=m.dot_id
             WHERE (?5 OR m.dot_id=?1) AND (?6 OR COALESCE(t.project_id,'')=?2) AND t.id<>?3 AND recent MATCH ?4
+              AND t.deleted_at IS NULL
+              AND (?7 OR NOT EXISTS(SELECT 1 FROM messaging_threads WHERE thread=t.id))
             ORDER BY rank, m.id DESC LIMIT 50"
         )
     } else {
@@ -163,7 +166,7 @@ fn matches(db: &EvaDb, dot: &str, request: &Search, omit: Option<&str>, terms: S
     let mut q = c.prepare(&sql).map_err(|_| STORE)?;
     let hits = q
         .query_map(
-            params![dot, request.project, omit.unwrap_or_default(), needle, request.all_agents, request.all_projects],
+            params![dot, request.project, omit.unwrap_or_default(), needle, request.all_agents, request.all_projects, omit.is_none()],
             |r| {
                 let text: String = r.get(7)?;
                 let hit = Hit {
@@ -226,6 +229,7 @@ fn on_day(db: &EvaDb, dot: &str, project: &str, current: &str, day: NaiveDate) -
              WHERE m.dot_id=?1 AND COALESCE(t.project_id,'')=?2 AND t.id<>?3 AND t.deleted_at IS NULL
                AND m.sender IN ('user','assistant') AND COALESCE(m.turn_outcome,'') IN ('','done')
                AND length(m.content)>0 AND m.created_at>=?4 AND m.created_at<?5
+               AND NOT EXISTS(SELECT 1 FROM messaging_threads WHERE thread=t.id)
              ORDER BY m.id DESC LIMIT 1000",
         )
         .map_err(|_| STORE)?;
@@ -295,6 +299,14 @@ pub(crate) async fn search(
     }
 }
 
+/// The hub sets `hub_chat` only after verifying a signed Chat owner.
+/// Use the reviewed bot's own recall opt-in, never a desktop access flag.
+pub(crate) fn reviewed_hub(db: &EvaDb) -> bool {
+    db.hub_chat && db.agent.as_ref().is_some_and(|p| {
+        !p.archived && p.options.recall && db.reviewed_agent_revision == Some(p.revision)
+    })
+}
+
 pub(crate) struct HistoryTool {
     pub db: EvaDb,
     pub dot: String,
@@ -326,8 +338,9 @@ impl Tool for HistoryTool {
         if day.is_none() && query.is_empty() {
             return ToolOutput::err("Enter search words or a day.");
         }
-        if !self.db.direct_chat
+        if !(self.db.direct_chat || reviewed_hub(&self.db))
             || !self.db.agent.as_ref().is_some_and(|p| p.options.recall)
+            || self.db.open_in_messenger(&self.thread)
             || self.db.secrets_vault.unsafe_for_memory(query)
         {
             return ToolOutput::err("This search is unavailable.");
@@ -413,6 +426,46 @@ mod tests {
     }
 
     #[test]
+    fn paired_chats_and_branches_stay_out_of_recall_after_disconnect() {
+        let home = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        let chat = |title: &str| db.create_thread_in_project("eva", title, None).unwrap().id;
+        let (here, phone, desk) = (chat("Here"), chat("Phone"), chat("Desk"));
+        let say = |id: &str, text: &str| db.append_message_in_thread("eva", id, "user", "local", text).unwrap();
+        let guest = say(&phone, "Orchid for a guest");
+        say(&desk, "Orchid for the garden");
+        let c = db.open_conn().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 3, 5).unwrap();
+        let at = Local.from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap()).unwrap().with_timezone(&Utc);
+        c.execute("UPDATE messages SET created_at=?1", [at.to_rfc3339_opts(SecondsFormat::Secs, true)]).unwrap();
+        c.execute(
+            "INSERT INTO messaging_chats(link,number,thread,agent,project,selected) VALUES('sample',1,?1,'eva','',1)",
+            [&phone],
+        ).unwrap();
+        let query = Search { query: "orchid".into(), ..Search::default() };
+        let recalled = |db: &EvaDb| lookup(db, "eva", &query, Some(&here)).unwrap()
+            .into_iter().map(|h| h.thread).collect::<Vec<_>>();
+        assert_eq!(recalled(&db), [desk.as_str()]);
+        // Simulate upgrading a database with an existing pairing.
+        c.execute("DELETE FROM messaging_threads", []).unwrap();
+        crate::channels::init_schema(&c).unwrap();
+        c.execute("DELETE FROM messaging_chats", []).unwrap();
+        let branch = db.branch_thread("eva", &phone, guest.id).unwrap().unwrap();
+        let reopened = EvaDb::open(home.path().join("eva.db")).unwrap();
+        assert_eq!(recalled(&reopened), [desk.as_str()]);
+        assert_eq!(lookup(&reopened, "eva", &query, Some("")).unwrap().len(), 1);
+        let day = on_day(&reopened, "eva", "", &here, date).unwrap();
+        assert_eq!(day, [json!({"title":"Desk", "began_with":"Orchid for the garden"})]);
+        let owner = lookup(&reopened, "eva", &query, None).unwrap();
+        assert!(owner.iter().any(|h| h.thread == phone));
+        assert!(owner.iter().any(|h| h.thread == branch.id));
+        reopened.delete_thread("eva", &phone).unwrap();
+        reopened.purge_deleted_threads(0).unwrap();
+        let marked: String = c.query_row("SELECT thread FROM messaging_threads", [], |row| row.get(0)).unwrap();
+        assert_eq!(marked, branch.id);
+    }
+
+    #[test]
     fn a_day_lists_every_other_chat_of_the_project_and_no_other_day() {
         let home = tempfile::tempdir().unwrap();
         let mut db = EvaDb::open(home.path().join("eva.db")).unwrap();
@@ -456,6 +509,13 @@ mod tests {
         db.agent = Some(Preferences { revision: 1, profile_id: "eva".into(), custom: false, archived: false, options: Options { recall: true, ..Options::default() } });
         assert!(ask(&db, json!({"day": "2026-03-05", "query": "made"})).content.contains("poster.pdf"));
         assert!(ask(&db, json!({})).is_error);
+        db.direct_chat = false;
+        db.reviewed_agent_revision = Some(1);
+        assert!(ask(&db, json!({"query":"poster"})).is_error);
+        db.hub_chat = true;
+        assert!(ask(&db, json!({"query":"poster"})).content.contains("poster.pdf"));
+        db.reviewed_agent_revision = Some(2);
+        assert!(ask(&db, json!({"day":"2026-03-05"})).is_error);
     }
 
     #[test]

@@ -83,6 +83,7 @@ trait Host {
         settings: &Settings,
         request: &Request,
         cancel: &AtomicBool,
+        current: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, &'static str>;
 }
 
@@ -125,6 +126,7 @@ impl Host for Computer<'_> {
         settings: &Settings,
         request: &Request,
         cancel: &AtomicBool,
+        current: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, &'static str> {
         let model = settings
             .choice
@@ -134,7 +136,7 @@ impl Host for Computer<'_> {
         if cancel.load(Ordering::Acquire) {
             return Err(STOPPED);
         }
-        if self.settings().as_ref() != Some(settings) {
+        if self.settings().as_ref() != Some(settings) || !current() {
             return Err(OFF);
         }
         match model {
@@ -145,11 +147,37 @@ impl Host for Computer<'_> {
     }
 }
 
+/// A structured reply may arrive long after the model saw its instructions.
+/// Pin the choice (including its revision and private account reference) so
+/// changing the grant cannot redirect an outstanding prompt to another account.
+pub struct Grant(Settings);
+
+impl Grant {
+    pub fn read(home: &Path, audience: Audience) -> Option<Self> {
+        Computer(home).settings().filter(|s| s.permits(audience)).map(Self)
+    }
+
+    pub fn current(&self, home: &Path) -> bool {
+        Computer(home).settings().as_ref() == Some(&self.0)
+    }
+
+    pub fn reply(
+        &self,
+        home: &Path,
+        spec: &Value,
+        cancel: &AtomicBool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Rendered, &'static str> {
+        if !self.current(home) {
+            return Err(OFF);
+        }
+        draw(&Computer(home), &self.0, &reply_args(spec)?, cancel, current)
+    }
+}
+
 /// A local configuration check, without generating a paid sample or signing in.
 pub fn enabled(home: &Path, audience: Audience) -> bool {
-    Computer(home)
-        .settings()
-        .is_some_and(|s| s.permits(audience))
+    Grant::read(home, audience).is_some()
 }
 
 pub fn generate(
@@ -168,19 +196,29 @@ fn run(
     cancel: &AtomicBool,
 ) -> Result<Rendered, &'static str> {
     let settings = host.settings().filter(|s| s.permits(audience)).ok_or(OFF)?;
+    draw(host, &settings, args, cancel, &|| true)
+}
+
+fn draw(
+    host: &dyn Host,
+    settings: &Settings,
+    args: &Value,
+    cancel: &AtomicBool,
+    current: &dyn Fn() -> bool,
+) -> Result<Rendered, &'static str> {
     let request = Request::parse(args)?;
     if cancel.load(Ordering::Acquire) {
         return Err(STOPPED);
     }
+    if !current() {
+        return Err(OFF);
+    }
     host.reserve(settings.choice.daily_limit)?;
-    let bytes = host.draw(&settings, &request, cancel)?;
+    let bytes = host.draw(settings, &request, cancel, current)?;
     if cancel.load(Ordering::Acquire) {
         return Err(STOPPED);
     }
-    if !host
-        .settings()
-        .is_some_and(|s| s.permits(audience) && s == settings)
-    {
+    if host.settings().as_ref() != Some(settings) || !current() {
         return Err(OFF);
     }
     vertex::verify(&bytes)?;
@@ -191,6 +229,14 @@ fn run(
     })
 }
 
+fn reply_args(spec: &Value) -> Result<Value, &'static str> {
+    let mut args = spec.as_object().cloned().ok_or(INVALID)?;
+    if args.remove("kind").as_ref().and_then(Value::as_str) != Some("image") {
+        return Err(INVALID);
+    }
+    Ok(Value::Object(args))
+}
+
 /// Structured reply for a phone or a CLI which cannot call tools itself.
 pub fn reply(
     home: &Path,
@@ -198,9 +244,5 @@ pub fn reply(
     spec: &Value,
     cancel: &AtomicBool,
 ) -> Result<Rendered, &'static str> {
-    let mut args = spec.as_object().cloned().ok_or(INVALID)?;
-    if args.remove("kind").as_ref().and_then(Value::as_str) != Some("image") {
-        return Err(INVALID);
-    }
-    generate(home, audience, &Value::Object(args), cancel)
+    generate(home, audience, &reply_args(spec)?, cancel)
 }

@@ -6,7 +6,10 @@ use std::time::Duration;
 pub(super) trait Clients: Send + Sync {
     fn check(&self, link: &mut Link, keys: &Keys) -> Result<()>;
     fn updates(&self, keys: &Keys, offset: i64) -> Result<Value>;
-    fn send(&self, link: &Link, keys: &Keys, body: &str) -> Result<()>;
+    fn authorized(&self, link: &Link) -> bool {
+        !link.id.starts_with("linked-")
+    }
+    fn send(&self, link: &Link, keys: &Keys, body: &str, current: &dyn Fn() -> bool) -> Result<()>;
     fn send_visual(
         &self,
         _link: &Link,
@@ -132,8 +135,11 @@ impl Clients for Official {
             .map_err(|_| "Could not show shortcuts in Telegram.")
     }
 
-    fn send(&self, link: &Link, keys: &Keys, body: &str) -> Result<()> {
+    fn send(&self, link: &Link, keys: &Keys, body: &str, current: &dyn Fn() -> bool) -> Result<()> {
         let why = "Could not send this reply.";
+        if !current() {
+            return Err(why);
+        }
         match link.kind {
             Kind::Telegram => {
                 let peer = link.peer.parse::<i64>().map_err(|_| why)?;
@@ -254,7 +260,7 @@ fn bound(text: &str, linked: bool) -> String {
 }
 
 pub(super) async fn reply(hub: Hub, session: Arc<Session>, link: Link, answer: String) {
-    self::answer(hub, session, link, answer, None).await;
+    self::answer(hub, session, link, answer, None, None).await;
 }
 
 pub(super) async fn answer(
@@ -263,6 +269,7 @@ pub(super) async fn answer(
     link: Link,
     answer: String,
     attachment: Option<visual::Attachment>,
+    task: Option<eva_harness::Cancel>,
 ) {
     if session.closed() {
         return;
@@ -273,30 +280,30 @@ pub(super) async fn answer(
     );
     let s = session.clone();
     let ok = tokio::task::spawn_blocking(move || {
-        if s.closed() || s.lock().link.scope_revision != link.scope_revision {
+        // Text can carry a private note or an entire model answer. Recheck
+        // it after the bridge handshake, just like an attachment.
+        let current = || {
+            let live = s.lock();
+            !s.closed()
+                && live.link.id == link.id
+                && live.link.peer == link.peer
+                && live.link.remote_id == link.remote_id
+                && live.link.scope_revision == link.scope_revision
+                && task.as_ref().is_none_or(|task| !task.is_stopped())
+        };
+        if !current() {
             return None;
         }
         let result = if let Some(attachment) = attachment {
             // The inbound receipt was committed before this turn started.
             // Never resend an uncertain attachment or follow it with a text
             // fallback. The bridge may already have handed both to the phone.
-            let current = || {
-                let live = s.lock();
-                !s.closed()
-                    && link.kind == Kind::Whatsapp
-                    && link.id.starts_with("linked-")
-                    && live.link.id == link.id
-                    && live.link.peer == link.peer
-                    && live.link.remote_id == link.remote_id
-                    && live.link.scope_revision == link.scope_revision
-                    && live.active.as_ref().is_some_and(|task| !task.is_stopped())
-            };
-            if !current() {
+            if task.is_none() || link.kind != Kind::Whatsapp || !link.id.starts_with("linked-") {
                 return None;
             }
-            let sent = hub
-                .clients
-                .send_visual(&link, &attachment.file, &text, &current);
+            let sent = hub.clients.send_visual(&link, &attachment.file, &text, &|| {
+                attachment.permitted(&hub.st.db, &link.id) && current()
+            });
             let status = if sent.is_ok() {
                 "The WhatsApp bridge accepted this attachment."
             } else {
@@ -315,7 +322,7 @@ pub(super) async fn answer(
             s.keys
                 .get()
                 .ok_or(NO_VAULT)
-                .and_then(|keys| hub.clients.send(&link, keys, &text))
+                .and_then(|keys| hub.clients.send(&link, keys, &text, &current))
         };
         Some((link.scope_revision, result.is_ok()))
     })
@@ -405,7 +412,7 @@ pub(super) async fn receive_with_photo(
     let pending = (link.kind == Kind::Whatsapp)
         .then(|| queued_reply(session))
         .transpose()?;
-    if !remember(&hub.st.db, &link.id, &msg.id)? {
+    if !hub.clients.authorized(&link) || !remember(&hub.st.db, &link.id, &msg.id)? {
         return Ok(());
     }
     let vault = &hub.st.db.secrets_vault;
@@ -428,8 +435,9 @@ pub(super) async fn receive_with_photo(
             let db = hub.st.db.clone();
             let sender = link.clone();
             let request = text.clone();
+            let origin = session.clone();
             let answer = tokio::task::spawn_blocking(move || {
-                db.whatsapp.ready_request(&db, &sender, &request)
+                db.whatsapp.ready_request(&db, &sender, &request, &|| !origin.closed())
             })
             .await
             .unwrap_or(Some(Err("Check WhatsApp before trying again.")));

@@ -239,9 +239,6 @@ enum Action {
     Ask(Chat),
 }
 fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action> {
-    if let Some(note) = phone_notes::command(&st.db, link, text) {
-        return note.map(Action::Answer);
-    }
     let (cmd, arg) = parse(text, link);
     if link.id.starts_with("linked-")
         && matches!(
@@ -481,7 +478,18 @@ pub(super) fn dispatch(
             .into(),
         );
     }
-    let busy = session.lock().active.is_some();
+    let busy = {
+        // Closing a session waits for an already-started note update before
+        // retiring that number's notes. A late command cannot recreate them.
+        let live = session.lock();
+        if session.closed() {
+            return None;
+        }
+        if let Some(note) = phone_notes::command(&hub.st.db, link, text) {
+            return Some(note.unwrap_or_else(String::from));
+        }
+        live.active.is_some()
+    };
     let chat = match command(&hub.st, link, text, busy) {
         Ok(Action::Answer(output)) => return Some(output),
         Ok(Action::Progress(project)) => {
@@ -508,15 +516,20 @@ pub(super) fn dispatch(
     let hub = hub.clone();
     let link = link.clone();
     let question = text.to_string();
+    let phone = (link.kind == Kind::Whatsapp && link.id.starts_with("linked-")).then(|| {
+        let clients = hub.clients.clone();
+        let target = link.clone();
+        PhoneTurn::new(photo, &link.id, move || clients.authorized(&target))
+    });
     tokio::spawn(async move {
-        let out = ask(&hub.st, &chat, &link, question, cancel.clone(), photo).await;
+        let out = ask(&hub.st, &chat, &link, question, cancel.clone(), phone).await;
         if !session.closed() {
-            let (answer, attachment) = if cancel.is_stopped() {
-                (STOPPED.into(), None)
+            if cancel.is_stopped() {
+                transport::reply(hub, session.clone(), link, STOPPED.into()).await;
             } else {
-                out.unwrap_or_else(|e| (e.into(), None))
-            };
-            transport::answer(hub, session.clone(), link, answer, attachment).await;
+                let (answer, attachment) = out.unwrap_or_else(|e| (e.into(), None));
+                transport::answer(hub, session.clone(), link, answer, attachment, Some(cancel)).await;
+            }
         }
         session.lock().active = None;
     });
@@ -553,7 +566,7 @@ async fn ask(
     link: &Link,
     input: String,
     cancel: eva_harness::Cancel,
-    photo: Option<Photo>,
+    phone: Option<PhoneTurn>,
 ) -> Result<(String, Option<visual::Attachment>)> {
     let (dot, _) = chat.context(st, link)?;
     let engine = match st.cfg.chat_engine_for(&dot.id) {
@@ -576,9 +589,7 @@ async fn ask(
     let mut route = crate::chat_route::channel(st, engine, &chat.project)
         .await
         .map_err(|_| NO_ROUTE)?;
-    let picture = photo.is_some();
-    let phone = (link.kind == Kind::Whatsapp && link.id.starts_with("linked-"))
-        .then(|| PhoneTurn::new(photo));
+    let picture = phone.as_ref().is_some_and(|turn| turn.photo.is_some());
     route.phone = phone.clone();
     let cfg = st.cfg.clone();
     let db = st.db.clone();

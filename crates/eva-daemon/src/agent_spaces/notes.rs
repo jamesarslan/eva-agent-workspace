@@ -61,7 +61,7 @@ impl Notebook {
 /// Claiming the turn freezes edits for this agent. Do not silently downgrade
 /// to the shared notebook or use this as a route to grant tools.
 pub(crate) fn for_chat(db: &EvaDb, id: &str) -> Result<String, String> {
-    let Some(approved) = db.agent.as_ref().filter(|_| db.direct_chat) else {
+    let Some(approved) = db.agent.as_ref().filter(|_| db.direct_chat || recall::reviewed_hub(db)) else {
         return Ok(String::new());
     };
     let mut c = db.open_conn()?;

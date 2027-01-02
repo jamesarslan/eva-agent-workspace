@@ -26,6 +26,28 @@ pub(super) struct Bridge {
     source: Option<std::path::PathBuf>,
 }
 
+fn personal_id(number: &str, peer: &str) -> String {
+    let id = Sha256::digest(format!("linked:{number}:{peer}"));
+    format!("linked-{id:x}")
+}
+
+// A number can be reassigned. Keep the owner's transcript, but never let a
+// new holder switch to it or inherit notes. Keep the independent receipts:
+// a bridge replay after removal and re-addition must not start another turn.
+fn retain_people<'a>(db: &EvaDb, number: &str, allowed: impl Iterator<Item = &'a str>) -> Result<()> {
+    let ids = allowed.map(|peer| personal_id(number, peer)).collect::<Vec<_>>();
+    let keep = serde_json::to_string(&ids).map_err(|_| NO_STORAGE)?;
+    let mut c = db.open_conn().map_err(|_| NO_STORAGE)?;
+    let tx = c.transaction().map_err(|_| NO_STORAGE)?;
+    for sql in [
+        "DELETE FROM phone_notes WHERE link GLOB 'linked-*' AND link NOT IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM messaging_chats WHERE link GLOB 'linked-*' AND link NOT IN (SELECT value FROM json_each(?1))",
+    ] {
+        tx.execute(sql, [&keep]).map_err(|_| NO_STORAGE)?;
+    }
+    tx.commit().map_err(|_| NO_STORAGE)
+}
+
 impl Bridge {
     // Managed devices close all old sessions on edit. External bridges
     // instead have a file the operator can replace directly.
@@ -62,9 +84,8 @@ impl Bridge {
             .map(|peer| {
                 // Stable across restarts and list reordering, distinct for every
                 // device-and-sender pair. Don't put phone numbers in actor IDs.
-                let id = Sha256::digest(format!("linked:{}:{peer}", self.number));
                 let link = Link {
-                    id: format!("linked-{id:x}"),
+                    id: personal_id(&self.number, peer),
                     kind: Kind::Whatsapp,
                     label: format!("Linked · …{}", &peer[peer.len() - 4..]),
                     peer: peer.clone(),
@@ -109,10 +130,14 @@ impl Bridge {
         {
             return None;
         }
+        let id = message_id(event)?;
+        if event["readReceiptKey"].get("id").is_some_and(|key| key.as_str() != Some(id)) {
+            return None;
+        }
         let time = &event["timestamp"];
         Some(Incoming {
             peer: peer.into(),
-            id: event["messageId"].as_str()?.into(),
+            id: id.into(),
             sent: time.as_i64().or_else(|| time.as_str()?.parse().ok())?,
             text: if image {
                 let caption = event["body"].as_str().unwrap_or("").trim();
@@ -218,10 +243,21 @@ impl Media {
         let reply = bridge.request_if("send-media", Some(data), &|| {
             bridge.allows(peer) && current()
         })?;
-        if reply["success"] != true || reply["messageId"].as_str().is_none_or(str::is_empty) {
-            return Err(OFFLINE);
-        }
+        accepted(&reply)
+    }
+}
+
+fn message_id(value: &Value) -> Option<&str> {
+    value["messageId"].as_str().filter(|id| {
+        !id.is_empty() && id.len() <= 256 && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+fn accepted(reply: &Value) -> Result<()> {
+    if reply["success"] == true && reply["error"].is_null() && message_id(reply).is_some() {
         Ok(())
+    } else {
+        Err(OFFLINE)
     }
 }
 
@@ -244,19 +280,16 @@ impl Clients for Bridge {
         }
         self.request("messages", None)
     }
-    fn send(&self, link: &Link, _: &Keys, text: &str) -> Result<()> {
-        if link.kind != Kind::Whatsapp
-            || link.remote_id != self.number
-            || !self.allowed.contains(&link.peer)
-        {
-            return Err(INVALID);
-        }
+    fn authorized(&self, link: &Link) -> bool {
+        link.kind == Kind::Whatsapp
+            && link.remote_id == self.number
+            && link.id == personal_id(&self.number, &link.peer)
+            && self.allows(&link.peer)
+    }
+    fn send(&self, link: &Link, _: &Keys, text: &str, current: &dyn Fn() -> bool) -> Result<()> {
         let data = json!({"chatId":format!("{}@s.whatsapp.net",link.peer),"message":text});
-        let reply = self.request_if("send", Some(data), &|| self.allows(&link.peer))?;
-        if reply["success"] != true || reply["messageId"].as_str().is_none_or(str::is_empty) {
-            return Err(OFFLINE);
-        }
-        Ok(())
+        let reply = self.request_if("send", Some(data), &|| self.authorized(link) && current())?;
+        accepted(&reply)
     }
     fn send_visual(
         &self,
@@ -265,10 +298,7 @@ impl Clients for Bridge {
         caption: &str,
         current: &dyn Fn() -> bool,
     ) -> Result<()> {
-        if link.kind != Kind::Whatsapp
-            || !link.id.starts_with("linked-")
-            || link.remote_id != self.number
-            || !self.allowed.contains(&link.peer)
+        if !self.authorized(link)
             || file.bytes.len() > visual::MAX_BYTES
             || caption.encode_utf16().count() > visual::MAX_CAPTION
         {
@@ -291,6 +321,10 @@ pub(super) fn start(host: &Hub) {
         *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(INVALID);
         return;
     };
+    if retain_people(&host.st.db, &bridge.number, bridge.allowed.iter().map(String::as_str)).is_err() {
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(NO_STORAGE);
+        return;
+    }
     let bridge = Arc::new(bridge);
     // Keep these connections out of both the Meta webhook and the dashboard's
     // writable link map. Each peer has an independent queue, stop and history.
@@ -331,6 +365,23 @@ async fn poll(
         let mut detail = WAIT;
         let mut delay = 5;
         if let Ok(Ok(Value::Array(events))) = result {
+            // A valid external edit can revoke access without restarting Eva.
+            // Never reopen an old session if the number reappears in the file.
+            if let Some(path) = &bridge.source {
+                if let Ok(now) = load(path) {
+                    let mut removed = false;
+                    for (peer, session) in &peers {
+                        if !session.closed() && (now.number != bridge.number || !now.allowed.contains(peer)) {
+                            session.close();
+                            removed = true;
+                        }
+                    }
+                    if removed && retain_people(&hub.st.db, &now.number, now.allowed.iter().map(String::as_str)).is_err() {
+                        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(NO_STORAGE);
+                        return;
+                    }
+                }
+            }
             detail = READY;
             delay = 1;
             for event in &events {
@@ -365,6 +416,71 @@ async fn poll(
 mod tests {
     use super::*;
     use axum::{http::HeaderMap, routing::post, Json};
+
+    #[test]
+    fn removing_a_linked_number_retires_its_notes_and_chats_but_keeps_replay_protection() {
+        let home = tempfile::tempdir().unwrap();
+        let st = crate::tests::offline_state(home.path());
+        let bridge = Arc::new(Bridge {
+            number: "15550120000".into(),
+            allowed: vec!["15550120001".into(), "15550120002".into()],
+            port: 1,
+            token: "x".repeat(32),
+            source: None,
+        });
+        let hub = Hub::new(st, bridge.clone(), 0);
+        let peers = bridge.sessions();
+        let first = &peers["15550120001"];
+        let second = &peers["15550120002"];
+        let command = |session: &Arc<Session>, text: &str| {
+            let link = session.lock().link.clone();
+            conversation::dispatch(&hub, session, &link, text, None)
+        };
+        for (session, note) in [(first, "tea"), (second, "coffee")] {
+            assert!(command(session, "/new").unwrap().contains("#1"));
+            assert!(command(session, &format!("/remember {note}")).unwrap().contains("Saved"));
+        }
+        let db = &hub.st.db;
+        let c = db.open_conn().unwrap();
+        let id = first.lock().link.id.clone();
+        let thread: String = c.query_row("SELECT thread FROM messaging_chats WHERE link=?1", [&id], |r| r.get(0)).unwrap();
+        c.execute(
+            "INSERT INTO messaging_receipts(link,event,received) VALUES(?1,'event',?2)",
+            params![id, Utc::now().timestamp()],
+        ).unwrap();
+        first.close();
+        retain_people(db, &bridge.number, ["15550120002"].into_iter()).unwrap();
+        assert!(command(first, "/remember late").is_none());
+        let fresh = bridge.sessions();
+        let again = &fresh["15550120001"];
+        assert!(command(again, "/chats").unwrap().starts_with("No chats"));
+        assert!(!command(again, "/switch 1").unwrap().contains("#1"));
+        let notes = command(again, "/memory").unwrap();
+        assert!(!notes.contains("tea") && !notes.contains("late"));
+        assert!(command(second, "/memory").unwrap().contains("coffee"));
+        assert!(command(second, "/where").unwrap().contains("#1"));
+        assert!(db.get_thread(&thread).unwrap().is_some());
+        assert!(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messaging_receipts WHERE link=?1 AND event='event')",
+            [&id], |r| r.get::<_, bool>(0),
+        ).unwrap());
+        retain_people(db, &bridge.number, std::iter::empty()).unwrap();
+        assert!(!command(&fresh["15550120002"], "/memory").unwrap().contains("coffee"));
+    }
+
+    #[test]
+    fn a_bridge_needs_an_unambiguous_receipt_to_confirm_delivery() {
+        for reply in [
+            json!({"success":true,"messageId":" "}),
+            json!({"success":true,"messageId":"id\nother"}),
+            json!({"success":true,"messageId":"id","error":"timeout"}),
+            json!({"success":false,"messageId":"id"}),
+            json!({"success":true}),
+        ] {
+            assert!(accepted(&reply).is_err());
+        }
+        assert!(accepted(&json!({"success":true,"messageId":"sample-1"})).is_ok());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn linked_device_keeps_two_private_senders_separate_and_rejects_other_events() {
@@ -401,6 +517,7 @@ mod tests {
             ("senderId", json!("123@lid")),
             ("nativeType", json!("videoMessage")),
             ("readReceiptKey", json!({"fromMe":true})),
+            ("readReceiptKey", json!({"fromMe":false,"id":"another"})),
         ] {
             let mut item = a.clone();
             item[field] = bad;

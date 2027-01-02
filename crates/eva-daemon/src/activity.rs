@@ -1040,6 +1040,7 @@ pub fn run_turn_recorded_with_options(
     rec: &TurnRecorder,
     mut opts: agent::TurnRunOptions,
 ) -> Result<(ChatMessage, bool), String> {
+    let _chatting = db.learning.chat_started(dot_id, thread_id);
     // Non-HTTP callers enter here too. Protect input before it reaches any
     // model, transcript, progress stream, or memory capture.
     let safe_input = db.secrets_vault.obfuscate_if_enabled(db, user_text);
@@ -1059,6 +1060,7 @@ pub fn run_turn_recorded_with_options(
         && opts.route.as_ref().and_then(|r| r.profile()).is_none()
         && !named.as_deref().is_some_and(|s| s.starts_with("lane:"))
         && db.model_routes.is_none()
+        && crate::local::native_lane_default(db).is_none()
         && (opts.route.is_some() || matches!(crate::local::checked_provider_default(db, "eva"), Ok(None)))
     {
         assignment.native_preset = eva_helpers::presets::for_agent(&db.data_dir(), dot_id)
@@ -1080,10 +1082,9 @@ pub fn run_turn_recorded_with_options(
     // A message that names no model gets the owner's default for this program and account.
     opts.chat_model = named.or_else(|| {
         let first = db.native_preset.as_ref().map(|p| p.primary.clone())
-            .or_else(|| cfg.ready_lanes().into_iter().find(|lane| lane.enabled).map(|lane| lane.id));
+            .or_else(|| cfg.answering_lanes().into_iter().find(crate::work_sessions::native_tool_lane).map(|lane| lane.id));
         crate::local::menu::unnamed_choice(&db, engine, opts.route.as_ref().and_then(|r| r.profile()), first.as_deref())
     });
-    let _chatting = db.learning.chat_started(dot_id, thread_id);
     if let Some(questions) = &opts.questions {
         questions.set_active_thread(dot_id, thread_id);
     }

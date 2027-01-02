@@ -11,6 +11,9 @@ pub(in crate::channels) fn project(db: &EvaDb, folder: &std::path::Path, name: &
 }
 
 fn answer(st: &AppState, l: &Link, text: &str) -> String {
+    if let Some(note) = phone_notes::command(&st.db, l, text) {
+        return note.unwrap();
+    }
     let result = command(st, l, text, false).unwrap();
     match result {
         Action::Answer(s) => s,
@@ -51,12 +54,35 @@ fn linked_people_keep_their_own_notes_and_cannot_switch_into_work() {
     answer(&st, &second, "Remember that I prefer coffee");
     answer(&st, &first, "/new");
     let chat = Chat::current(&st.db, &first.id).unwrap().unwrap();
-    assert_eq!(phone_notes::for_thread(&st.db, &chat.thread).unwrap().unwrap(), [(1, "I prefer tea".to_owned())]);
+    assert_eq!(phone_notes::for_thread(&st.db, &chat.thread, &first.id).unwrap(), [(1, "I prefer tea".to_owned())]);
+    assert!(phone_notes::for_thread(&st.db, &chat.thread, &second.id).is_err());
+    answer(&st, &first, "/new");
+    assert!(phone_notes::for_thread(&st.db, &chat.thread, &first.id).is_err());
     assert!(command(&st, &second, "/switch 1", false).is_err());
     assert!(!answer(&st, &second, "/memory").contains("tea"));
     answer(&st, &first, "/forget 1");
     assert!(!answer(&st, &first, "/memory").contains("tea"));
     assert!(answer(&st, &second, "/memory").contains("coffee"));
+}
+
+#[test]
+fn a_newly_private_phone_note_stays_out_of_the_model_and_the_memory_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = offline_state(tmp.path());
+    let mut sender = link();
+    sender.id = "linked-person".into();
+    sender.kind = Kind::Whatsapp;
+    answer(&st, &sender, "/new");
+    answer(&st, &sender, "/remember sample-opaque-value");
+    let chat = Chat::current(&st.db, &sender.id).unwrap().unwrap();
+    std::fs::write(st.db.data_dir().join("secrets.env"), "DEMO_KEY=sample-opaque-value").unwrap();
+    let shown = answer(&st, &sender, "/memory");
+    assert!(shown.contains("1. [Hidden") && !shown.contains("sample-opaque-value"));
+    let notes = phone_notes::for_thread(&st.db, &chat.thread, &sender.id).unwrap();
+    assert!(notes.iter().all(|(_, text)| !text.contains("sample-opaque-value")));
+    answer(&st, &sender, "/forget 1");
+    assert!(phone_notes::for_thread(&st.db, &chat.thread, &sender.id).unwrap().is_empty());
+    assert!(phone_notes::command(&st.db, &sender, "/remember sample-opaque-value").unwrap().is_err());
 }
 
 #[tokio::test]

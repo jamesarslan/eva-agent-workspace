@@ -819,7 +819,7 @@ pub(super) fn dreams(db: &EvaDb, id: &str, dismiss: Option<String>) -> Result<Va
     let dot = db.get_dot(id)?.filter(|d| d.enabled).ok_or(STALE)?;
     let c = db.open_conn()?;
     let last = c.query_row(
-        "SELECT model,created FROM learning_runs WHERE dot_id=?1 ORDER BY id DESC LIMIT 1", [id],
+        "SELECT model,created FROM learning_runs WHERE dot_id=?1 AND through_message>0 ORDER BY id DESC LIMIT 1", [id],
         |r| Ok(json!({"model":r.get::<_,String>(0)?, "created":r.get::<_,i64>(1)?})),
     ).optional().map_err(|_| STORE)?;
     let Some(prefs) = prefs.filter(|p| p.custom && !p.archived && dot.capability == "read_only") else {

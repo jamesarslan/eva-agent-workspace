@@ -13,11 +13,18 @@ pub(crate) fn image_capability(cap: crate::policy::CapabilityLevel) -> bool {
     matches!(cap, Orchestrator | WorktreeWrite)
 }
 
+pub(crate) fn image_grant(db: &EvaDb, audience: eva_images::Audience) -> Option<eva_images::Grant> {
+    if !crate::agent_spaces::may_ask_others(db.agent.as_ref())
+        || db.chat_sign_in().is_some()
+        || db.chat_bridge().is_some()
+    {
+        return None;
+    }
+    eva_images::Grant::read(&db.data_dir(), audience)
+}
+
 pub(crate) fn images_on(db: &EvaDb, audience: eva_images::Audience) -> bool {
-    crate::agent_spaces::may_ask_others(db.agent.as_ref())
-        && db.chat_sign_in().is_none()
-        && db.chat_bridge().is_none()
-        && eva_images::enabled(&db.data_dir(), audience)
+    image_grant(db, audience).is_some()
 }
 pub(crate) const PROMPT: &str = "\nUse eva_create_visual for PDF documents, charts, schedule pictures and simple illustrations. Create one directly when it makes the answer easier to use. Prefer it to shell commands, font checks, browser rendering and jobs. Eva attaches its output here automatically. Do not link a path, repeat the render or send it elsewhere unless asked.";
 

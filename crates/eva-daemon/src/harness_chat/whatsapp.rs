@@ -28,6 +28,9 @@ impl SendFileTool {
         if self.whatsapp_names().is_empty() {
             return ToolOutput::err("No linked WhatsApp recipients are available for this chat.");
         }
+        let current = || {
+            !ctx.cancel.load(Ordering::Acquire) && !self.lane_read_only.load(Ordering::Acquire)
+        };
         let media = match Media::check(name, &bytes, caption) {
             Ok(media) => media,
             Err(why) => return ToolOutput::err(why),
@@ -63,6 +66,9 @@ impl SendFileTool {
             {
                 return ToolOutput::err("No copy was prepared.");
             }
+            if !current() {
+                return ToolOutput::err("No copy was prepared.");
+            }
             if let Err(why) = ready.save(&bytes) {
                 return ToolOutput::err(why);
             }
@@ -83,6 +89,12 @@ impl SendFileTool {
         let size = format_decimal_bytes(bytes.len() as u64);
         let title = format!("Send {name} ({size}) on WhatsApp to {}", delivery.summary());
         let hash = format!("{:x}", Sha256::digest(&bytes));
+        {
+            let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !delivery.claim(&mut state.whatsapp_attempts, &hash) {
+                return ToolOutput::err("This reply already requested that file for one of those people. Do not retry. Check WhatsApp before asking again.");
+            }
+        }
         let (kind, accepted, unconfirmed) = match media {
             Media::Pdf => ("PDF", "whatsapp_pdf_accepted", "whatsapp_pdf_unconfirmed"),
             Media::Png => ("PNG", "whatsapp_png_accepted", "whatsapp_png_unconfirmed"),
@@ -114,8 +126,8 @@ impl SendFileTool {
         }
         // Send the bytes the owner reviewed, never reopen a path after consent.
         let result = match media {
-            Media::Pdf => delivery.send(name, &bytes, caption),
-            Media::Png => delivery.send_png(name, &bytes, caption),
+            Media::Pdf => delivery.send(name, &bytes, caption, &current),
+            Media::Png => delivery.send_png(name, &bytes, caption, &current),
         };
         match result {
             Ok(names) => {

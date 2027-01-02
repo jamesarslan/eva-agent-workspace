@@ -247,6 +247,10 @@ impl Device {
                 .filter(|d| input["id"] == d.revision)
                 .ok_or(INVALID)?;
             if action == "unlink_phone" {
+                for session in &d.peers {
+                    session.close();
+                }
+                retain_people(&host.st.db, &d.config.number, std::iter::empty())?;
                 match std::fs::remove_file(path(&host.st.db)) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(NO_STORAGE),
                     _ => {}
@@ -295,6 +299,9 @@ impl Device {
         runtime: impl Start + 'static,
     ) -> Result<()> {
         let mut lock = self.lock();
+        if scan.is_empty() {
+            retain_people(&host.st.db, &cfg.number, cfg.contacts.iter().map(|c| c.number.as_str()))?;
+        }
         let bridge = Arc::new(Bridge {
             source: None,
             number: cfg.number.clone(),
@@ -398,7 +405,10 @@ impl Device {
                             if who!=Some(cfg.number.as_str()){return Err("The phone does not match. Unlink it in WhatsApp and try again.")}
                             let mut lock=self.lock();
                             let d=lock.as_mut().filter(|d|d.revision==id).ok_or(INVALID)?;
-                            if pairing&&!connected{save(&hub.st.db,cfg)?;}
+                            if pairing && !connected {
+                                retain_people(&hub.st.db, &cfg.number, std::iter::empty())?;
+                                save(&hub.st.db, cfg)?;
+                            }
                             d.qr=None;d.scan.clear();d.phase="paired";d.active=Some(bridge.clone());
                             connected=true;
                         }
@@ -410,6 +420,11 @@ impl Device {
         }
     }
 }
+
+/// Per owner turn. Keep the actual destinations private to the device, and
+/// remember attempts even if a later recipient or the bridge fails.
+#[derive(Default)]
+pub(crate) struct Attempts(BTreeMap<String, Vec<String>>);
 
 /// A single, immutable selection. Never substitute new numbers for an old
 /// approval, even when the owner kept a contact's name.
@@ -457,14 +472,29 @@ impl Delivery {
             .collect::<Vec<_>>()
             .join(", ")
     }
-    pub(crate) fn send(self, name: &str, bytes: &[u8], caption: Option<&str>) -> Result<String> {
-        self.deliver(name, Media::new("application/pdf", bytes)?, caption)
+    pub(crate) fn claim(&self, attempts: &mut Attempts, hash: &str) -> bool {
+        let peers = attempts.0.entry(hash.to_owned()).or_default();
+        if self.contacts.iter().any(|c| peers.contains(&c.number)) {
+            return false;
+        }
+        peers.extend(self.contacts.iter().map(|c| c.number.clone()));
+        true
+    }
+    pub(crate) fn send(
+        self,
+        name: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<String> {
+        self.deliver(name, Media::new("application/pdf", bytes)?, caption, current)
     }
     pub(crate) fn send_png(
         self,
         name: &str,
         bytes: &[u8],
         caption: Option<&str>,
+        current: &dyn Fn() -> bool,
     ) -> Result<String> {
         if !name.to_ascii_lowercase().ends_with(".png")
             || name
@@ -474,9 +504,15 @@ impl Delivery {
         {
             return Err("Choose a PNG file and a caption up to 1,024 characters.");
         }
-        self.deliver(name, Media::new("image/png", bytes)?, caption)
+        self.deliver(name, Media::new("image/png", bytes)?, caption, current)
     }
-    fn deliver(self, name: &str, media: Media, caption: Option<&str>) -> Result<String> {
+    fn deliver(
+        self,
+        name: &str,
+        media: Media,
+        caption: Option<&str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<String> {
         let mut accepted = Vec::new();
         for c in self.contacts {
             let bridge = self
@@ -485,10 +521,10 @@ impl Delivery {
                 .as_ref()
                 .filter(|d| d.revision == self.revision)
                 .and_then(|d| d.active.clone());
-            if bridge.is_none_or(|b| {
+            if !current() || bridge.is_none_or(|b| {
                 media
                     .send(&b, &c.number, name, caption, &|| {
-                        self.device
+                        current() && self.device
                             .lock()
                             .as_ref()
                             .is_some_and(|d| d.revision == self.revision && d.active.is_some())
@@ -550,6 +586,39 @@ impl Device {
 }
 
 #[cfg(test)]
+#[test]
+fn owner_delivery_retries_cannot_repeat_a_recipient_and_stale_senders_cannot_list_pdfs() {
+    let home = tempfile::tempdir().unwrap();
+    let db = crate::tests::offline_state(home.path()).db;
+    let bridge = Arc::new(Bridge {
+        number: "15550120000".into(),
+        allowed: vec!["15550120001".into(), "15550120002".into()],
+        port: 1,
+        token: "x".repeat(32),
+        source: None,
+    });
+    let peers = bridge.sessions();
+    let device = Device::default();
+    device.fake_contacts(bridge);
+    let mut attempts = Attempts::default();
+    let first = device.select(&["Peer0".into()]).unwrap();
+    assert!(first.claim(&mut attempts, "document"));
+    assert!(first.send("plan.pdf", b"%PDF-1.7", None, &|| false).is_err());
+    let both = device.select(&["Peer1".into(), "Peer0".into()]).unwrap();
+    assert!(!both.claim(&mut attempts, "document"));
+    let other = device.select(&["Peer1".into()]).unwrap();
+    assert!(other.claim(&mut attempts, "document"));
+    assert!(both.claim(&mut attempts, "different"));
+    device.prepare(&db, "Private plan").unwrap().save(b"%PDF-1.7").unwrap();
+    let session = &peers["15550120001"];
+    let sender = session.lock().link.clone();
+    let list = || device.ready_request(&db, &sender, "/pdfs", &|| !session.closed()).unwrap();
+    assert!(list().unwrap().contains("private plan"));
+    session.close();
+    assert!(list().is_err());
+}
+
+#[cfg(test)]
 pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
     let peers = bridge.sessions();
     let device = Device::default();
@@ -563,46 +632,29 @@ pub(super) fn check_delivery(bridge: Arc<Bridge>, db: EvaDb) {
         .unwrap()
         .save(b"%PDF-1.7")
         .unwrap();
-    assert!(device.command(&db, &guest, "/pdfs").is_err());
-    assert!(device
-        .ready_request(&db, &guest, "Send travel guide to me")
-        .is_none());
-    assert!(device
-        .ready_request(&db, &owner, "Send travel guide to me")
-        .is_some());
-    assert!(device
-        .ready_request(&db, &owner, "Send a new PDF to me")
-        .is_none());
-    assert!(device
-        .command(&db, &guest, "Send travel guide to Peer0")
-        .is_err());
-    assert!(device
-        .command(&db, &owner, "Send travel guide to +15550120004")
-        .is_err());
-    assert!(device
-        .command(&db, &owner, "Send ../travel guide to Peer1")
-        .is_err());
-    assert!(device
-        .command(&db, &owner, "/pdfs")
-        .unwrap()
-        .contains("travel guide"));
-    assert!(device
-        .command(&db, &owner, "Send travel guide to +1 555 012 0002")
-        .unwrap()
-        .contains("Peer1"));
+    let ask = |link: &Link, text: &str| device.ready_request(&db, link, text, &|| true);
+    assert!(ask(&guest, "/pdfs").unwrap().is_err());
+    assert!(ask(&guest, "Send travel guide to me").is_none());
+    assert!(ask(&owner, "Send travel guide to me").is_some());
+    assert!(ask(&owner, "Send a new PDF to me").is_none());
+    assert!(ask(&guest, "Send travel guide to Peer0").unwrap().is_err());
+    assert!(ask(&owner, "Send travel guide to +15550120004").unwrap().is_err());
+    assert!(ask(&owner, "Send ../travel guide to Peer1").unwrap().is_err());
+    assert!(ask(&owner, "/pdfs").unwrap().unwrap().contains("travel guide"));
+    assert!(ask(&owner, "Send travel guide to +1 555 012 0002").unwrap().unwrap().contains("Peer1"));
     let saved = device.select(&device.names()).unwrap();
     let again = device.select(&device.names()).unwrap();
     assert_eq!(
-        saved.send("demo.pdf", b"%PDF-1.7", None).unwrap(),
+        saved.send("demo.pdf", b"%PDF-1.7", None, &|| true).unwrap(),
         "Peer0, Peer1"
     );
     let image = device.select(&["Peer1".into()]).unwrap();
     assert_eq!(
         image
-            .send_png("plan.png", b"\x89PNG\r\n\x1a\n", Some("Plan"))
+            .send_png("plan.png", b"\x89PNG\r\n\x1a\n", Some("Plan"), &|| true)
             .unwrap(),
         "Peer1"
     );
     device.lock().as_mut().unwrap().revision = fresh();
-    assert!(again.send("demo.pdf", b"%PDF-1.7", None).is_err());
+    assert!(again.send("demo.pdf", b"%PDF-1.7", None, &|| true).is_err());
 }

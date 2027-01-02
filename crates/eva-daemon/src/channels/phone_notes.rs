@@ -1,13 +1,37 @@
 //! Notes are explicit and belong to one linked phone, across /new.
 //! Neither chat text from a model nor a photo caption reaches the commands.
 use super::*;
-use rusqlite::OptionalExtension;
 
-pub(super) fn for_thread(db: &EvaDb, thread: &str) -> Result<Option<Vec<(i64, String)>>> {
+pub(super) fn for_thread(db: &EvaDb, thread: &str, link: &str) -> Result<Vec<(i64, String)>> {
     let c = db.open_conn().map_err(|_| NO_STORAGE)?;
-    let link:Option<String>=c.query_row("SELECT link FROM messaging_chats WHERE thread=?1 AND selected=1 AND link LIKE 'linked-%'",[thread],|r|r.get(0)).optional().map_err(|_|NO_STORAGE)?;
-    link.map(|id| list(&c, &id)).transpose()
+    let selected = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messaging_chats
+         WHERE thread=?1 AND link=?2 AND selected=1 AND project='')",
+        params![thread, link],
+        |r| r.get::<_, bool>(0),
+    ).map_err(|_| NO_STORAGE)?;
+    if !selected || !link.starts_with("linked-") {
+        return Err("This personal chat changed. Use /new.");
+    }
+    let mut notes = list(&c, link)?;
+    hide_secrets(db, &mut notes);
+    Ok(notes)
 }
+
+// A saved preference may predate a credential being added on this computer.
+// Leave its number visible so the person can still remove it.
+fn hide_secrets(db: &EvaDb, notes: &mut [(i64, String)]) {
+    if notes.is_empty() {
+        return;
+    }
+    let kept = eva_agent::secrets::kept_values(&db.data_dir());
+    for (_, text) in notes {
+        if db.secrets_vault.unsafe_for_memory(text) || kept.iter().any(|key| text.contains(key.as_str())) {
+            *text = "[Hidden for privacy]".into();
+        }
+    }
+}
+
 fn list(c: &Connection, id: &str) -> Result<Vec<(i64, String)>> {
     let mut statement = c
         .prepare("SELECT number,note FROM phone_notes WHERE link=?1 ORDER BY number")
@@ -37,13 +61,14 @@ pub(super) fn command(db: &EvaDb, link: &Link, text: &str) -> Option<Result<Stri
 fn update(db: &EvaDb, id: &str, cmd: &str, arg: &str, note: Option<&str>) -> Result<String> {
     let mut c = db.open_conn().map_err(|_| NO_STORAGE)?;
     let tx = c.transaction().map_err(|_| NO_STORAGE)?;
-    let notes = list(&tx, id)?;
     if let Some(note) = note {
+        let notes = list(&tx, id)?;
         if note.is_empty()
             || note.chars().count() > 360
             || note.chars().any(char::is_control)
             || !crate::evidence_gate::scan_deterministic_secrets(note).is_empty()
-            || db.secrets_vault.scrub_output(note) != note
+            || db.secrets_vault.unsafe_for_memory(note)
+            || crate::secret_values::in_text(db, note)
         {
             return Err("Use /remember with one short note without secrets.");
         }
@@ -79,6 +104,8 @@ fn update(db: &EvaDb, id: &str, cmd: &str, arg: &str, note: Option<&str>) -> Res
             "Removed {changed} saved notes. Earlier messages are unchanged."
         ));
     }
+    let mut notes = list(&tx, id)?;
+    hide_secrets(db, &mut notes);
     let shown = notes
         .iter()
         .map(|(n, s)| format!("{n}. {s}"))

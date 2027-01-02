@@ -28,6 +28,8 @@ fn model_answer(i: usize) -> String {
             json!({"kind":"chart","title":"Invalid","filePath":"private"}),
         ),
         6 => return "Just text".into(),
+        8 => return "Private text from a closed chat".into(),
+        9 => ("Artwork", json!({"kind":"image","prompt":"A lighthouse"})),
         _ => ("Revoked", study(7)),
     };
     json!({"caption":caption,"eva_visual":spec}).to_string()
@@ -120,7 +122,7 @@ async fn linked_visual_replies_preserve_corrections_and_never_repeat_uncertain_s
         source: None,
     });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let start = || {
+    let start = |read_only| {
         let mut st = crate::tests::offline_state(tmp.path());
         let cfg = Arc::make_mut(&mut st.cfg);
         cfg.chat_engine = crate::config::ChatEngine::Harness;
@@ -130,14 +132,18 @@ async fn linked_visual_replies_preserve_corrections_and_never_repeat_uncertain_s
             "Studio",
             &format!("{base}/v1"),
             "sample",
-            false,
+            read_only,
         )];
         (Hub::new(st, bridge.clone(), 0), bridge.sessions())
     };
     {
-        let (hub, sessions) = start();
+        let (hub, sessions) = start(false);
         let a = &sessions[FIRST];
         let b = &sessions[SECOND];
+        for (session, text) in [(a, "/remember Prefer green charts"), (b, "/remember Prefer blue charts")] {
+            let link = session.lock().link.clone();
+            assert!(conversation::dispatch(&hub, session, &link, text, None).unwrap().contains("Saved"));
+        }
         ask(&hub, a, "same", "Send me a chart to compare my study hours").await;
         ask(&hub, b, "same", "Send a garden PDF to me").await;
         ask(&hub, a, "correction", "Change Tuesday to four").await;
@@ -177,7 +183,7 @@ async fn linked_visual_replies_preserve_corrections_and_never_repeat_uncertain_s
             .any(|n| n.text.contains("uncertain")));
         assert!(hub.st.db.list_approvals(100).unwrap().is_empty());
     }
-    let (hub, sessions) = start();
+    let (hub, sessions) = start(false);
     let a = &sessions[FIRST];
     let b = &sessions[SECOND];
     ask(&hub, a, "uncertain", "Change Tuesday again").await;
@@ -190,8 +196,17 @@ async fn linked_visual_replies_preserve_corrections_and_never_repeat_uncertain_s
     *revoke.lock().unwrap() = Some(a.clone());
     ask(&hub, a, "revoked", "A final chart").await;
     assert!(a.closed());
+    *revoke.lock().unwrap() = Some(b.clone());
+    ask(&hub, b, "revoked-text", "A final text answer").await;
+    assert!(b.closed());
     let requests = calls.lock().unwrap().clone();
-    assert_eq!(requests.len(), 8);
+    assert_eq!(requests.len(), 9);
+    for (i, request) in requests.iter().enumerate() {
+        let first = matches!(i, 0 | 2 | 3 | 5 | 7);
+        let body = request.to_string();
+        assert_eq!(body.contains("Prefer green charts"), first);
+        assert_eq!(body.contains("Prefer blue charts"), !first);
+    }
     assert!(requests.iter().all(|r| r.get("tools").is_none()));
     assert!(requests[2].to_string().contains("Study hours"));
     assert!(!requests[2].to_string().contains("Garden plan"));
@@ -220,5 +235,18 @@ async fn linked_visual_replies_preserve_corrections_and_never_repeat_uncertain_s
         .starts_with("Short answer"));
     assert!(!results[5]["message"].as_str().unwrap().contains("filePath"));
     assert_eq!(results[6]["message"], "Just text");
+
+    let (hub, sessions) = start(true);
+    let home = hub.st.db.data_dir();
+    // Even on regression, an unavailable ledger prevents reaching a provider.
+    std::fs::write(home.join("image-usage"), b"unavailable").unwrap();
+    let grant = eva_images::Choice {
+        model: eva_images::Model::Automatic, whatsapp: true, ..Default::default()
+    };
+    eva_images::save(&home, grant, None, None).unwrap();
+    let link = sessions[FIRST].lock().link.clone();
+    assert!(conversation::dispatch(&hub, &sessions[FIRST], &link, "/new", None).is_some());
+    ask(&hub, &sessions[FIRST], "read-only", "Make a realistic photo").await;
+    assert!(sent.lock().unwrap().last().unwrap()["message"].as_str().unwrap().contains("AI images aren’t available"));
     server.abort();
 }

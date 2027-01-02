@@ -113,7 +113,7 @@ impl Ready {
             return Err(INVALID);
         }
         let guard = self.device.lock();
-        if !guard.as_ref().is_some_and(|d| d.revision == self.revision) {
+        if !guard.as_ref().is_some_and(|d| d.revision == self.revision && d.active.is_some()) {
             return Err("The phone settings changed. Review the list again.");
         }
         if !self.folder.exists() {
@@ -145,6 +145,7 @@ impl Device {
         db: &EvaDb,
         link: &Link,
         text: &str,
+        current: &dyn Fn() -> bool,
     ) -> Option<Result<String>> {
         let lower = text.to_lowercase();
         if lower.starts_with("send me ") {
@@ -158,7 +159,7 @@ impl Device {
                 .lock()
                 .as_ref()
                 .filter(|d| {
-                    d.config.number == link.remote_id
+                    current() && d.active.as_ref().is_some_and(|b| b.authorized(link))
                         && d.config
                             .contacts
                             .iter()
@@ -169,7 +170,7 @@ impl Device {
                 return None;
             }
         }
-        Some(self.command(db, link, text))
+        Some(self.command(db, link, text, current))
     }
 
     pub(crate) fn prepare(&self, db: &EvaDb, title: &str) -> Result<Ready> {
@@ -203,17 +204,18 @@ impl Device {
         })
     }
 
-    pub(in crate::channels) fn command(
+    fn command(
         &self,
         db: &EvaDb,
         link: &Link,
         text: &str,
+        current: &dyn Fn() -> bool,
     ) -> Result<String> {
         let (cfg, revision) = {
             let guard = self.lock();
             let d = guard
                 .as_ref()
-                .filter(|d| d.active.is_some() && d.config.number == link.remote_id)
+                .filter(|d| current() && d.active.as_ref().is_some_and(|b| b.authorized(link)))
                 .ok_or(OFFLINE)?;
             if !d
                 .config
@@ -268,7 +270,7 @@ impl Device {
         if delivery.revision != revision {
             return Err("The people changed. Nothing was sent.");
         }
-        let result = delivery.send(&name, &bytes, None);
+        let result = delivery.send(&name, &bytes, None, current);
         db.append_audit(
             &link.id,
             if result.is_ok() {

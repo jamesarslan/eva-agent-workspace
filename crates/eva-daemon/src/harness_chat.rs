@@ -373,6 +373,8 @@ struct ApprovalPrompt {
 
 #[derive(Default)]
 struct ApprovalTurnState {
+    #[cfg(unix)]
+    whatsapp_attempts: crate::channels::linked::device::Attempts,
     /// Steps already declined or timed out in this turn -> user-facing refusal phrase.
     denied_steps: HashMap<String, String>,
     /// Total declined or timed-out approvals in this turn.
@@ -4836,9 +4838,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         setups_read = read;
     }
     // Only a direct chat that its owner can review teaches something.
-    let learning = if can_set_up { Learning::of(db, db.agent.as_ref()) } else { Learning::Off };
+    let unlinked = (can_set_up || db.hub_dream) && crate::agent_spaces::dream::unlinked(db, thread_id);
+    let learning = if can_set_up && unlinked { Learning::of(db, db.agent.as_ref()) } else { Learning::Off };
     let dream_project = project.as_ref().map(|p| p.id.as_str()).unwrap_or_default();
-    let auto_dream = (can_set_up || db.hub_dream) && !desktop && !reference
+    let auto_dream = unlinked && !desktop && !reference && !planning
         && !project.as_ref().is_some_and(|p|p.sandbox_enabled)
         && db.agent.as_ref().is_some_and(|p| p.options.automatic()
             && (p.options.project.is_empty() || p.options.project == dream_project)
@@ -5084,18 +5087,6 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 }
             }
         }
-        if db.agent.as_ref().is_some_and(|p| p.options.recall) && crate::memory::memory_owner(cfg,actor) {
-            let folder = project.as_ref().map(|p|p.id.clone()).unwrap_or_default();
-            extra_tools.extend(crate::chat_references::ReadChat {
-                db: db.clone(), dot: dot_id.to_owned(), project: folder.clone(), thread: thread_id.to_owned(), origin: None,
-            }.offer());
-            extra_tools.push(Box::new(crate::agent_spaces::recall::HistoryTool {
-                db: db.clone(),
-                dot: dot_id.to_owned(),
-                project: folder,
-                thread: thread_id.to_owned(),
-            }));
-        }
         let screen_tool=|control| {
             let read_only=active_mode=="plan" || !matches!(cap,CapabilityLevel::Orchestrator|CapabilityLevel::WorktreeWrite);
             let web=extra_tools.iter().any(|tool|tool.name()=="search_web");
@@ -5116,6 +5107,21 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         });
         if let Some(tool)=given {extra_tools.push(tool);}
         if let Some(tool)=look {extra_tools.push(Box::new(tool));}
+    }
+    if !desktop && !reference && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
+        && (db.direct_chat || crate::agent_spaces::recall::reviewed_hub(db))
+        && db.agent.as_ref().is_some_and(|p| p.options.recall)
+        && crate::memory::memory_owner(cfg, actor) && !db.open_in_messenger(thread_id)
+    {
+        let folder = project.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+        if db.direct_chat {
+            extra_tools.extend(crate::chat_references::ReadChat {
+                db: db.clone(), dot: dot_id.to_owned(), project: folder.clone(), thread: thread_id.to_owned(), origin: None,
+            }.offer());
+        }
+        extra_tools.push(Box::new(crate::agent_spaces::recall::HistoryTool {
+            db: db.clone(), dot: dot_id.to_owned(), project: folder, thread: thread_id.to_owned(),
+        }));
     }
     if can_set_up || hosted_skills {
         // Without internet permission the card waits for the person to press Search.
@@ -5183,7 +5189,17 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         let _ = news_tx.send(UiMsg::Progress(stage.into(), text, model));
     }));
     lane_options.on_progress = Some(live.on_progress());
-    lane_options.google_key_lanes = crate::vertex_accounts::google_key_lanes(cfg, db);
+    // Neither a preset nor an agent's own backup list authorizes an
+    // unlisted billing account, even for the same Google model.
+    let key_lanes = if preset.is_none() && !has_own && db.model_routes.is_none()
+        && !db.agent.as_ref().is_some_and(|p| p.has_own_model())
+        && lanes.iter().any(|l| l.enabled && matches!(l.kind, LaneKind::Vertex { api_key: None, credentials_file: None, .. }))
+    {
+        crate::vertex_accounts::google_key_lanes(cfg, db)
+    } else {
+        Vec::new()
+    };
+    lane_options.google_key_lanes = key_lanes.clone();
     lane_options.google_key_noticed = Some(crate::vertex_accounts::chat_key_notice_flag(dot_id, thread_id));
     let active_lanes = &lanes;
     let request = TurnRequest {
@@ -5235,7 +5251,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                     read_only,
                     ..
                 }) => {
-                    let lane = active_lanes.iter().find(|l| l.id == *lane_id).cloned();
+                    let lane = active_lanes.iter().chain(&key_lanes).find(|l| l.id == *lane_id).cloned();
                     watching_lane.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&lane);
                     if team_enabled {
                         if let Ok(mut selected) = worker_lane.lock() {
@@ -5720,19 +5736,24 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     }
 
     // Record only the answering lane, never enable setup or desktop tools on the hub.
-    let draft_after = db.hub_dream && dot.capability == "read_only"
+    let draft_after = db.hub_dream && unlinked && dot.capability == "read_only"
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
         && db.agent.as_ref().is_some_and(|p| p.custom && p.options.hosted_dream
             && p.options.project == project.as_ref().map(|p| p.id.as_str()).unwrap_or_default()
             && Learning::of(db, Some(p)) != Learning::Off);
     let automatic = db.agent.as_ref().is_some_and(|p| p.options.automatic());
-    let learn = if automatic { auto_dream && db.files.is_empty() && !thread_id.is_empty() }
-        else { learning != Learning::Off || draft_after };
+    let learn = if automatic {
+        auto_dream && files.is_empty() && !thread_id.is_empty() && outcome.turn.stop_reason == StopReason::Completed
+    } else { learning != Learning::Off || draft_after };
     if let Some(lane) = lanes.iter().find(|lane| learn && lane.id == outcome.lane_id) {
-        // Never send a local conversation to Vertex for a background review.
-        let local = crate::model_catalog::classify_lane(lane).0 == crate::model_catalog::CATEGORY_LOCAL;
-        if !(automatic && local && db.agent.as_ref().is_some_and(|p| p.options.dream_mode == crate::agent_spaces::dream::Mode::Neon)) {
-            db.trace.answered(lane.clone(), purpose, !automatic && suggested.any());
+        if automatic {
+            // Never send a local conversation to Vertex for a background review.
+            let local = crate::model_catalog::classify_lane(lane).0 == crate::model_catalog::CATEGORY_LOCAL;
+            if !local || db.agent.as_ref().is_some_and(|p| p.options.dream_mode == crate::agent_spaces::dream::Mode::Muse) {
+                db.trace.dream(dream_project);
+            }
+        } else {
+            db.trace.answered(lane.clone(), purpose, suggested.any());
         }
     }
     let publish = suggested.any() && !was_cancelled && outcome.turn.stop_reason==StopReason::Completed && !final_text.trim().is_empty();
@@ -6407,12 +6428,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
     }
     // A routine restricted to one lane or public search must not silently
     // switch to a different billing account outside the reviewed lineup.
-    let key_lanes = if model.is_empty() && !isolated {
-        crate::vertex_accounts::google_key_lanes(cfg, db)
-    } else {
-        Vec::new()
-    };
-    lane_options.google_key_lanes = key_lanes.clone();
+    if model.is_empty() && !isolated && !prefs.as_ref().is_some_and(|p| p.has_own_model()) {
+        lane_options.google_key_lanes = lanes.iter().filter(|l| l.enabled && l.kind.has_google_key()).cloned().collect();
+    }
     let request = TurnRequest {
         lanes: &lanes,
         purpose,
@@ -6440,7 +6458,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         TurnEvent::Lane(LaneEvent::LaneStarted { lane_id, read_only, .. }) => {
             lane_ro_for_ev.store(*read_only, Ordering::Relaxed);
             if team_enabled {
-                let active = lanes.iter().chain(&key_lanes).find(|lane| lane.id == *lane_id);
+                let active = lanes.iter().find(|lane| lane.id == *lane_id);
                 if let Ok(mut selected) = worker_lane.lock() {
                     *selected = helper.for_lane(active);
                 }
@@ -7887,6 +7905,7 @@ pub(crate) mod tests {
             ],
         );
         let cancel = AtomicBool::new(false);
+        cfg.lane_choice.set(Some(crate::config::LaneChoice { takes_over: Some(true), ..Default::default() }));
         let (saved, _) = run_harness_turn_with_env(
             &cfg, &db, &dot, "eva", "th-every", "t-every", "dashboard", "Say hi",
             &crate::router::no_progress, &no_delta, &cancel, None, &BinEnv::default(),

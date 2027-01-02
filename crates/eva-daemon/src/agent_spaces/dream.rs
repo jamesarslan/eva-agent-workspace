@@ -326,6 +326,7 @@ fn active(c: &Connection, id: &str, project: Option<&str>) -> Result<Vec<Value>,
          LEFT JOIN projects p ON p.id=a.project
          WHERE a.dot_id=?1 AND (?2 IS NULL OR a.project=?2) AND a.undone=0
            AND t.deleted_at IS NULL AND COALESCE(t.project_id,'')=a.project
+           AND NOT EXISTS(SELECT 1 FROM messaging_threads WHERE thread=t.id)
            AND a.id=(SELECT MAX(b.id) FROM dream_changes b WHERE b.dot_id=a.dot_id
                AND b.project=a.project AND b.slot=a.slot AND b.undone=0)
          ORDER BY a.id DESC",
@@ -385,41 +386,50 @@ pub(super) fn history(db: &EvaDb, id: &str, undo: Option<i64>) -> Result<Vec<Val
     active(&c, id, None)
 }
 
-pub(super) fn apply(
-    db: &EvaDb,
-    id: &str,
-    thread: &str,
-    project: &str,
-    message: i64,
-    reviewer: &str,
-    reply: &str,
-    prior: &[String],
-) -> Option<usize> {
-    let mut c = db.open_conn().ok()?;
-    let t = c
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .ok()?;
-    let prefs = super::read(&t, id).ok()??;
+pub(crate) fn unlinked(db: &EvaDb, thread: &str) -> bool {
+    thread.is_empty() || db.open_conn().is_ok_and(|c| {
+        c.query_row("SELECT NOT EXISTS(SELECT 1 FROM messaging_threads WHERE thread=?1)", [thread], |r| r.get(0))
+            .unwrap_or(false)
+    })
+}
+
+/// Check the original scope before sending any text, and again in the write transaction.
+/// A later unrelated answer is not evidence for this review.
+pub(super) fn authorized(
+    c: &Connection, id: &str, thread: &str, project: &str, revision: i64, message: i64,
+) -> Option<Options> {
+    let prefs = super::read(c, id).ok()??;
     if !prefs.options.automatic()
-        || prefs.archived
-        || Some(prefs.revision) != db.agent.as_ref().map(|p| p.revision)
+        || prefs.archived || prefs.revision != revision
+        || (!prefs.options.project.is_empty() && prefs.options.project != project)
         || (prefs.options.local_model_only && prefs.options.dream_mode != Mode::Muse)
     {
         return None;
     }
-    let valid: bool = t.query_row(
+    let valid: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM threads t JOIN messages m ON m.thread_id=t.id AND m.dot_id=t.dot_id
           JOIN dots d ON d.id=t.dot_id LEFT JOIN projects p ON p.id=t.project_id
           WHERE t.id=?1 AND t.dot_id=?2 AND t.deleted_at IS NULL AND COALESCE(t.project_id,'')=?3
           AND (?3='' OR p.sandbox_enabled=0) AND m.id=?4 AND m.sender='assistant' AND d.enabled=1
           AND COALESCE((SELECT value FROM settings WHERE key='skills.learning'),'on')='on'
-          AND NOT EXISTS(SELECT 1 FROM messaging_chats WHERE thread=t.id)
-          AND NOT EXISTS(SELECT 1 FROM messages WHERE thread_id=t.id AND id>m.id))",
+          AND NOT EXISTS(SELECT 1 FROM messaging_threads WHERE thread=t.id))",
         params![thread,id,project,message],|r| r.get(0)).ok()?;
-    if !valid {
-        return None;
-    }
-    let saved = active(&t, id, Some(project)).ok()?;
+    valid.then_some(prefs.options)
+}
+
+pub(super) fn apply(
+    t: &rusqlite::Transaction<'_>,
+    id: &str,
+    thread: &str,
+    project: &str,
+    message: i64,
+    revision: i64,
+    reviewer: &str,
+    reply: &str,
+    prior: &[String],
+) -> Option<usize> {
+    authorized(t, id, thread, project, revision, message)?;
+    let saved = active(t, id, Some(project)).ok()?;
     if !saved
         .iter()
         .map(|a| a["code"].as_str())
@@ -433,10 +443,12 @@ pub(super) fn apply(
             continue;
         }
         let (slot, _) = habit(&code)?;
-        kept+=t.execute("INSERT OR IGNORE INTO dream_changes(dot_id,project,slot,choice,thread,message,reviewer,created)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch())",params![id,project,slot,code,thread,message,reviewer]).ok()?;
+        // Another chat's later correction can finish first while this one waits for spacing.
+        kept += t.execute("INSERT OR IGNORE INTO dream_changes(dot_id,project,slot,choice,thread,message,reviewer,created)
+            SELECT ?1,?2,?3,?4,?5,?6,?7,unixepoch() WHERE NOT EXISTS(
+                SELECT 1 FROM dream_changes WHERE dot_id=?1 AND project=?2 AND slot=?3 AND message>?6)",
+            params![id,project,slot,code,thread,message,reviewer]).ok()?;
     }
-    t.commit().ok()?;
     Some(kept)
 }
 #[cfg(test)]
@@ -513,7 +525,11 @@ model="muse-glimmer"
                 .append_message_in_thread("eva", &thread, "assistant", "demo", "Answer")
                 .unwrap();
             let old = current(&db, "eva", "").unwrap();
-            apply(&db, "eva", &thread, "", msg.id, "demo", reply, &old)
+            let mut c = db.open_conn().unwrap();
+            let tx = c.transaction().unwrap();
+            let kept = apply(&tx, "eva", &thread, "", msg.id, db.agent.as_ref()?.revision, "demo", reply, &old)?;
+            tx.commit().unwrap();
+            Some(kept)
         };
         assert_eq!(learn(r#"{"choices":["brief","grant_access"]}"#), Some(0));
         assert_eq!(learn(r#"{"choices":["brief","detail"]}"#), Some(0));

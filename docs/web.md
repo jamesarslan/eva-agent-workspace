@@ -127,6 +127,8 @@ Right-click a chat, a message, an agent, a project or a Work session to see what
 
 Open **… → Bot memory** at the top of the current conversation, or use **+ → Recap and memory**. The title names the bot whose notes you’re viewing. Those notes can go to that bot’s model across chats and projects. Keep anything that belongs only in one project out of the bot’s general notes.
 
+In a verified owner’s Native Chat on the hub, **Let Eva Native search previous chats** also lets the bot use its notes. Search stays within the current bot and project. A linked phone chat and copies of it stay out of automatic recall even after you disconnect the phone. You can still search the history yourself.
+
 To keep a decision, open **… → Remember this message** beside one of your own saved messages. Review the text under **Facts and decisions**. Edit it and choose **Save memory**, or choose **Cancel** to leave the notes unchanged. To remove an entry, delete its text and save. This changes the bot’s notes. The original conversation stays in history.
 
 ![Reviewing a message in a bot’s memory before saving](images/chat-bot-memory.png)
@@ -149,7 +151,9 @@ To set up automatic learning in Eva Native Chat, open **Agents** and choose **Dr
 - **Automatic · Local Muse** uses a configured Muse Glimmer server on the computer running Eva. A local-only assistant cannot choose Vertex. If Muse is unavailable, the review cannot run. There is no cloud fallback.
 - **Review first** on a read-only assistant uses the answering model to propose drafts. Choose **Add to instructions**, edit the text and save the personality to keep a draft.
 
-Try saying “From now on I prefer a single practical check with every plan.” Let the conversation go quiet for at least 30 seconds. Open the agent again and choose **Refresh changes**. Start another chat with the same agent in the same project and ask for a plan. The answer can now include a way to verify the result. **Source chat** opens the evidence. **Undo** restores the previous choice for that kind of change.
+Try saying “From now on I prefer a single practical check with every plan.” Let all Chat and Work turns on this Eva finish and leave them quiet for at least 30 seconds. Open the agent again and choose **Refresh changes**. Start another chat with the same agent in the same project and ask for a plan. The answer can now include a way to verify the result. **Source chat** opens the evidence. **Undo** restores the previous choice for that kind of change.
+
+A new prompt interrupts automatic Dream. Eva waits for another quiet period before trying again, even after a restart. Pending reviews expire after six hours. Eva tries at most five times and counts interrupted calls toward the agent’s daily limit of 40 learning calls. Difficult tasks in the same chat are reviewed at most once every ten minutes. Corrections and standing preferences need only the quiet period. Turning learning off, switching to **Ask me first**, changing the agent or moving the chat cancels pending reviews. Chats linked to a phone and requests with attachments are excluded.
 
 A correction, a standing preference or a difficult task can trigger a review. The automatic reviewer sees recent eligible user requests, the reason for the review and the existing choices. It receives no tools, chat attachments or tool output. Eva saves at most two choices per review from a fixed set of habits covering language, detail, examples, verification, troubleshooting, planning and summaries. A later correction can replace one of them. The reviewer can also leave everything unchanged.
 

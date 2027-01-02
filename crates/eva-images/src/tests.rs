@@ -24,7 +24,7 @@ impl Host for Fake {
         self.used.set(self.used.get() + 1);
         Ok(())
     }
-    fn draw(&self, _: &Settings, _: &Request, _: &AtomicBool) -> Result<Vec<u8>, &'static str> {
+    fn draw(&self, _: &Settings, _: &Request, _: &AtomicBool, _: &dyn Fn() -> bool) -> Result<Vec<u8>, &'static str> {
         if self.refuse {
             return Err(FAILED);
         }
@@ -76,6 +76,25 @@ fn validate_and_check_grants_before_billing_and_recheck_afterwards() {
         FAILED
     );
     assert_eq!(failed.used.get(), 1);
+}
+
+#[test]
+fn pending_phone_images_cannot_move_to_a_replacement_grant_or_bill_a_revoked_sender() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let choice = Choice { model: Model::Automatic, whatsapp: true, ..Default::default() };
+    let mut saved = save(dir, choice, None, None).unwrap();
+    let grant = Grant::read(dir, Audience::WhatsApp).unwrap();
+    let args = json!({"kind":"image","prompt":"A lighthouse"});
+    let cancel = AtomicBool::new(false);
+    assert_eq!(grant.reply(dir, &args, &cancel, &|| false).unwrap_err(), OFF);
+    saved.whatsapp = false;
+    saved = save(dir, saved, None, None).unwrap();
+    saved.whatsapp = true;
+    save(dir, saved, None, None).unwrap();
+    assert!(enabled(dir, Audience::WhatsApp));
+    assert_eq!(grant.reply(dir, &args, &cancel, &|| panic!("stale grant")).unwrap_err(), OFF);
+    assert!(!dir.join("image-usage").exists());
 }
 
 #[test]

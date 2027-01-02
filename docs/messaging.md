@@ -75,10 +75,12 @@ Install the upstream bridge with its dependencies in the usual Hermes checkout u
 
 ### Personal WhatsApp chats
 
-People on the list start with Eva only. Each person has separate chats and notes. In **Edit people**, you can allow one number to list and switch to other bots. The terminal choices are **allow-bots** and **deny-bots**. Neither choice gives access to workspaces, commands, plugins, mail or dashboard approvals. The dashboard owner can see conversations. Treat a shared or reassigned number as the same person until you remove it.
+People on the list start with Eva only. Each person has separate chats and notes. In **Edit people**, you can allow one number to list and switch to other bots. The terminal choices are **allow-bots** and **deny-bots**. Neither choice gives access to workspaces, commands, plugins, mail or dashboard approvals.
+
+Before a number changes hands, remove it and save the list. Adding it back starts fresh: the phone cannot reopen earlier chats and its saved notes are cleared. Disconnecting the phone in Eva does this for everyone on the list. The dashboard owner can still read earlier conversations. Renaming a contact does not reset their chats.
 
 - Send a normal question, or send one JPEG, PNG or WebP up to 8 MiB with an optional question as the caption. This needs the managed bridge and a Native model that accepts pictures. Eva uses a temporary copy and sends the picture to the selected model. The answer stays in this chat. A photo caption cannot run commands.
-- Use **/remember I prefer short answers** or **Remember that I prefer short answers** to save a note. Use **/memory** to review, **/forget 1** to remove a note, or **/forget all** to clear the list. Up to 24 short notes follow this number across **/new** and go to its model. Clearing notes leaves earlier messages intact.
+- Use **/remember I prefer short answers** or **Remember that I prefer short answers** to save a note. Use **/memory** to review, **/forget 1** to remove a note, or **/forget all** to clear the list. Up to 24 short notes follow this number across **/new** and go to its model. Eva hides notes that match a saved secret. You can still remove them by number. Clearing notes leaves earlier messages intact.
 - Use **/new** for a fresh conversation, **/chats** to list conversations and **/switch 1** to return to the first one.
 
 ### Get a chart, picture or PDF in a reply
@@ -89,7 +91,7 @@ Ask a question in the linked WhatsApp chat. Eva can choose a visual when it make
 2. “Tuesday was 4 hours. Update the chart and the total.”
 3. “Make a printable PDF with the corrected hours.”
 
-For original artwork, [choose an image model](batteries.md#choose-an-ai-image-model) on the host and enable **Replies to allowed WhatsApp contacts**. Try “Create a photo of a tiny red lighthouse on a rocky coast at dusk.” The image provider receives the description. Each allowed contact can use the host’s shared daily allowance and incur charges.
+For original artwork, [choose an image model](batteries.md#choose-an-ai-image-model) on the host and enable **Replies to allowed WhatsApp contacts**. Try “Create a photo of a tiny red lighthouse on a rocky coast at dusk.” The image provider receives the description. Each allowed contact can use the host’s shared daily allowance and incur charges. A read-only model cannot request a paid image. Changing the image settings stops an outstanding reply from using the new account or sending the old image. An attempt already with the provider can still count.
 
 Eva can attach one [locally generated](batteries.md#make-a-chart-picture-or-pdf) PNG chart, schedule, simple illustration or PDF up to 8 MiB with a short caption. It goes only to the number that asked. Anyone on the list can receive these replies without **Can send ready PDFs** or an approval on the dashboard. The model supplies the content. It cannot open a saved file, choose another number or forward the result.
 
@@ -97,7 +99,7 @@ The chat keeps the caption and the data used to create the attachment so the mod
 
 ### Send a PNG or PDF from Native Chat
 
-In an owner’s Native Chat with file delivery, ask Eva to create or use a PNG or PDF and send it on WhatsApp. Name everyone in one request, such as “Make a picture of this schedule and send it on WhatsApp to Home and Family.” Review the file, caption and recipients on one approval card. **Allow everything** still leaves this decision to you. Sending once does not make the file available to phone users for later sends.
+In an owner’s Native Chat with file delivery, ask Eva to create or use a PNG or PDF and send it on WhatsApp. Name everyone in one request, such as “Make a picture of this schedule and send it on WhatsApp to Home and Family.” Review the file, caption and recipients on one approval card. **Allow everything** still leaves this decision to you. Eva will not request the same file for the same recipient twice in one reply. If delivery stops partway through, check WhatsApp before asking again. Sending once does not make the file available to phone users for later sends.
 
 ### Send a ready PDF directly from WhatsApp
 
@@ -127,7 +129,7 @@ Each sender gets separate chats with Eva and can ask for pictures and PDFs. Visu
 
 No project folders, commands on the computer, mailbox access or approvals are shared. The dashboard owner can read these chats. The selected model receives their text. The bridge can cache incoming attachments locally. Eva ignores them, group chats, outgoing echoes and senders without a matching phone identity. The bridge clears its queue when polled. An interruption can lose a message or reply. Check before resending.
 
-To remove a sender, stop the bridge, update both lists and restart both services. To disconnect, stop the bridge, unlink the device on the phone, remove the Eva environment setting and restart Eva.
+To remove a sender, stop the bridge, update both lists and restart both services. Let Eva start with the number removed before adding it back, so it clears the phone’s notes and access to earlier chats. To disconnect, stop the bridge, unlink the device on the phone, remove the Eva environment setting and restart Eva.
 
 ## Connect WhatsApp Business
 

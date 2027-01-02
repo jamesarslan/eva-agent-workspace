@@ -147,7 +147,12 @@ pub(crate) fn own(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences
         Ok(lane) => lane,
         Err(gone) => return Some(Err(gone.into())),
     };
-    let backups = options.fallbacks.iter().filter_map(|m| find(m)?.ok());
+    let read_only = main.read_only;
+    let backups = options.fallbacks.iter().filter_map(|m| {
+        let mut lane = find(m)?.ok()?;
+        lane.read_only |= read_only;
+        Some(lane)
+    });
     let lanes = std::iter::once(main).chain(backups).collect::<Vec<_>>();
     Some(check_local_model(prefs, None, None, &lanes).map(|_| lanes))
 }
@@ -210,6 +215,11 @@ pub(crate) fn apply_agent_preset(
     lanes: &mut Vec<Lane>,
     agent: &str,
 ) -> Result<Option<eva_helpers::presets::Preset>, String> {
+    // A named sign-in (including a saved Google model) takes precedence
+    // over the computer-wide preset just as a named API account does.
+    if local::native_lane_default(db).is_some() {
+        return Ok(None);
+    }
     let Some(preset) = eva_helpers::presets::for_agent(&db.data_dir(), agent)? else {
         return Ok(None);
     };
@@ -462,6 +472,26 @@ mod tests {
                 "fallbacks":[{"engine":"harness","profile":"shared:reference"},{"engine":"harness","model":"lane:secondary"}],
                 "worker_model":{"engine":"harness","model":"lane:quick"}}})).unwrap()
     }
+    #[test]
+    fn a_routine_backup_cannot_raise_the_primary_models_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        for id in ["primary", "secondary"] {
+            cfg.lanes.push(crate::tests::make_openai_lane(
+                id, id, "http://127.0.0.1:9000/v1", id, id == "primary",
+            ));
+        }
+        let mut edit = item();
+        edit.options.fallbacks = vec![model("secondary")];
+        edit.options.worker_model = Model::default();
+        let id = apply(&db, edit).unwrap();
+        let prefs = super::super::load(&db, &id).unwrap().unwrap();
+        let lanes = without_chat(&cfg, &db, Some(&prefs)).unwrap();
+        assert_eq!(lanes.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["primary", "secondary"]);
+        assert!(lanes.iter().all(|l| l.read_only));
+    }
+
     #[test]
     fn old_agents_have_no_alternates_and_only_explicit_native_pins_can_add_them() {
         let dir = tempfile::tempdir().unwrap();

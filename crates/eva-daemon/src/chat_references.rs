@@ -171,9 +171,9 @@ impl EvaDb {
         self.text_with_mentions(&message.thread_id, &message.content)
     }
 
-    fn open_in_messenger(&self, thread: &str) -> bool {
+    pub(crate) fn open_in_messenger(&self, thread: &str) -> bool {
         let known = self.open_conn().and_then(|c| {
-            c.query_row("SELECT EXISTS(SELECT 1 FROM messaging_chats WHERE thread=?1)", [thread], |r| r.get(0))
+            c.query_row("SELECT EXISTS(SELECT 1 FROM messaging_threads WHERE thread=?1)", [thread], |r| r.get(0))
                 .map_err(|e| e.to_string())
         });
         known.unwrap_or(true)

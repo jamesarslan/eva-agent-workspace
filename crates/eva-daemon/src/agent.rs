@@ -302,14 +302,17 @@ pub fn run_dot_turn_with_options(
     let Some(mut dot) = db.get_dot(dot_id)? else {
         return Err(format!("Dot `{dot_id}` not found"));
     };
+    let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
     if let Some(prefs)=&db.agent{
         if prefs.archived || !dot.enabled {return Err("Restore this agent first.".into());}
         dot.instructions=prefs.prompt(&dot.instructions);
-        if db.direct_chat && crate::memory::memory_owner(cfg,actor) {
+        let hub = engine == crate::config::ChatEngine::Harness && crate::agent_spaces::recall::reviewed_hub(db);
+        if (db.direct_chat || hub) && crate::memory::memory_owner(cfg, actor)
+            && !opts.route.as_ref().is_some_and(|r| r.messenger()) && !db.open_in_messenger(thread_id)
+        {
             dot.instructions.push_str(&crate::agent_spaces::notes::for_chat(db,dot_id)?);
         }
     }
-    let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
     if let Some(route) = opts.route.as_ref().filter(|r| r.messenger()) {
         return crate::channels::text_turn(
             cfg, db, &dot, thread_id, user_text, engine, route, progress, cancel,

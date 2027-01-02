@@ -2474,6 +2474,9 @@ async fn serve_daemon() {
         refreshed_at: None,
     }));
 
+    // Only completed, explicitly eligible turns have a pending Dream review.
+    agent_spaces::learning::resume(&cfg, &db);
+
     // 1. Background non-blocking health/model/wb cache refresher (keeps UI loads < 10ms!)
     {
         let h_cfg = Arc::clone(&cfg);

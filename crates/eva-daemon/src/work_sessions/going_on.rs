@@ -104,10 +104,13 @@ pub(super) async fn drive(
                 _ => {}
             }
         }
+        let begin = || live.db.learning.work_started(assignment::agent(live.assignment.as_ref()), &live.id);
         let message = if let Some(words) = live.handoff_round() {
+            working.get_or_insert_with(begin);
             live.set_status("running", None);
             QueuedMessage::by_eva(&words)
         } else if let Some(message) = live.next_queued(&mut interrupts) {
+            working.get_or_insert_with(begin);
             live.end_turn("completed", None);
             live.new_request();
             live.emit_queue_update();
@@ -118,6 +121,7 @@ pub(super) async fn drive(
             }
             message
         } else if let Some(words) = live.next_round() {
+            working.get_or_insert_with(begin);
             live.set_status("running", None);
             QueuedMessage::by_eva(&words)
         } else {
@@ -137,7 +141,6 @@ pub(super) async fn drive(
             }
             continue;
         };
-        working.get_or_insert_with(|| live.db.learning.work_started(assignment::agent(live.assignment.as_ref()), &live.id));
         live.going(|going| going.open = true);
         live.waits_no_more();
         let done = live.goal().map_or(0, |goal| goal.done());

@@ -157,9 +157,11 @@ fn a_visual_sent_to_whatsapp_still_requires_its_own_review_with_full_access() {
     assert!(path.starts_with("visual-") && path.ends_with(".png"));
     assert!(db.list_approvals(20).unwrap().is_empty());
     let deliver = json!({"path":path,"whatsapp":["Peer"],"caption":"Hours"});
+    let retry = json!({"path":path,"whatsapp":["Peer"],"caption":"Study hours"});
     let (_, requests) = desk.turn(
         vec![
             sse_tool_call("b", "send_file", &deliver.to_string()),
+            sse_tool_call("retry", "send_file", &retry.to_string()),
             sse_text("Nothing sent."),
         ],
         "orchestrator",
