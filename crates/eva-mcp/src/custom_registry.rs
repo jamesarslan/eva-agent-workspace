@@ -718,13 +718,19 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0], server);
 
-        // Ensure no stray temp files remain after atomic rename.
-        let entries: Vec<String> = fs::read_dir(dir.path())
-            .expect("read_dir")
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec![CUSTOM_SERVERS_FILE.to_string()]);
+        // The empty lock must stay at the same path across atomic renames.
+        // Nothing else, including a temporary registry, should remain.
+        let check_files = || {
+            let mut entries: Vec<_> = fs::read_dir(dir.path())
+                .expect("read_dir")
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            entries.sort();
+            assert_eq!(entries, [".custom-mcp-servers.lock", CUSTOM_SERVERS_FILE]);
+            let lock = fs::symlink_metadata(dir.path().join(".custom-mcp-servers.lock")).unwrap();
+            assert!(lock.is_file() && lock.len() == 0);
+        };
+        check_files();
 
         // Toggle enabled on and off.
         let enabled = reloaded.set_enabled("demo-tool", true).expect("enable");
@@ -742,6 +748,7 @@ mod tests {
             reloaded.remove("demo-tool"),
             Err(CustomMcpError::NotFound(_))
         ));
+        check_files();
     }
 
     #[test]
