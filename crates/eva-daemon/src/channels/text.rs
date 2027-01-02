@@ -136,8 +136,12 @@ pub(crate) fn text_turn(
     } else {
         String::new()
     };
+    let phone_images = route.phone.is_some()
+        && crate::harness_chat::visuals::image_capability(
+            crate::policy::CapabilityLevel::from_str_lossy(&dot.capability))
+        && super::visual::images(db);
     let visual = if route.phone.is_some() {
-        super::visual::guidance(db)
+        super::visual::guidance(phone_images)
     } else {
         String::new()
     };
@@ -266,7 +270,7 @@ pub(crate) fn text_turn(
     // The reply format is independent of tools and commands. Only this
     // linked turn may create an attachment, never another session's file.
     let (safe, notices) = match &route.phone {
-        Some(turn) => turn.prepare(db, &answer, cancel),
+        Some(turn) => turn.prepare(db, &answer, phone_images, cancel),
         None => (db.secrets_vault.scrub_output(&answer), vec![]),
     };
     if stopped() {

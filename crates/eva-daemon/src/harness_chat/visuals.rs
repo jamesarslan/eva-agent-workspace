@@ -8,6 +8,11 @@ pub(crate) const PURPOSE: &str = "make a chart, picture, schedule or PDF";
 pub(crate) const IMAGE_PURPOSE: &str = "generate a photo or artwork from a description";
 pub(crate) const IMAGE_PROMPT: &str = "\nFor requested original AI images, realistic photos, detailed scenes and artwork, call eva_generate_image once. Eva attaches its PNG here automatically. Give only the necessary visual description to the selected provider, never private project details. If it fails, explain why. Do not retry or substitute a drawing.";
 
+pub(crate) fn image_capability(cap: crate::policy::CapabilityLevel) -> bool {
+    use crate::policy::CapabilityLevel::{Orchestrator, WorktreeWrite};
+    matches!(cap, Orchestrator | WorktreeWrite)
+}
+
 pub(crate) fn images_on(db: &EvaDb, audience: eva_images::Audience) -> bool {
     crate::agent_spaces::may_ask_others(db.agent.as_ref())
         && db.chat_sign_in().is_none()

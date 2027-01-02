@@ -10,6 +10,19 @@ const SIGN_IN: &str = "Check Google Cloud application default sign-in on this co
 const TIMEOUT: &str = "Image generation timed out. Google may have processed the request.";
 const MAX_RESPONSE: u64 = 12 * 1024 * 1024;
 
+// A terminal or MCP caller may have a different sign-in environment.
+// Only the saved reference may replace the default account.
+fn reference<'a>(
+    saved: Option<&'a Path>,
+    inherited: Option<&Path>,
+) -> Result<Option<&'a Path>, &'static str> {
+    match (saved, inherited) {
+        (None, Some(_)) => Err("The Google Cloud sign-in differs from the one selected in Models."),
+        (Some(path), other) if Some(path) != other => Ok(Some(path)),
+        _ => Ok(None),
+    }
+}
+
 fn body(request: &Request) -> Value {
     // No transcript, tools, reference files, storage URIs or server-side state.
     json!({
@@ -41,10 +54,10 @@ pub(super) fn draw(
     let started = Instant::now();
     std::thread::Builder::new().name("image-request".into()).spawn(move || {
         let reply = line.during(|| {
-            let source = match adc_file.as_deref() {
-                Some(path) if std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").as_deref() != Some(path.as_os_str()) =>
-                    eva_model_vertex::shared_gcloud_for_file(path),
-                _ => shared_gcloud(),
+            let inherited = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS");
+            let source = match reference(adc_file.as_deref(), inherited.as_deref().map(Path::new))? {
+                Some(path) => eva_model_vertex::shared_gcloud_for_file(path),
+                None => shared_gcloud(),
             };
             let token = source.access_token().map_err(|_| SIGN_IN)?;
             if line.is_stopped() { return Err(STOPPED); }
@@ -143,6 +156,17 @@ pub(super) fn verify(bytes: &[u8]) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_client_environment_cannot_replace_the_chosen_cloud_reference() {
+        let selected = Some(Path::new("selected.json"));
+        let other = Some(Path::new("other.json"));
+        assert_eq!(reference(None, None), Ok(None));
+        assert!(reference(None, other).is_err());
+        assert_eq!(reference(selected, selected), Ok(None));
+        assert_eq!(reference(selected, other), Ok(selected));
+        assert_eq!(reference(selected, None), Ok(selected));
+    }
+
     #[test]
     fn one_png_only_without_context_or_unverified_media() {
         let req = Request::parse(&json!({"prompt":"A sunset","aspect_ratio":"3:2"})).unwrap();

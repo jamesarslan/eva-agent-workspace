@@ -121,7 +121,7 @@ function imageModels() {
     check.disabled = refresh.disabled = busy;
     hint.textContent = off ? "Choose Automatic to use an existing subscription. Local charts, drawings and PDFs always work without an image model."
       : model.value === "automatic" ? "Eva checks ChatGPT first, then Google AI. Automatic never switches to a billed cloud project."
-      : model.value.startsWith("gemini-") ? "Vertex AI bills the Google Cloud project set up on this computer. This choice applies to every agent here."
+      : model.value.startsWith("gemini-") ? "Vertex AI bills the first enabled Google Cloud project with application default sign-in. This choice applies to every agent here."
       : "This uses the selected subscription on this computer. Its image limits apply.";
   }
   async function run(action) {

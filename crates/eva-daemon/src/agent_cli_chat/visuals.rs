@@ -9,13 +9,41 @@ use std::cell::Cell;
 const FAILED: &str = "I couldn’t make the attachment. Try asking for a simpler version.";
 const MAX_REPLY: usize = 64 * 1024;
 
-pub(super) fn guidance(db: &EvaDb) -> String {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Access {
+    None,
+    Local,
+    Images,
+}
+
+impl Access {
+    // A structured vendor reply cannot stop for Native tool approval.
+    // Keep local attachments available even when a paid prompt is forbidden.
+    pub(super) fn for_turn(db: &EvaDb, enabled: bool, cap: crate::policy::CapabilityLevel) -> Self {
+        if !enabled {
+            Self::None
+        } else if crate::harness_chat::visuals::image_capability(cap) && may_spend(db) {
+            Self::Images
+        } else {
+            Self::Local
+        }
+    }
+}
+
+fn may_spend(db: &EvaDb) -> bool {
+    db.work_level() != eva_worklevel::WorkLevel::Safe
+        && db.project_access != crate::agent_spaces::access::Access::Strict
+        && !db.agent.as_ref().is_some_and(|p| p.options.ask_changes)
+        && images_on(db, eva_images::Audience::Native)
+}
+
+pub(super) fn guidance(access: Access) -> String {
     format!(
         "Answer normally in plain text or Markdown. If asked for a chart, table image, drawing or PDF, or if one makes the answer clearer, Eva can attach it here even without tools. \
          Respect requests for text alone. For a visual, return ONLY a JSON object with two keys, caption (a short plain reply in the user's language) and eva_visual (described below). \
          Example: {{\"caption\":\"Five hours in total.\",\"eva_visual\":{{\"kind\":\"chart\",\"title\":\"Study\",\"unit\":\"h\",\"labels\":[\"Mon\",\"Tue\"],\"values\":[2,3]}}}}. \
          Do not create another copy, name a recipient or claim delivery. {} {}",
-        eva_visuals::GUIDE, if images_on(db, eva_images::Audience::Native) { eva_images::REPLY } else { "" }
+        eva_visuals::GUIDE, if access == Access::Images { eva_images::REPLY } else { "" }
     )
 }
 
@@ -26,7 +54,7 @@ struct Reply {
     eva_visual: Value,
 }
 
-fn attachment(db: &EvaDb, raw: &str, cancel: &AtomicBool) -> Option<String> {
+fn attachment(db: &EvaDb, raw: &str, cancel: &AtomicBool, access: Access) -> Option<String> {
     if raw.len() > MAX_REPLY {
         return None;
     }
@@ -49,7 +77,7 @@ fn attachment(db: &EvaDb, raw: &str, cancel: &AtomicBool) -> Option<String> {
         return None;
     }
     let file = if eva_visual["kind"] == "image" {
-        if !images_on(db, eva_images::Audience::Native) {
+        if access != Access::Images || !may_spend(db) {
             return None;
         }
         eva_images::reply(
@@ -126,7 +154,7 @@ impl Stream {
     pub(super) fn finish(
         self,
         db: &EvaDb,
-        enabled: bool,
+        access: Access,
         outcome: &mut CliInvocationOutcome,
         cancel: &AtomicBool,
         emit: DeltaSink<'_>,
@@ -142,11 +170,12 @@ impl Stream {
             return;
         }
         let stopped = || outcome.cancelled || cancel.load(Ordering::Relaxed);
-        let rendered = if enabled && !stopped() && outcome.question_batches.is_empty() {
-            attachment(db, tail.trim(), cancel)
-        } else {
-            None
-        };
+        let rendered =
+            if access != Access::None && !stopped() && outcome.question_batches.is_empty() {
+                attachment(db, tail.trim(), cancel, access)
+            } else {
+                None
+            };
         outcome.answer.truncate(self.sent.get());
         if stopped() {
             outcome.cancelled = true;
@@ -165,6 +194,34 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn restricted_cli_replies_keep_local_drawings_without_requesting_a_paid_image() {
+        use crate::policy::CapabilityLevel::*;
+        let home = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        let grant = eva_images::Choice {
+            model: eva_images::Model::Automatic,
+            ..Default::default()
+        };
+        eva_images::save(home.path(), grant, None, None).unwrap();
+        let fake =
+            json!({"caption":"Here","eva_visual":{"kind":"image","prompt":"A kite"}}).to_string();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(Access::for_turn(&db, false, Orchestrator), Access::None);
+        for cap in [ReadOnly, DraftOnly] {
+            assert!(!crate::harness_chat::visuals::image_capability(cap));
+            let access = Access::for_turn(&db, true, cap);
+            assert_eq!(access, Access::Local);
+            assert!(!guidance(access).contains(eva_images::REPLY));
+            assert!(attachment(&db, &fake, &cancel, access).is_none());
+        }
+        let mut safe = db.clone();
+        safe.from_afar = true;
+        assert_eq!(Access::for_turn(&safe, true, Orchestrator), Access::Local);
+        assert!(attachment(&safe, &fake, &cancel, Access::Images).is_none());
+        assert!(!home.path().join("image-usage").exists());
+    }
+
+    #[test]
     fn cli_visual_replies_preserve_text_and_refuse_secrets_and_cancelled_output() {
         let home = tempfile::tempdir().unwrap();
         let db = EvaDb::open(home.path().join("eva.db")).unwrap();
@@ -180,7 +237,13 @@ mod tests {
             answer: "Still working.\n\n```rust\nfn main() {}\n```".into(),
             ..Default::default()
         };
-        stream.finish(&db, true, &mut result, &AtomicBool::new(false), &push);
+        stream.finish(
+            &db,
+            Access::Local,
+            &mut result,
+            &AtomicBool::new(false),
+            &push,
+        );
         assert_eq!(*text.borrow(), result.answer);
 
         let pdf = json!({"kind":"pdf","title":"Plan","text":"Monday and Tuesday."});
@@ -211,7 +274,7 @@ mod tests {
             };
             stream.finish(
                 &db,
-                enabled,
+                if enabled { Access::Local } else { Access::None },
                 &mut outcome,
                 &AtomicBool::new(cancelled),
                 &push,
@@ -231,7 +294,13 @@ mod tests {
             stream.push(&c.to_string(), &push);
         }
         assert_eq!(&*text.borrow(), "Checking.\n\n");
-        stream.finish(&db, true, &mut outcome, &AtomicBool::new(false), &push);
+        stream.finish(
+            &db,
+            Access::Local,
+            &mut outcome,
+            &AtomicBool::new(false),
+            &push,
+        );
         assert_eq!(*text.borrow(), outcome.answer);
         assert!(outcome
             .answer

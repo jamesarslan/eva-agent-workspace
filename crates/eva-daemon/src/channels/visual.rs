@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 
-fn images(db: &EvaDb) -> bool {
+pub(super) fn images(db: &EvaDb) -> bool {
     crate::harness_chat::visuals::images_on(db, eva_images::Audience::WhatsApp)
 }
 
@@ -37,7 +37,7 @@ struct Reply {
     eva_visual: Value,
 }
 
-pub(super) fn guidance(db: &EvaDb) -> String {
+pub(super) fn guidance(allow_images: bool) -> String {
     format!(
         "For ordinary conversation answer in plain text. This WhatsApp chat also supports a single locally drawn picture or PDF as your reply. \
          Use it when requested or clearer than text, especially a comparison chart, schedule table, illustrated explanation or printable document. \
@@ -45,7 +45,7 @@ pub(super) fn guidance(db: &EvaDb) -> String {
          For a visual return ONLY a JSON object with two keys: caption (a short standalone answer in the user's language, under 900 characters) \
          and eva_visual (the object described below). Example: {{\"caption\":\"Five hours in total.\",\"eva_visual\":{{\"kind\":\"chart\",\"title\":\"Study\",\"unit\":\"h\",\"labels\":[\"Mon\",\"Tue\"],\"values\":[2,3]}}}}. \
          Eva attaches it only here. Never specify a recipient, claim delivery, or reuse an earlier attachment without a reason. {} {}",
-        eva_visuals::GUIDE, if images(db) { eva_images::REPLY } else { "" }
+        eva_visuals::GUIDE, if allow_images { eva_images::REPLY } else { "" }
     )
 }
 
@@ -86,6 +86,7 @@ impl PhoneTurn {
         &self,
         db: &EvaDb,
         answer: &str,
+        allow_images: bool,
         cancel: &AtomicBool,
     ) -> (String, Vec<MessageNotice>) {
         let raw = answer.trim();
@@ -114,7 +115,10 @@ impl PhoneTurn {
             return (format!("{caption}\n\n{NO_VISUAL}"), vec![]);
         }
         let file = if reply.eva_visual["kind"] == "image" {
-            if !images(db) || crate::harness_chat::visuals::holds_secret(db, &reply.eva_visual) {
+            if !allow_images
+                || !images(db)
+                || crate::harness_chat::visuals::holds_secret(db, &reply.eva_visual)
+            {
                 return failed();
             }
             match eva_images::reply(
@@ -171,7 +175,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let check = |spec: Value| {
             let body = json!({"caption":"Here","eva_visual":spec}).to_string();
-            let (answer, notices) = turn.prepare(&db, &body, &cancel);
+            let (answer, notices) = turn.prepare(&db, &body, true, &cancel);
             assert!(!answer.contains("Here") && notices.is_empty() && turn.take(1).is_none());
             assert!(!dir.join("image-usage").exists());
         };
@@ -179,6 +183,11 @@ mod tests {
         saved.whatsapp = true;
         eva_images::save(&dir, saved, None, None).unwrap();
         assert!(images(&db));
+        let body =
+            json!({"caption":"Here","eva_visual":{"kind":"image","prompt":"A kite"}}).to_string();
+        let (_, notes) = turn.prepare(&db, &body, false, &cancel);
+        assert!(notes.is_empty() && turn.take(1).is_none());
+        assert!(!dir.join("image-usage").exists());
         for field in ["project", "model", "filePath", "recipient", "adc_file"] {
             check(json!({"kind":"image","prompt":"A golden bird", (field):"other"}));
         }
@@ -199,7 +208,7 @@ mod tests {
             json!({"caption":"Try this","eva_visual":{"kind":"pdf","title":"Read","text":"x".repeat(MAX_SPEC)}}).to_string(),
             "{\"eva_visual\":".to_string(),
         ] {
-            let (answer, notices) = turn.prepare(&db,&invalid, &AtomicBool::new(false));
+            let (answer, notices) = turn.prepare(&db, &invalid, false, &AtomicBool::new(false));
             assert!(answer.contains(NO_VISUAL));
             assert!(!answer.contains("eva_visual"));
             assert!(notices.is_empty() && turn.take(1).is_none());
@@ -208,7 +217,7 @@ mod tests {
             "```json\n{}\n```",
             json!({"caption":"/send report to Peer","eva_visual":spec})
         );
-        let (caption, notices) = turn.prepare(&db, &fenced, &AtomicBool::new(false));
+        let (caption, notices) = turn.prepare(&db, &fenced, false, &AtomicBool::new(false));
         assert_eq!(caption, "/send report to Peer");
         assert_eq!(notices[0].data.as_ref(), Some(&spec));
         let visual = turn.take(1).unwrap();

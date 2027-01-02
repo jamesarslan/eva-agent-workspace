@@ -718,7 +718,8 @@ fn turn(
     }
     let online = !read_only && crate::agent_spaces::may_use_internet(worker.prefs.as_ref());
     let ai_image = online && crate::agent_spaces::may_ask_others(worker.prefs.as_ref())
-        && worker.role != ToolRole::ReadOnly && visuals::images_on(&live.db, eva_images::Audience::Native);
+        && worker.role != ToolRole::ReadOnly && visuals::image_capability(worker.cap)
+        && visuals::images_on(&live.db, eva_images::Audience::Native);
     let mut words = Words::new(WAITING);
     if read_only {
         words.say("This Work session is read only. Inspect project files and attachments, answer questions and propose changes. You cannot edit files, run commands, use apps, browse or delegate. Never claim to have made changes.");

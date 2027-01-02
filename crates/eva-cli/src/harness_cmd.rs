@@ -1776,7 +1776,7 @@ fn approval_for_project(
     };
 
     let gate = ApprovalGate::with_outcome(policy, move |req: &ApprovalRequest| {
-        if let Some(why) = asking.plan_refuses(req.kind, || eva_approvals::judge_call(&req.tool_name, &req.arguments, &folder)) {
+        if let Some(why) = asking.plan_refuses(&req.tool_name, req.kind, || eva_approvals::judge_call(&req.tool_name, &req.arguments, &folder)) {
             return ApprovalOutcome::RefusedByRule(Some(why.into()));
         }
         // The workspace is already confined. Owner bans still run first via with_never.

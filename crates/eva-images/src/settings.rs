@@ -163,6 +163,14 @@ pub fn save(
     } else {
         None
     };
+    if choice.model.vertex().is_some()
+        && previous.as_ref().is_some_and(|old| {
+            old.choice.model.vertex().is_some()
+                && (old.project != project || old.adc_file != adc_file)
+        })
+    {
+        return Err("The Google Cloud project or sign-in changed. Turn AI images off, check your cloud setup and select a model again.");
+    }
     let settings = Settings {
         choice: choice.clone(),
         project,
@@ -209,7 +217,14 @@ mod tests {
         .is_err());
         let local = home.join("sign-in.json");
         edit = save(home, edit, Some("demo-project"), Some(&local)).unwrap();
-        assert_eq!(Computer(home).settings().unwrap().adc_file, Some(local));
+        assert_eq!(
+            Computer(home).settings().unwrap().adc_file,
+            Some(local.clone())
+        );
+        let mut changed = edit.clone();
+        changed.daily_limit = 5;
+        assert!(save(home, changed.clone(), Some("other-project"), Some(&local)).is_err());
+        assert!(save(home, changed, Some("demo-project"), None).is_err());
         assert_eq!(current(home), edit);
         assert!(enabled(home, Audience::Mcp));
         assert!(!enabled(home, Audience::WhatsApp));

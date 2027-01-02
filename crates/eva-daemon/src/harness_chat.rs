@@ -4779,7 +4779,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         say_job_tools(&mut words, eva_tool_policy);
     }
     let visual_reply = !planning && !desktop && !reference && crate::memory::memory_owner(cfg, actor);
-    let ai_image = visual_reply && cap != CapabilityLevel::ReadOnly && outside.web
+    let ai_image = visual_reply && visuals::image_capability(cap) && outside.web
         && visuals::images_on(db, eva_images::Audience::Native);
     if ai_image {
         words.about(eva_images::NAME, visuals::IMAGE_PROMPT);
