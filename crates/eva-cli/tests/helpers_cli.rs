@@ -48,6 +48,12 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
         }
         line.clear();
     }
+    // Protocol discovery posts to unsupported routes too. Closing with unread
+    // request bytes can reset the socket before the client receives our 404.
+    let mut body = vec![0u8; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
     let mut respond_json = |status: u16, value: Value| {
         let text = value.to_string();
         let _ = write!(
@@ -78,10 +84,6 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
     }
     if !first.starts_with("POST /v1/chat/completions ") {
         return respond_json(404, json!({}));
-    }
-    let mut body = vec![0u8; length];
-    if reader.read_exact(&mut body).is_err() {
-        return;
     }
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     // A configured lane probes the protocol with an empty object before any turn.

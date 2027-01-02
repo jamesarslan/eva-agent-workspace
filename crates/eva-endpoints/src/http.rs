@@ -97,6 +97,19 @@ fn read_bounded(resp: ureq::Response, deadline: Instant) -> HttpResponse {
     }
 }
 
+// A peer may close without reading a protocol probe. On macOS ureq 2
+// can panic while resetting the socket timeout on an already buffered
+// response, before returning it to us. Only contain the library call.
+fn probe_response(
+    send: impl FnOnce() -> Result<ureq::Response, ureq::Error>,
+    deadline: Instant,
+) -> HttpResponse {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(send)) {
+        Ok(Ok(resp) | Err(ureq::Error::Status(_, resp))) => read_bounded(resp, deadline),
+        Ok(Err(ureq::Error::Transport(_))) | Err(_) => HttpResponse::empty(),
+    }
+}
+
 impl Transport for UreqTransport {
     fn request(
         &self,
@@ -137,20 +150,28 @@ impl Transport for UreqTransport {
             req = req.set(name, value);
         }
 
-        let result = match body {
-            Some(bytes) => req.send_bytes(bytes),
-            None => req.call(),
-        };
-
-        match result {
-            Ok(resp) => read_bounded(resp, deadline),
-            Err(ureq::Error::Status(_, resp)) => read_bounded(resp, deadline),
-            Err(ureq::Error::Transport(_)) => HttpResponse::empty(),
-        }
+        probe_response(
+            || match body {
+                Some(bytes) => req.send_bytes(bytes),
+                None => req.call(),
+            },
+            deadline,
+        )
     }
 
     fn is_listening(&self, port: u16, timeout: Duration) -> bool {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         TcpStream::connect_timeout(&addr, timeout).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_while_buffering_a_probe_counts_as_no_response() {
+        let reply = probe_response(|| panic!("socket closed during response setup"), Instant::now());
+        assert_eq!(reply, HttpResponse::empty());
     }
 }
