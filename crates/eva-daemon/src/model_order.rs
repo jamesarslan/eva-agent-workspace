@@ -253,6 +253,9 @@ pub fn plan_change(
         if !lane.enabled {
             return Err(ChangeError::OffInFile { id: first.clone(), label: label_of(file, first) });
         }
+        if !lane.matches_purpose(ModelPurpose::Reasoning) {
+            return Err(ChangeError::BadRequest("Choose a model that can answer chats, not one reserved for small jobs.".into()));
+        }
         order.retain(|id| id != first);
         order.insert(0, first.clone());
         off.remove(first);
@@ -335,6 +338,7 @@ fn lane_json(lane: &Lane, in_file: Option<&Lane>, not_ready: &BTreeMap<String, S
         "kind_label": eva_local::lane_kind_plain(&lane.kind),
         "model": model,
         "fast_model": fast_model,
+        "thinking_level": lane.limits.thinking_level,
         "host": host,
         "on": lane.enabled,
         "off_by": off_by,
@@ -371,7 +375,14 @@ pub fn order_json(cfg: &EvaConfig, db: &EvaDb) -> Value {
     let lanes = apply(file.clone(), choice.as_ref());
     let rows = in_order(cfg, db, choice.as_ref());
     let not_ready = cfg.lane_not_ready_reasons();
-    let answers_first = lanes.iter().find(|l| l.enabled && !not_ready.contains_key(&l.id)).map(|l| l.id.clone());
+    let first = stand_ins::first(cfg, db);
+    let takes_over = stand_ins::takes_over(&first, choice.as_ref(), &lanes);
+    let mut answerers = lanes.iter().filter(|l| l.enabled && l.matches_purpose(ModelPurpose::Reasoning));
+    let configured = answerers.next();
+    let ready = |l: &&Lane| !not_ready.contains_key(&l.id);
+    let answers_first = configured.filter(ready)
+        .or_else(|| if cfg.only_first_answers(&lanes) { None } else { answerers.find(ready) })
+        .map(|l| l.id.clone());
     let mut notes = Vec::new();
     if let Some(c) = &choice {
         let stale = c.order.iter().chain(c.off.iter()).filter(|id| !rows.iter().any(|(l, _)| &l.id == *id)).count();
@@ -379,8 +390,12 @@ pub fn order_json(cfg: &EvaConfig, db: &EvaDb) -> Value {
             notes.push("Some models in your saved order are gone; Eva ignores them.".to_string());
         }
     }
-    let first = stand_ins::first(cfg, db);
-    if answers_first.is_none() && first == First::Order {
+    let preset = if first == First::Order && cfg.effective_chat_engine() == crate::config::ChatEngine::Harness {
+        eva_helpers::presets::selected(&db.data_dir(), None)
+    } else {
+        Ok(None)
+    };
+    if answers_first.is_none() && first == First::Order && matches!(preset, Ok(None)) {
         notes.push(if file.is_empty() {
             "No models are set up yet, so Eva cannot answer chat. Add one with eva lanes add or eva setup.".to_string()
         } else {
@@ -399,22 +414,33 @@ pub fn order_json(cfg: &EvaConfig, db: &EvaDb) -> Value {
         row["added"] = json!(true);
         row
     }).collect();
-    let takes_over = stand_ins::takes_over(&first, choice.as_ref());
-    // What new chats start with. `answers_first` is the first model of the order, which routines
-    // and notes use too.
-    let chats = match &first {
-        First::Order => {
-            // Without takeover the first model stays the default, also while it is not ready.
-            let kept = lanes.iter().find(|l| l.enabled).filter(|_| !takes_over).map(|l| l.id.clone());
-            let id = kept.or_else(|| answers_first.clone());
+    // A Native preset replaces the order, not just its first entry. Keep
+    // answers_first about the order itself, including when a pin is broken.
+    let chats = match (&first, preset) {
+        (First::Order, Ok(Some(p))) => {
+            let eligible = crate::local::preset_lanes(cfg, db);
+            let name = eligible.iter().find(|l| l.id == p.primary).map(called::lane_name);
+            notes.push(if name.is_some() {
+                format!("Native preset {} selects {} instead of the model order. Use eva native clear to follow the order.", p.name, p.primary)
+            } else {
+                format!("Native preset {} needs lane {}. Repair that lane or use eva native clear.", p.name, p.primary)
+            });
+            json!({ "start": "preset", "preset": p.name, "id": p.primary, "name": name, "takes_over": false })
+        }
+        (First::Order, Err(_)) => {
+            notes.push("Eva cannot read the Native presets. Check eva native list before sending a message.".into());
+            json!({ "start": "preset", "id": null, "name": null, "takes_over": false })
+        }
+        (First::Order, Ok(None)) => {
+            let id = answers_first.clone().or_else(|| configured.map(|l| l.id.clone()));
             let name = lanes.iter().find(|l| Some(&l.id) == id.as_ref()).map(called::lane_name);
             json!({ "start": "order", "id": id, "name": name, "takes_over": takes_over })
         }
-        First::Account(id) => {
+        (First::Account(id), _) => {
             let label = stand_ins::account_lane(cfg, db, id).map(|l| l.label);
             json!({ "start": "account", "id": id, "name": called::account_model(cfg, db, id), "label": label, "takes_over": takes_over })
         }
-        First::Program => {
+        (First::Program, _) => {
             let engine = cfg.effective_chat_engine().as_str();
             let label = crate::model_catalog::engine_label(engine);
             json!({ "start": "program", "id": engine, "name": label, "label": label, "takes_over": false })
@@ -742,6 +768,60 @@ mod tests {
         cfg.lane_choice.set(Some(LaneChoice { takes_over: Some(false), ..Default::default() }));
         assert!(asked(&cfg).is_empty() && !crate::local::native_agent_lanes(&cfg, &db).iter().any(|l| l.enabled));
         assert_eq!(order_json(&cfg, &db)["chats"]["id"], "a");
+        assert!(order_json(&cfg, &db)["answers_first"].is_null());
+    }
+
+    #[test]
+    fn local_first_needs_consent_before_hosted_or_program_takeover() {
+        let home = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        let mut cfg = lanes_cfg();
+        cfg.lanes[0].base_url = "http://127.0.0.1:8080/v1".into();
+        let asked = || cfg.answering_lanes().into_iter().filter(|l| l.enabled).map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(asked(), ["a"]);
+        assert_eq!(order_json(&cfg, &db)["chats"]["takes_over"], false);
+        cfg.lane_choice.set(Some(LaneChoice { takes_over: Some(true), ..Default::default() }));
+        assert_eq!(asked(), ["a", "b", "c"]);
+        cfg.lane_choice.set(Some(choice(&["b", "a"], &["c"])));
+        assert_eq!(asked(), ["b", "a"], "a hosted default may use the local backup");
+    }
+
+    #[test]
+    fn chat_order_skips_specialists_and_names_the_active_native_preset() {
+        use eva_helpers::presets::{update, Change as PresetChange, Preset};
+        let home = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        let cfg: EvaConfig = toml::from_str(r#"
+            chat_engine = "harness"
+            [[lanes]]
+            id = "small"
+            kind = "openai"
+            base_url = "http://localhost:9000/v1"
+            model = "tiny"
+            purposes = ["compaction"]
+            [[lanes]]
+            id = "lead"
+            kind = "vertex"
+            project_id = "demo-project"
+            model = "gemini-4-carbon"
+            thinking_level = "high"
+            [[lanes]]
+            id = "desk"
+            kind = "openai"
+            base_url = "http://localhost:9000/v1"
+            model = "example"
+        "#).unwrap();
+        let order = order_json(&cfg, &db);
+        assert_eq!(order["answers_first"], "lead");
+        assert_eq!(order["lanes"][1]["thinking_level"], "high");
+        assert!(plan_change(&cfg.file_lanes(), &[], None, &ch(r#"{"first":"small"}"#)).is_err());
+        let preset: Preset = serde_json::from_value(json!({"name":"private","primary":"desk"})).unwrap();
+        update(&db.data_dir(), PresetChange::Add { preset }, |_| Ok(())).unwrap();
+        update(&db.data_dir(), PresetChange::Use { name: "private".into() }, |_| Ok(())).unwrap();
+        let order = order_json(&cfg, &db);
+        assert_eq!(order["answers_first"], "lead");
+        assert_eq!(order["chats"]["id"], "desk");
+        assert_eq!(order["chats"]["takes_over"], false);
     }
 
     #[test]

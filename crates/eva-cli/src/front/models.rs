@@ -403,6 +403,9 @@ fn at_start_with(data: &Path, folder: &Path, last: &Last, args: &HarnessCommonAr
     // A lane that was taken away is no place any more, and neither is an account that signed out.
     let (plans, own) = (super::accounts::plans(data), super::accounts::own_plans(data));
     let there = |chosen: &&Chosen| (chosen.lane.is_empty() || lanes.iter().any(|lane| lane.id == chosen.lane)) && !left(&plans, &own, chosen);
+    let local = || lanes.iter()
+        .find(|l| !l.reach.legacy_local && l.kind == "openai" && eva_harness::is_nearby(&l.reach.base_url))
+        .map(of_lane);
     let settings = || {
         let set = crate::settings_cmd::load_settings_from_path(
             &data.join(crate::settings_cmd::SETTINGS_FILE_NAME), &SettingsOverrides::default(),
@@ -411,7 +414,10 @@ fn at_start_with(data: &Path, folder: &Path, last: &Last, args: &HarnessCommonAr
             set.vertex_project.value.is_some() || lanes.iter().any(|lane| lane.kind == "vertex");
         let named = set.provider.source != ValueSource::Default
             && (set.provider.value != Provider::Vertex || vertex_ready);
-        (named && set.provider.value != Provider::Local).then(|| Chosen {
+        if named && set.provider.value == Provider::Local {
+            return Some(local().unwrap_or_else(|| Chosen { provider: "local".into(), ..Chosen::default() }));
+        }
+        named.then(|| Chosen {
             provider: set.provider.value.as_str().into(),
             model: if set.provider.value == Provider::Vertex { set.vertex_model.value.unwrap_or_default() } else { String::new() },
             ..Chosen::default()
@@ -421,17 +427,35 @@ fn at_start_with(data: &Path, folder: &Path, last: &Last, args: &HarnessCommonAr
     // account goes first (and also takes over when a bare sign-in is gone or has run out).
     let moved = std::cell::Cell::new(false);
     let reached = |chosen: Chosen| -> Option<Chosen> {
-        if !chosen.lane.is_empty() || chosen.provider != "vertex" {
+        if !chosen.lane.is_empty() || chosen.provider != "vertex" || signed_in && !chosen.project.is_empty() {
             return Some(chosen);
         }
-        let Some(lane) = lanes.iter().find(|lane| lane.kind == "vertex" && lane.key_spec.is_some()) else { return Some(chosen) };
+        let Some(choices) = crate::google_signin::key_retry_choices(data) else { return Some(chosen) };
+        let Some(lane) = lanes.iter().find(|lane| {
+            lane.kind == "vertex" && lane.key_spec.is_some() && !choices.off.contains(&lane.id)
+                && (chosen.project.is_empty() || lane.reach.project_id.is_empty() || chosen.project == lane.reach.project_id)
+        }) else { return Some(chosen) };
         let model = if chosen.model.is_empty() { &lane.reach.model } else { &chosen.model };
         if !signed_in {
             moved.set(true);
         }
         Some(Chosen { effort: chosen.effort.clone(), ..on_google(lane, model).chosen })
     };
-    let here = last.here(folder).filter(there).cloned().and_then(reached);
+    let saved = last.here(folder);
+    let here = saved.filter(there).cloned().and_then(reached);
+    // A vanished folder choice is not consent to use a hosted model, even
+    // when it is now the Native default. A deliberate --preset still wins.
+    if saved.is_some() && here.is_none() && args.preset.is_none() {
+        let mut chosen = local()?;
+        if let Some(asked) = asked {
+            chosen.model = asked.model;
+            chosen.name.clear();
+        }
+        if let Some(effort) = &args.thinking {
+            chosen.effort.clone_from(effort);
+        }
+        return Some((chosen, false));
+    }
     let preset = if asked.is_none() && (args.preset.is_some() || here.is_none()) {
         preset_choice(data, args).ok()?.map(|(chosen, _)| chosen)
     } else {
@@ -2436,6 +2460,27 @@ model = "vendor/harbour-large"
     }
 
     #[test]
+    fn a_local_provider_or_lost_folder_pin_never_starts_on_a_hosted_model() {
+        let data = data(r#"
+            [[lanes]]
+            id = "remote"
+            kind = "openai"
+            base_url = "https://example.com/v1"
+            model = "demo-large"
+        "#);
+        let folder = Path::new("/demo");
+        let mut last = Last::default();
+        std::fs::write(data.path().join("settings.toml"), "[model]\nprovider = \"local\"\n").unwrap();
+        let local = at_start(data.path(), folder, &last, &args(&[])).unwrap();
+        assert_eq!((local.provider.as_str(), local.lane.as_str()), ("local", ""));
+        last.chose(folder, &Chosen { lane: "gone".into(), ..Chosen::default() }, 1);
+        let catalog = r#"{"presets":[{"name":"daily","primary":"remote"}],"active":"daily"}"#;
+        std::fs::write(data.path().join("native-presets.json"), catalog).unwrap();
+        assert_eq!(at_start(data.path(), folder, &last, &args(&[])), None);
+        assert_eq!(at_start(data.path(), folder, &last, &args(&["--preset", "daily"])).unwrap().lane, "remote");
+    }
+
+    #[test]
     fn native_default_follows_folder_choice_and_precedes_the_terminal_default() {
         let data = data(LANES);
         let folder = Path::new("/home/user/demo-repo");
@@ -2560,14 +2605,20 @@ thinking_level = "xhigh"
         let mut last = Last::default();
         last.chose(Path::new("/a"), &Chosen { provider: "vertex".into(), project: "demo-project".into(), model: "gemini-4-carbon".into(), effort: "low".into(), ..Chosen::default() }, 5);
         let start = |signed_in| at_start_with(data.path(), Path::new("/a"), &last, &args(&[]), signed_in).unwrap();
-        // Key always goes ahead of bare Google sign-in, even when sign-in still exists.
+        // A working, deliberately chosen project is not a request for a key.
         let (there, moved) = start(true);
         assert!(!moved);
-        assert_eq!((there.provider.as_str(), there.lane.as_str()), ("", "gemini"));
+        assert_eq!((there.provider.as_str(), there.project.as_str()), ("vertex", "demo-project"));
         let (gone, moved) = start(false);
         assert!(moved && by_key_now(&gone).contains("gemini-4-carbon answers with your API key now."), "{}", by_key_now(&gone));
         assert_eq!((gone.lane.as_str(), gone.model.as_str(), gone.effort.as_str()), ("gemini", "gemini-4-carbon", "low"));
         assert_eq!((gone.provider.as_str(), gone.project.as_str()), ("", ""), "nothing of the old sign-in is left");
+        let db = rusqlite::Connection::open(data.path().join("eva.db")).unwrap();
+        db.execute_batch("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO settings VALUES ('models.order', '{\"takes_over\":false}');").unwrap();
+        let (pinned, moved) = start(false);
+        assert!(pinned.provider == "vertex" && !moved);
+        db.execute("DELETE FROM settings WHERE key='models.order'", []).unwrap();
         // Without a key nothing else could answer, so the choice stays and its error says what to do.
         std::fs::write(data.path().join("eva.toml"), "").unwrap();
         let (same, moved) = start(false);

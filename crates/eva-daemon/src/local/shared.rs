@@ -423,21 +423,22 @@ pub(crate) fn preset_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane>
     cfg.ready_lanes().into_iter().filter(|l| {
         crate::work_sessions::native_tool_lane(l)
             && !saved.iter().any(|p| p.id == l.id)
-            && cfg.lanes.iter().filter(|row| row.enabled && row.id == l.id).count() == 1
-            && cfg.lanes.iter().any(|row| {
-                let sources = [&row.api_key, &row.api_key_env, &row.api_key_vault, &row.api_key_file];
-                row.enabled && row.id == l.id && eva_helpers::presets::eligible(
-                    &row.id, &row.kind, sources.iter().filter(|s| !s.trim().is_empty()).count(),
-                    !row.credentials_file.trim().is_empty(),
-                )
-            })
+            && cfg.preset_eligible(&l.id)
+            && match &l.kind {
+                eva_router::LaneKind::Vertex { .. } => l.kind.can_ask_google(),
+                eva_router::LaneKind::OpenAi { base_url, .. } => !base_url.trim().is_empty(),
+                eva_router::LaneKind::Codex { .. } => true,
+                _ => false,
+            }
     }).collect()
 }
 
 /// An explicit Native agent default has the same meaning after a handoff
 /// to Work. It excludes shared API accounts, even if an old file mirrors one.
 pub(crate) fn native_agent_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane> {
-    let mut lanes = cfg.ready_lanes();
+    // Decide who is allowed to answer before removing lanes missing their
+    // credentials. A configured model needing repair is not an empty setup.
+    let mut lanes = cfg.effective_lanes();
     let Some(saved) = db.open_conn().ok().and_then(|conn| all(&conn).ok()) else {
         return Vec::new();
     };
@@ -448,20 +449,21 @@ pub(crate) fn native_agent_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router:
         return Vec::new();
     };
     if let Some(id) = own_lane(&defaults) {
-        lanes.extend(crate::vertex_accounts::choices(cfg, db));
-        lanes.extend(lent::lane(cfg, db, id));
+        if !lanes.iter().any(|l| l.id == id) && !cfg.lanes.iter().any(|l| l.id == id) {
+            lanes.extend(crate::vertex_accounts::choices(cfg, db));
+            lanes.extend(lent::lane(cfg, db, id));
+        }
         lanes.retain(|l| l.enabled && l.id == id && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
-        // A lane of the settings file comes before a sign-in of the same name.
-        lanes.truncate(1);
-    } else if saved.is_empty() && !lanes.iter().any(|lane| lane.enabled) {
+        if lanes.len() > 1 {
+            return Vec::new();
+        }
+    } else if saved.is_empty() && cfg.lanes.is_empty() && lanes.is_empty() {
         lanes.extend(lent::automatic(cfg, db));
-    } else if cfg.only_first_answers() {
-        // Also when the first one is not ready: then none answers, instead of the next one.
-        let mut asked = cfg.effective_lanes();
-        asked.retain(|lane| !saved.iter().any(|p| p.id == lane.id));
-        crate::stand_ins::only_first(&mut asked);
-        lanes.retain(|lane| asked.iter().any(|a| a.id == lane.id));
+    } else if cfg.only_first_answers(&lanes) {
+        crate::stand_ins::only_first(&mut lanes);
     }
+    let not_ready = cfg.lane_not_ready_reasons();
+    lanes.retain(|l| !not_ready.contains_key(&l.id));
     lanes
 }
 
@@ -571,10 +573,16 @@ pub(crate) fn connection_limits() -> eva_router::LaneLimits {
 pub(crate) fn named_native_lane(cfg:&EvaConfig,db:&EvaDb,raw:&str)->Result<eva_router::Lane,String>{
     const MISSING:&str="The selected model lane is unavailable. Choose another model in Chat.";
     let rest=raw.strip_prefix("lane:").ok_or(MISSING)?;
-    let mut candidates=cfg.ready_lanes();
-    candidates.extend(crate::vertex_accounts::choices(cfg, db));
+    let identifies = |id: &str| id == rest || rest.rsplit_once(':').is_some_and(|(base, _)| id == base);
+    let mut candidates = cfg.effective_lanes();
+    let configured = candidates.iter().any(|l| identifies(&l.id)) || cfg.lanes.iter().any(|l| identifies(&l.id));
+    if !configured {
+        candidates.extend(crate::vertex_accounts::choices(cfg, db));
+    }
     let saved=db.open_conn().ok().and_then(|conn|all(&conn).ok()).ok_or(MISSING)?;
-    candidates.retain(|l|l.enabled && !matches!(l.kind,eva_router::LaneKind::Cli{..}) && !saved.iter().any(|p|p.id==l.id));
+    let not_ready = cfg.lane_not_ready_reasons();
+    candidates.retain(|l| crate::work_sessions::native_tool_lane(l)
+        && !not_ready.contains_key(&l.id) && !saved.iter().any(|p| p.id == l.id));
     let mut matches=candidates.into_iter().filter_map(|mut lane|{
         if lane.id!=rest {
             let (id,effort)=rest.rsplit_once(':')?;
@@ -585,7 +593,10 @@ pub(crate) fn named_native_lane(cfg:&EvaConfig,db:&EvaDb,raw:&str)->Result<eva_r
         Some(lane)
     });
     let Some(lane)=matches.next() else{
-        return lent::named(cfg,db,rest).map_err(|_|crate::harness_chat::next_step::key_missing(cfg,Some(rest)).unwrap_or_else(||MISSING.into()))
+        if configured || saved.iter().any(|p| identifies(&p.id)) {
+            return Err(crate::harness_chat::next_step::key_missing(cfg, Some(rest)).unwrap_or_else(|| MISSING.into()));
+        }
+        return lent::named(cfg, db, rest).map_err(|_| MISSING.into());
     };
     if matches.next().is_some(){return Err(MISSING.into())}
     Ok(lane)

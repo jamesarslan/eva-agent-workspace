@@ -16,12 +16,17 @@ pub const STALE: &str =
 
 /// Only file lanes understood by both clients can participate. Pass presence
 /// flags, never the values or locations of credentials.
-pub fn eligible(id: &str, kind: &str, key_sources: usize, credentials_file: bool) -> bool {
+pub fn eligible(id: &str, kind: &str, model: &str, key_sources: usize, credentials_file: bool) -> bool {
     !id.is_empty()
         && id.trim() == id
-        && matches!(kind, "openai" | "vertex")
-        && (kind == "vertex" || !credentials_file)
-        && key_sources + usize::from(credentials_file) <= 1
+        && !model.trim().is_empty()
+        && match kind {
+            "openai" => !credentials_file && key_sources <= 1,
+            "vertex" => key_sources + usize::from(credentials_file) <= 1,
+            // Only the Native Codex adapter, with the program's own sign-in.
+            "codex" => !credentials_file && key_sources == 0,
+            _ => false,
+        }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

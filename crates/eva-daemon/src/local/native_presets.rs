@@ -32,7 +32,9 @@ fn catalog(cfg: &EvaConfig, db: &EvaDb, body: Option<Bytes>) -> Result<Value, St
                 if prefs.as_ref().is_some_and(|p| p.has_own_model()) {
                     return Err("Set this agent’s main model to Automatic before pinning a preset.".into());
                 }
-                if !matches!(crate::local::checked_provider_default(db, "eva"), Ok(None)) {
+                if crate::local::native_lane_default(db).is_some()
+                    || !matches!(crate::local::checked_provider_default(db, "eva"), Ok(None))
+                {
                     return Err("A provider account is pinned for Native. Review that selection in Models first.".into());
                 }
             }
@@ -98,6 +100,45 @@ pub(super) async fn change(State(s): State<LocalState>, h: HeaderMap, b: Bytes) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_presets_follow_live_file_lanes_and_their_credential_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "plan"
+            kind = "codex"
+            model = "demo-large"
+            [[lanes]]
+            id = "mixed"
+            kind = "codex"
+            model = "demo-large"
+            api_key_env = "DEMO_KEY"
+        "#).unwrap();
+        let key = dir.path().join("private-path.txt");
+        std::fs::write(&key, "made-up-vertex-key-file-123\n").unwrap();
+        let lane = serde_json::from_value(json!({
+            "id": "cloud", "kind": "vertex", "model": "gemini-4-carbon",
+            "api_key_file": key, "thinking_level": "high"
+        })).unwrap();
+        cfg.add_live_lane(lane);
+        let post = || {
+            let list = catalog(&cfg, &db, None).unwrap();
+            assert!(!list.to_string().contains("private-path"));
+            assert!(!list["lanes"].as_array().unwrap().iter().any(|l| l["id"] == "mixed"));
+            let body = json!({"revision":list["revision"], "change":{"action":"add",
+                "preset":{"name":"daily","primary":"cloud","worker":"plan"}}});
+            catalog(&cfg, &db, Some(Bytes::from(body.to_string())))
+        };
+        assert!(post().is_ok());
+        std::fs::remove_file(&key).unwrap();
+        cfg.recheck_lane_keys(|_| None, None);
+        let list = catalog(&cfg, &db, None).unwrap();
+        assert!(!list["lanes"].as_array().unwrap().iter().any(|l| l["id"] == "cloud"));
+        let body = json!({"revision":list["revision"], "change":{"action":"use","name":"daily"}});
+        assert!(catalog(&cfg, &db, Some(Bytes::from(body.to_string()))).is_err());
+    }
+
     #[test]
     fn native_preset_api_shares_cli_choices_without_exposing_credentials() {
         let dir = tempfile::tempdir().unwrap();

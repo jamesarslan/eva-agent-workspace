@@ -446,7 +446,10 @@ pub fn chats_line(order: &Value) -> Option<String> {
         "" => label_of(order, str_of(chats, "id")),
         label => label.to_string(),
     };
-    let another = lanes_of(order).iter().any(|l| l["id"] != chats["id"] && l["on"] == true && l["ready"] != false);
+    let another = lanes_of(order).iter().any(|l| {
+        l["id"] != chats["id"] && l["on"] == true && l["ready"] != false
+            && l["purposes"].as_array().is_none_or(|p| p.iter().any(|v| v == "reasoning"))
+    });
     let more = match str_of(chats, "start") {
         _ if label.is_empty() => return None,
         "program" => "It answers by itself, so no other model can take over.",
@@ -478,6 +481,9 @@ pub fn render_order(order: &Value, prog: Prog, out: &mut dyn Write) -> io::Resul
         let mut what = vec![str_of(l, "kind_label").to_string()];
         if let Some(m) = l.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
             what.push(m.to_string());
+        }
+        if let Some(level) = l["thinking_level"].as_str().filter(|s| !s.is_empty() && *s != "default") {
+            what.push(format!("thinking: {level}"));
         }
         let mut marks = Vec::new();
         if !first.is_empty() && id == first {
@@ -812,6 +818,10 @@ mod tests {
         ), "{}", shown(&order));
         // Every other model is turned off, off in the file or not ready.
         assert!(shown(&alone).starts_with("New chats start with Gemini on Vertex. Only this model answers. No other one takes over.\n"));
+        order["lanes"][0]["thinking_level"] = json!("high");
+        order["lanes"][1]["purposes"] = json!(["compaction"]);
+        let text = shown(&order);
+        assert!(text.contains("thinking: high") && text.contains("Only this model answers."), "{text}");
         // A model of an account is the default. The first of the list must not look like one.
         order["chats"] = json!({"start": "account", "id": "shared:a", "label": "Router \u{b7} demo", "takes_over": false});
         let out = shown(&order);

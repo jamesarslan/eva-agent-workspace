@@ -208,6 +208,14 @@ fn work_lanes_for_preset_with_db(
     let Some(id) = preset.strip_prefix("lane:") else {
         return native_lineup(cfg, db, preset).map(|(lanes, _)| lanes);
     };
+    // File IDs also reserve their names while disabled or awaiting a key.
+    // In particular a local lane called "codex" is not consent to a plan.
+    if cfg.lanes.iter().any(|lane| lane.id == id) {
+        return crate::local::named_native_lane(cfg, db, preset)
+            .map(|lane| vec![lane])
+            .map_err(|_| crate::harness_chat::next_step::key_missing(cfg, Some(id))
+                .unwrap_or_else(|| format!("Eva model '{id}' is unavailable. Choose a ready model in Work.")));
+    }
     let base = id.split('/').next().unwrap_or(id);
     if eva_turns::plan::id(base).is_some() || eva_plugins::profiles::valid_id(base) {
         return agent_profiles::lent::lane(cfg, db, id)
@@ -2125,6 +2133,8 @@ struct LiveInner {
     grant_owner: Option<String>,
     submission_ids: HashSet<String>,
     running_turn: bool,
+    /// Native holds its own guard across follow-up rounds in going_on::drive.
+    foreground: Option<crate::agent_spaces::learning::Busy>,
     /// The owner stopped the last turn and the agent has not been told yet.
     stopped: bool,
     /// Whether Eva Native goes on by itself, and with what.
@@ -2393,6 +2403,13 @@ impl LiveWorkSession {
     ) {
         if g.status == "ended" && status != "ended" {
             return;
+        }
+        if !self.native_tools {
+            if matches!(status, "starting" | "running") || status == "needs_you" && g.running_turn {
+                g.foreground.get_or_insert_with(|| self.db.learning.work_started(assignment::agent(self.assignment.as_ref()), &self.id));
+            } else {
+                g.foreground = None;
+            }
         }
         let changed = g.status != status;
         if !changed && last_error.is_none() {
@@ -3044,6 +3061,7 @@ impl WorkSessionManager {
                 grant_owner: (!actor.trim().is_empty()).then(|| actor.to_owned()),
                 submission_ids,
                 running_turn: false,
+                foreground: None,
                 stopped: stop::last_turn_was_stopped(&self.db, &row.id),
                 going: going_on::Going::default(),
                 better_told: HashSet::new(),

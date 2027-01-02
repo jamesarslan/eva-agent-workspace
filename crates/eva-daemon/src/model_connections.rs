@@ -969,25 +969,25 @@ impl Accounts {
         let account = native["connection_id"].as_str().filter(|id| !id.is_empty());
         let pin = native["preset"].as_str().and_then(|p| p.strip_prefix("lane:"))
             .filter(|_| account.is_none());
-        let mut lanes = self.cfg.ready_lanes();
-        if pin.is_some() {
-            lanes.extend(crate::vertex_accounts::choices(&self.cfg, &self.db));
-        }
-        lanes.extend(match pin {
-            Some(id) => crate::agent_profiles::lent::lane(&self.cfg, &self.db, id).ok(),
-            None if providers.is_empty() && !lanes.iter().any(|lane| lane.enabled) => {
-                crate::agent_profiles::lent::automatic(&self.cfg, &self.db)
-            }
-            None => None,
-        });
-        let mut routes = lanes.iter().filter(|lane| {
-            lane.enabled && !providers.iter().any(|p| p.id == lane.id)
-                && pin.is_none_or(|id| lane.id == id && !matches!(lane.kind, crate::router::LaneKind::Cli { .. }))
-        }).peekable();
-        let native_default_configured = routes.peek().is_some();
+        // Use the same candidate set as the turn. A healthy backup does not
+        // make a missing preset or first-only choice available.
+        let catalog = eva_helpers::presets::load(&self.db.data_dir());
+        let active = catalog.as_ref().ok().filter(|_| pin.is_none()).and_then(|c| c.choose(None).ok().flatten());
+        let (native_default_configured, text_only) = if let Some(preset) = &active {
+            let lanes = crate::local::preset_lanes(&self.cfg, &self.db);
+            let available = |id: &String| lanes.iter().any(|lane| &lane.id == id);
+            let main = available(&preset.primary);
+            (main && preset.worker.iter().chain(preset.routes.values()).all(available), main)
+        } else if pin.is_some() || catalog.is_ok() {
+            let configured = crate::local::native_agent_lanes(&self.cfg, &self.db).iter()
+                .any(|l| l.enabled && l.matches_purpose(ModelPurpose::Reasoning));
+            (configured, configured)
+        } else {
+            (false, false)
+        };
         let native_work_configured = match account {
             Some(id) => entries.iter().any(|entry| entry["id"] == id && entry["ready"] == true),
-            None => routes.any(|lane| lane.matches_purpose(ModelPurpose::Reasoning)),
+            None => text_only,
         };
         let omp_work_preset = crate::local::omp_work::saved(&self.db).unwrap_or_default();
         let bundle = crate::model_catalog::build(crate::model_catalog::CatalogInput {
@@ -1005,8 +1005,8 @@ impl Accounts {
             lane_reachability: None,
             freehand_turbo: turbo,
         });
-        let native = eva_helpers::presets::load(&self.db.data_dir()).unwrap_or_default();
-        let pinned: std::collections::BTreeMap<_, _> = native.pins.iter()
+        let native = catalog.unwrap_or_default();
+        let pinned: std::collections::BTreeMap<_, _> = native.pins.iter().filter(|_| pin.is_none())
             .filter_map(|(id, name)| Some((id, native.choose(Some(name)).ok()??)))
             .collect();
         let mut out = json!({"model_connections":entries,"vendor_profiles":vendor_profiles,
@@ -1018,7 +1018,7 @@ impl Accounts {
             "freehand":{"supported":fh,"detail":freehand_reason}
         },
         "active_summary": bundle.active_summary,
-        "active_native_preset": native.choose(None).ok().flatten(),
+        "active_native_preset": active,
         "agent_native_presets": pinned,
         "native_first": bundle.native_first,
         "untested_models": [],

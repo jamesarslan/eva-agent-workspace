@@ -1293,11 +1293,17 @@ fn in_order(row: &MenuModel) -> Option<String> {
 fn next(cfg: &EvaConfig, db: &EvaDb, accounts: &[Account]) -> Value {
     let order = crate::model_order::order_json(cfg, db);
     let first = &order["chats"];
-    let program = stand_ins::first(cfg, db) == First::Program;
+    if first["start"] == "preset" {
+        return json!({"can": false, "on": false, "undecided": false, "first": first["id"],
+            "changed": order["source"] == "owner", "models": []});
+    }
+    let program = first["start"] == "program";
     let mut rows = Vec::new();
     for lane in order["lanes"].as_array().into_iter().flatten().filter(|l| l["id"] != first["id"]) {
         // A command-line lane answers only after the models of the settings file.
-        if first["start"] == "account" && lane["kind"] == "cli" {
+        if first["start"] == "account" && lane["kind"] == "cli"
+            || !lane["purposes"].as_array().is_some_and(|p| p.iter().any(|v| v == "reasoning"))
+        {
             continue;
         }
         let known = accounts.iter().find_map(|a| {
@@ -1324,7 +1330,7 @@ fn next(cfg: &EvaConfig, db: &EvaDb, accounts: &[Account]) -> Value {
         }));
     }
     // Nobody said yet whether another provider may answer for the account that new chats start with.
-    let undecided = first["start"] == "account" && cfg.lane_choice.get().is_none_or(|c| c.takes_over.is_none())
+    let undecided = !program && first["takes_over"] == false && cfg.lane_choice.get().is_none_or(|c| c.takes_over.is_none())
         && rows.iter().any(|row| row["on"] == true && row["ready"] == true);
     json!({"can": !program, "on": first["takes_over"], "undecided": undecided, "first": first["id"],
         "changed": order["source"] == "owner", "models": rows})
@@ -1337,7 +1343,7 @@ fn keep_behind(cfg: &EvaConfig, db: &EvaDb, actor: &str, pick: &Pick) -> Result<
     let first = &now["chats"];
     // Another program asks its own models only.
     let new = in_order(&MenuModel { route: Some(pick.route.clone()), ..Default::default() });
-    let (Some(new), Some(old)) = (new, first["id"].as_str().filter(|_| first["start"] != "program")) else {
+    let (Some(new), Some(old)) = (new, first["id"].as_str().filter(|_| first["start"] != "program" && first["start"] != "preset")) else {
         return Ok(());
     };
     // The same model at another level is no second model.

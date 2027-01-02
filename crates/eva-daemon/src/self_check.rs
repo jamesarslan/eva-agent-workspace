@@ -98,9 +98,11 @@ pub(crate) fn look_again_for_keys(cfg: &EvaConfig, ask_vault: bool) {
 /// for the same model, returns `(lane_id, readable_model_name)`.
 fn first_google_signin_lane(cfg: &EvaConfig, data_dir: &Path) -> Option<(String, String)> {
     let ready = cfg.ready_lanes();
+    let choice = cfg.lane_choice.get();
+    let may_retry = !choice.as_ref().is_some_and(|c| c.takes_over == Some(false));
     let mut key_lanes: Vec<Lane> = ready
         .iter()
-        .filter(|l| l.enabled && l.kind.has_google_key())
+        .filter(|l| may_retry && l.enabled && l.kind.has_google_key())
         .cloned()
         .collect();
     let db_path = data_dir.join("eva.db");
@@ -114,23 +116,29 @@ fn first_google_signin_lane(cfg: &EvaConfig, data_dir: &Path) -> Option<(String,
             let setting = |key: &str| -> Option<String> {
                 conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
             };
-            if let Some(raw) = setting("harness_defaults") {
+            let mut follows_order = false;
+            if let Some(raw) = setting("harness.defaults") {
                 if let Ok(map) = serde_json::from_str::<serde_json::Value>(&raw) {
                     let eva = &map["local"]["eva"];
                     if eva["default_account_id"].as_str().is_some_and(|s| !s.is_empty()) {
                         api_default_pinned = true;
+                    } else if eva["default_preset"] == "default" {
+                        follows_order = true;
                     } else if let Some(id) = eva["default_preset"].as_str().and_then(|s| s.strip_prefix("lane:")) {
                         first_id = Some(id.to_string());
                     }
                 }
             }
-            if first_id.is_none() && !api_default_pinned && setting("default_provider_id").is_some_and(|s| !s.trim().is_empty()) {
+            if first_id.is_none() && !follows_order && setting("model_router.default_provider").is_some_and(|s| !s.trim().is_empty()) {
                 api_default_pinned = true;
             }
-            if let Some(key) = cfg.google_key() {
+            if let Some(key) = cfg.google_key().filter(|_| may_retry) {
                 if let Ok(mut stmt) = conn.prepare("SELECT id, model FROM vertex_targets WHERE project = ''") {
                     if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
                         for (id, model) in rows.flatten() {
+                            if choice.as_ref().is_some_and(|c| c.off.contains(&id)) {
+                                continue;
+                            }
                             key_lanes.push(Lane {
                                 id,
                                 label: model.clone(),
@@ -156,11 +164,21 @@ fn first_google_signin_lane(cfg: &EvaConfig, data_dir: &Path) -> Option<(String,
     if api_default_pinned {
         return None;
     }
+    if first_id.is_none() && cfg.effective_chat_engine() == crate::config::ChatEngine::Harness {
+        if let Some(preset) = eva_helpers::presets::selected(data_dir, None).ok()? {
+            first_id = Some(preset.primary);
+            key_lanes.clear();
+        }
+    }
+    let automatic;
     let first = match first_id.as_deref() {
-        Some(id) => ready.iter().find(|l| l.enabled && l.id == id && !matches!(l.kind, LaneKind::Cli { .. })),
-        None => ready.iter().find(|l| l.enabled && !matches!(l.kind, LaneKind::Cli { .. })),
+        Some(id) => ready.iter().find(|l| l.id == id && crate::work_sessions::native_tool_lane(l)),
+        None => {
+            automatic = cfg.answering_lanes();
+            automatic.iter().find(|l| crate::work_sessions::native_tool_lane(l))
+        }
     }?;
-    let LaneKind::Vertex { api_key: None, model, .. } = &first.kind else {
+    let LaneKind::Vertex { api_key: None, credentials_file: None, model, .. } = &first.kind else {
         return None;
     };
     if eva_turns::google_key::has_stand_in(first, crate::router::ModelPurpose::Reasoning, &key_lanes, &[]) {

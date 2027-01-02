@@ -865,7 +865,13 @@ fn turn(
     let mut start = cfg.harness.work_config();
     // Strict asks before every command, so looking around must not need one.
     start.tuning.core &= !read_only && live.trust_mode() != TrustMode::Strict;
-    let mut key_lanes = crate::vertex_accounts::google_key_lanes(&cfg, &live.db);
+    let mut key_lanes = if lineup.is_none() && !agent.as_ref().is_some_and(|p| p.has_own_model())
+        && lanes.iter().any(|l| l.enabled && matches!(l.kind, eva_router::LaneKind::Vertex { api_key: None, credentials_file: None, .. }))
+    {
+        crate::vertex_accounts::google_key_lanes(&cfg, &live.db)
+    } else {
+        Vec::new()
+    };
     crate::local::menu::called::name_lanes(&live.db, &mut key_lanes);
     let lane_options = {
         let opts = LaneModelOptions {

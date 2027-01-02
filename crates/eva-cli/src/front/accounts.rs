@@ -46,8 +46,8 @@ pub(crate) fn saved(data: &Path) -> Vec<ConfiguredLane> {
     saved_and_ids(data).0
 }
 
-/// A saved account reserves its ID even if the terminal cannot use it.
-/// A preset must not route a job to a file lane mirroring that account.
+/// Presets must not use a file lane which mirrors a saved account or
+/// which the owner switched off in the running Eva.
 pub(crate) fn saved_and_ids(data: &Path) -> (Vec<ConfiguredLane>, Option<std::collections::BTreeSet<String>>) {
     #[derive(Deserialize)]
     struct SavedId { id: String }
@@ -63,7 +63,12 @@ pub(crate) fn saved_and_ids(data: &Path) -> (Vec<ConfiguredLane>, Option<std::co
     let ids = [&providers, &models].into_iter()
         .map(|text| serde_json::from_str::<Vec<SavedId>>(text).ok())
         .collect::<Option<Vec<_>>>()
-        .map(|rows| rows.into_iter().flatten().map(|record| record.id).collect());
+        .and_then(|rows| {
+            let order = setting(&file, "models.order").ok()?
+                .map(|raw| serde_json::from_str::<crate::google_signin::DbModelChoices>(&raw))
+                .transpose().ok()?.unwrap_or_default();
+            Some(rows.into_iter().flatten().map(|record| record.id).chain(order.off).collect())
+        });
     let accounts: Vec<Account> = serde_json::from_str(&providers).unwrap_or_default();
     let more: Vec<Model> = serde_json::from_str(&models).unwrap_or_default();
     let more = more.into_iter().filter_map(|model| {

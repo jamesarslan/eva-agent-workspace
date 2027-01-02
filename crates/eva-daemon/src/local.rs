@@ -2845,11 +2845,13 @@ async fn api_model_router(
         let active_api = default_shared_id
             .as_deref()
             .and_then(|did| api_connections.iter().find(|p| p["id"] == did));
-        let active_lane = lanes_report
-            .lanes
-            .iter()
-            .find(|l| l.enabled && l.reachable)
-            .cloned();
+        // A reachability check describes a lane, not the owner's choice.
+        // A pinned or first-only model can be offline and still be the default.
+        let active_lane = if db.is_some() {
+            order["chats"]["id"].as_str().and_then(|id| lanes_report.lanes.iter().find(|l| l.id == id))
+        } else {
+            lanes_report.lanes.iter().find(|l| l.enabled && l.reachable)
+        };
 
         let cfg_lanes = cfg.effective_lanes();
         provider.learn_efforts(crate::server_effort::places(&cfg_lanes, &shared_providers));
@@ -2963,7 +2965,7 @@ async fn api_model_router(
                 .is_some_and(|f| f == lane.id);
             let is_default = preferred_vendor.is_none()
                 && active_shared.is_none() && active_api.is_none()
-                && active_lane.as_ref().is_some_and(|a| a.id == lane.id);
+                && active_lane.is_some_and(|a| a.id == lane.id);
             let cfg_lane = cfg_lanes.iter().find(|l| l.id == lane.id);
             let (category, category_label, auth_source, thinking_levels, default_thinking, free_only) =
                 if let Some(l) = cfg_lane {
@@ -3064,7 +3066,7 @@ async fn api_model_router(
                 "kind": "api_connection", "id": conn["id"], "label": conn["label"],
                 "provider": conn["provider"], "model": conn["model"], "shared": true
             })
-        } else if let Some(lane) = &active_lane {
+        } else if let Some(lane) = active_lane {
             json!({
                 "kind": "lane",
                 "id": lane.id,

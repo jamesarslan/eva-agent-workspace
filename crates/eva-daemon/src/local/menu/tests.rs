@@ -264,7 +264,10 @@ fn the_page_reads_what_answers_and_what_takes_over_from_one_place() {
     // Another default: the one before stands in for it.
     s.act(json!({"action": "default", "place": "chat", "account": "local", "model": "local-llm"})).unwrap();
     assert_eq!((s.next()["first"].as_str(), s.takes_over()), (Some("local-llm"), vec!["vertex-main".to_string()]));
-    // Work follows the order until it has a model of its own, and only while another model is there.
+    // Choosing the local model alone is not consent to send its chats or Work to Google.
+    assert_eq!(s.next()["undecided"], true);
+    assert_eq!(s.next()["work"], false);
+    s.act(json!({"action": "next", "on": true})).unwrap();
     assert_eq!(s.next()["work"], true);
     s.act(json!({"action": "next", "off": ["vertex-main"]})).unwrap();
     s.act(json!({"action": "add_next", "account": s.account, "model": "studio/first"})).unwrap();
@@ -368,7 +371,8 @@ fn putting_a_model_first_in_the_order_makes_it_the_one_new_chats_start_with() {
     assert_eq!((order["chats"]["start"].as_str(), order["chats"]["id"].as_str()), (Some("order"), Some("local-llm")));
     let menu = view(&s.cfg, &s.db, &s.facts(), None, None).unwrap();
     assert_eq!((menu["current"]["chat"]["model"].as_str(), menu["next"]["first"].as_str()), (Some("local-llm"), Some("local-llm")));
-    assert!(crate::local::native_lanes(&s.cfg, &s.db).iter().map(|l| l.id.as_str()).eq(["local-llm", "vertex-main"]));
+    assert!(crate::local::native_lanes(&s.cfg, &s.db).iter().map(|l| l.id.as_str()).eq(["local-llm"]));
+    assert_eq!(menu["next"]["undecided"], true);
 }
 
 #[test]
