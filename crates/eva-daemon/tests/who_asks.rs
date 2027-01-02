@@ -399,7 +399,7 @@ const LOOKS: &str = "
     /api/dots/x/messages /api/dots/x/session-allows /api/dots/x/threads /api/dots/x/threads/x/change /api/dots/x/threads/x/context /api/dots/x/threads/x/steps/x /api/files/artifact /api/health /api/local/caller /api/local/channels
     /api/local/chatgpt /api/local/chatgpt/models /api/local/chatgpt/sign-in/x /api/local/coding-agents
     /api/local/doctor /api/local/engine /api/local/engine/jobs/x /api/local/factories /api/local/factories/x /api/local/factories/x/batch
-    /api/local/factories/x/graph /api/local/folders /api/local/hardware /api/local/harness-defaults /api/local/kits /api/local/kits/suggest
+    /api/local/factories/x/graph /api/local/folders /api/local/hardware /api/local/harness-defaults /api/local/image-models /api/local/kits /api/local/kits/suggest
     /api/local/lanes /api/local/look /api/local/machines /api/local/makers /api/local/mcp-servers /api/local/memory/config /api/local/memory/core
     /api/local/memory/entries /api/local/memory/scopes /api/local/memory/scopes/x/consolidation /api/local/model-connections /api/local/model-menu
     /api/local/model-router /api/local/models /api/local/models/downloads /api/local/native-presets /api/local/open-eva /api/local/other-evas /api/local/overview
