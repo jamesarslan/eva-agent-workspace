@@ -278,16 +278,16 @@ the daemon.
 
 ### Access for each agent
 
-The launcher, **Plan work** and the session show only what Eva can hold that agent to.
+The launcher, **Plan work** and the session show only what Eva can hold that agent to. See [how the approval and handoff paths compare](agent-permissions.md).
 
 | Agent | Choices | Who decides about a step |
 |---|---|---|
-| **OMP** | The trust modes below | OMP asks Eva. Eva answers or asks you. |
+| **OMP** | The trust modes below except **Read only** | OMP asks Eva. Eva answers or asks you. |
 | **Eva Native** with project tools | The trust modes below | Eva |
 | **Codex** | **Read only**, **Changes files in the project**, **Codex's own settings** | Codex. **Read only** runs it in its read-only sandbox, and **Changes files in the project** in the one that lets it write there, without a network. |
 | **Claude Code** | **Read only**, **Changes files in the project**, **Claude Code's own settings** | Claude Code. **Read only** runs it in plan mode. **Changes files in the project** lets it edit there; other commands need a rule in its settings. A step it was not allowed shows as **Denied**. |
 | **FreeHand** | **FreeHand's own settings** | FreeHand. It can change files and run commands without asking. |
-| [**GitHub Copilot, OpenCode and six others**](more-coding-agents.md) | The trust modes below | The agent asks Eva before the steps for which it asks at all. Eva answers or asks you. In **Ask for everything** it works in its own plan mode. |
+| [**GitHub Copilot, OpenCode and six others**](more-coding-agents.md) | The trust modes below except **Read only** | The agent asks Eva before the steps for which it asks at all. Eva answers or asks you. In **Ask for everything** it works in its own plan mode. |
 
 Codex, Claude Code and FreeHand cannot ask Eva before a step, so Eva shows no approvals for them. At the Safe level, Codex and Claude Code run read-only and FreeHand does not start. When you switch from **Ask for everything** or **Ask for changes** to FreeHand, choose its access yourself: Eva never picks more access than you had.
 
@@ -344,9 +344,9 @@ In a session that started in **Ask for everything** or **Ask for changes**, a he
 
 ### Trust modes and the safety level
 
-The computer's [safety level](safety.md#the-safety-level) (`eva level`) caps the trust mode:
+The computer's [safety level](safety.md#the-safety-level) (`eva level`) caps the trust mode. Eva Native with project tools also offers **Read only** at every level.
 
-- **Safe:** only Ask for everything. New sessions start there.
+- **Safe** permits **Ask for everything**. New sessions start there.
 - **Balanced:** Ask for everything, Ask for changes, Accept edits or Smart. New sessions start in [Smart](safety.md#smart-and-its-judge) with or without a second model. A saved choice still takes precedence.
 - **Turbo** also permits explicit Turbo trust. New projects start in Smart.
 
