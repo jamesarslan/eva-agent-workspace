@@ -573,6 +573,10 @@ pub(crate) fn connection_limits() -> eva_router::LaneLimits {
 pub(crate) fn named_native_lane(cfg:&EvaConfig,db:&EvaDb,raw:&str)->Result<eva_router::Lane,String>{
     const MISSING:&str="The selected model lane is unavailable. Choose another model in Chat.";
     let rest=raw.strip_prefix("lane:").ok_or(MISSING)?;
+    let base = rest.split(['/', ':']).next().unwrap_or(rest);
+    if eva_turns::plan::id(base).is_some() || eva_plugins::profiles::valid_id(base) {
+        return lent::named(cfg, db, rest).map_err(|_| MISSING.into());
+    }
     let identifies = |id: &str| id == rest || rest.rsplit_once(':').is_some_and(|(base, _)| id == base);
     let mut candidates = cfg.effective_lanes();
     let configured = candidates.iter().any(|l| identifies(&l.id)) || cfg.lanes.iter().any(|l| identifies(&l.id));

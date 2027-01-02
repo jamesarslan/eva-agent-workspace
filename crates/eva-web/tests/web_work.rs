@@ -2351,10 +2351,12 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     expect(query(submit).disabled && query(pin).value === cliId, "pinned account must be ready");
     choose(pin, "");
     expect(!query(submit).disabled, "explicit Agent default allowed");
+    expect(!query("#work-launch-remember").checked, "a different account starts as session-only");
+    query("#work-launch-remember").click();
     query(submit).click();
     await waitForState(() => creates.length === 3 && location.hash.startsWith("#/work/s/") &&
       shows(".work-session-meta", "OMP") && !query(profile), "default session created");
-    expect(creates[2].model_connection === "", "explicit empty override clears the profile pin");
+    expect(creates[2].model_connection === "" && !creates[2].session_only, "saving Agent default clears the profile pin");
 
     report.model_connections = [account];
     report.connection_support.freehand = { supported: true, detail: "" };
@@ -2392,7 +2394,7 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     await ready("#chat-send-btn");
     location.hash = "#/work";
     (await ready(open)).click();
-    await ready(launcher);
+    await ready(launcher + ' [data-launcher-submit][aria-busy="false"]');
     expect(!query(pin), "legacy host has no named accounts");
     await close();
     saved = cliId;

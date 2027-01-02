@@ -208,19 +208,21 @@ fn work_lanes_for_preset_with_db(
     let Some(id) = preset.strip_prefix("lane:") else {
         return native_lineup(cfg, db, preset).map(|(lanes, _)| lanes);
     };
-    // File IDs also reserve their names while disabled or awaiting a key.
+    // An account ID belongs to that sign-in, even after sign-out. A
+    // metered file lane with the same spelling must never take its place.
+    let base = id.split('/').next().unwrap_or(id);
+    if eva_turns::plan::id(base).is_some() || eva_plugins::profiles::valid_id(base) {
+        return agent_profiles::lent::lane(cfg, db, id)
+            .map(|lane| vec![lane])
+            .map_err(str::to_owned);
+    }
+    // Other file IDs reserve their names while disabled or awaiting a key.
     // In particular a local lane called "codex" is not consent to a plan.
     if cfg.lanes.iter().any(|lane| lane.id == id) {
         return crate::local::named_native_lane(cfg, db, preset)
             .map(|lane| vec![lane])
             .map_err(|_| crate::harness_chat::next_step::key_missing(cfg, Some(id))
                 .unwrap_or_else(|| format!("Eva model '{id}' is unavailable. Choose a ready model in Work.")));
-    }
-    let base = id.split('/').next().unwrap_or(id);
-    if eva_turns::plan::id(base).is_some() || eva_plugins::profiles::valid_id(base) {
-        return agent_profiles::lent::lane(cfg, db, id)
-            .map(|lane| vec![lane])
-            .map_err(str::to_owned);
     }
     let provider = crate::local::shareable_providers(db).into_iter().find(|p| p.is_called(id));
     let lane = match provider {
@@ -3843,22 +3845,6 @@ impl WorkSessionManager {
         if let Err(refusal) = check_trust_ceiling(trust_mode, work_level) {
             return Err(WorkSessionError::Forbidden(refusal));
         }
-        // Use the same choices as the live picker. Otherwise e.g. "ask"
-        // silently runs Codex with its own settings, without asking Eva.
-        if harness == HarnessKind::Freehand {
-            eva_worklevel::check_ceiling(work_level, WorkLevel::Balanced, harness.label())
-                .map_err(WorkSessionError::Forbidden)?;
-        }
-        if matches!(harness, HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Freehand)
-            && !crate::work_policy::access_options(harness, work_level).iter()
-                .any(|option| option.allowed && option.id == trust_mode.as_str())
-        {
-            return Err(WorkSessionError::bad_request("invalid_trust_mode", if harness == HarnessKind::Freehand {
-                "FreeHand only uses its own settings. Choose Smart or a different agent."
-            } else {
-                "This agent cannot ask Eva before each change. Choose Read only (strict), project edits (edits), or its own settings (smart)."
-            }));
-        }
 
         let advisor = req
             .advisor
@@ -3938,6 +3924,22 @@ impl WorkSessionManager {
         let plugins = omp_plugins::Selection::requested(
             self, &req, project.as_ref(), &model_connection, &preset, advisor, worktree,
         ).map_err(|m| WorkSessionError::bad_request("omp_plugins_unavailable", m))?;
+        // Reject incompatible tool selections before recommending a higher
+        // computer level. Nothing has acquired the account or started yet.
+        if harness == HarnessKind::Freehand {
+            eva_worklevel::check_ceiling(work_level, WorkLevel::Balanced, harness.label())
+                .map_err(WorkSessionError::Forbidden)?;
+        }
+        if matches!(harness, HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Freehand)
+            && !crate::work_policy::access_options(harness, work_level).iter()
+                .any(|option| option.allowed && option.id == trust_mode.as_str())
+        {
+            return Err(WorkSessionError::bad_request("invalid_trust_mode", if harness == HarnessKind::Freehand {
+                "FreeHand only uses its own settings. Choose Smart or a different agent."
+            } else {
+                "This agent cannot ask Eva before each change. Choose Read only (strict), project edits (edits), or its own settings (smart)."
+            }));
+        }
         let extras = omp_extras::Extras::requested(&req);
         if !extras.skills.is_empty() && harness != HarnessKind::Omp {
             return Err(WorkSessionError::bad_request("omp_skills_unavailable", "Choose OMP to use these skills."));

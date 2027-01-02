@@ -772,6 +772,10 @@ fn handoff_chatgpt_account_preserves_default_model_and_model_override_without_sw
     let mgr = WorkSessionManager::new(Arc::new(cfg), db.clone());
     let settings = std::collections::BTreeMap::from([("account".into(), acct.clone())]);
 
+    let chat = crate::local::named_native_lane(&mgr.cfg, &db, &format!("lane:{acct}/gpt-demo:high")).unwrap();
+    assert!(matches!(chat.kind, LaneKind::ChatGpt { account, model, .. } if account == acct_raw && model == "gpt-demo"));
+    assert_eq!(chat.limits.thinking_level, "high");
+
     // 1. Default model cases ("chatgpt:", "", NO_MODEL) resolve to LaneKind::ChatGpt with empty model.
     for raw_model in ["chatgpt:", "", chats::NO_MODEL] {
         let (preset, lanes) = mgr.resolve_handoff_preset(None, Some((raw_model, &settings)), None).unwrap();
@@ -861,6 +865,7 @@ fn handoff_missing_signed_out_or_plan_off_chatgpt_account_refuses_without_fallba
     let mgr = WorkSessionManager::new(Arc::new(cfg), db.clone());
 
     for account in ["cg_111111111111", "cg_222222222222", "cg_444444444444"] {
+        assert!(crate::local::named_native_lane(&mgr.cfg, &db, &format!("lane:{account}")).is_err());
         let settings = std::collections::BTreeMap::from([("account".into(), account.to_string())]);
         for raw_model in ["chatgpt:", "chatgpt:gpt-demo"] {
             let err = mgr.resolve_handoff_preset(None, Some((raw_model, &settings)), None).unwrap_err();

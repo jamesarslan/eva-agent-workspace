@@ -228,7 +228,7 @@ impl Here {
         };
         let (good, bad): (Vec<_>, Vec<_>) = accounts.iter().filter(|account| program(account, store.catalog())).partition(|account| account.ready);
         match (good.len(), bad.first()) {
-            (0, None) => ready("No plugin servers are available to Eva outside a chat or project. Manage: eva plugins list, eva mcp add.".into()),
+            (0, None) => ready("No servers shared here. Check eva plugins list or add one with eva plugins add or eva mcp add.".into()),
             (some, Some(first)) => {
                 let about = format!("{some} ready. {} needs a sign-in or a key{}.", first.label, if bad.len() > 1 { format!(", and {} more", bad.len() - 1) } else { String::new() });
                 (State::SignIn, about, None, Some(format!("eva plugins test {}", first.name)))
