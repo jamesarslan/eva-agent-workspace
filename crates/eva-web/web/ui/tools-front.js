@@ -38,6 +38,8 @@ const BATTERIES = [
       "Office files and notebooks have a built-in reader. Text from PDFs needs pdftotext from Poppler. Extracted text can reach your model.", true],
     ["pictures", "Pictures", "Ask about a photo or screenshot.",
       "Choose a model that can see images. It receives the picture. Eva can resize large images locally with sips, ImageMagick or FFmpeg.", true],
+    ["visuals", "Charts, pictures and PDFs", "Make a chart, schedule, drawing or printable report.",
+      "Built in. Your model receives the data and Eva makes the file locally. Other agents can use eva mcp visuals."],
     ["video", "Video", "Inspect frames or cut a clip.",
       "Use FFmpeg or supported Mac tools for local processing. Frames or video can go to your model.", true],
     ["sculta", "3D models (Sculta)", "Build or inspect a 3D model.",
